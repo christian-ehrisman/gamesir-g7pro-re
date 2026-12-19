@@ -12,9 +12,30 @@ artifact under `binaries/` (or a path) and follow the process below.
 | `kuna-decompiler` | Fast CLI decompilation (`kuna decompile`, `kuna decompile-project`, `kuna functions`, `kuna xrefs`, `kuna strings`) |
 | `hypothesis-debugging` | When stuck: one testable hypothesis at a time, logged in `HYPOTHESES.csv`, proved or disproved by one definitive experiment |
 | `grill-me` / `grilling` | Interview the user before starting when requirements, target behaviour, or constraints are unclear |
+| `g7pro-build-chain` | Use for **any** GameSir G7 Pro / JieLi AC695X BR23 firmware work here: host tests, pi32v2 cross-build, pi32d/pi32emu/pi32fw, stock image analysis, BR23 UBOOT dump/flash via the Alpine VM or `cpc` |
 
 Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose answers are crucial for your further progress. Ask only one question at a time."*
 (If `/grill-me` is not exposed as a slash command, say "use the grilling skill".)
+
+## G7 Pro build chain (project-specific)
+
+- Read/use skill `g7pro-build-chain` (`.opencode/skills/g7pro-build-chain/SKILL.md`)
+  for all firmware build/test/disassembly/flashing work.
+- Setup: `scripts/setup-env.sh` (idempotent), then `source scripts/env.sh`.
+- Stable entrypoint: **`scripts/g7.sh`** — `status`, `test`, `build`, `disasm`,
+  `emu`, `vm-build`, `vm-run`, `vm-dump`, `vm-write`, `vm-reset`.
+- Host tests: `cd impl/g7pro-fw && make test` (also `scripts/g7.sh test`);
+  cross-build: `scripts/g7.sh build`.
+- UBOOT mode: hold **Xbox/Logo + Menu** while plugging USB-C -> USB
+  `4c4a:2342` "BR23 UBOOT1.00". Full backup at
+  `binaries/g7pro-official/backups/controller-v255-full-flash.bin` (sha256
+  `e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16`).
+- Never write flash without verifying that backup; never cross-flash controller
+  and dongle firmware; preserve boot chain/VM/BTIF/calibration.
+- For Windows `cpc` work in T3 Code use the `cpc` environment via
+  `delegate_task` (`target.environmentId` `9fcc5c08-780f-4a6e-8daf-289bc1d5a7d8`);
+  `jl-uboot-tool` is staged at `C:\Users\chris\AppData\Local\Temp\jl-uboot-tool\`.
+- Details: `notes/06-macos-toolchain-and-env.md`, `impl/flash-vm/README.md`.
 
 ## Tooling
 
