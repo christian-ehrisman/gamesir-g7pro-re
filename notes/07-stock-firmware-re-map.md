@@ -946,16 +946,17 @@ confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
       `profile+0x42..+0xab` stride 7, slot16 `+0xb2`, slot17 `+0xb9`, slot18
       `+0xc0`, slot19 `+0xc7`, extras `+0xd3`, `+0xef`; the descriptor
       *pointer* passed is `desc+2..+5`.)
-    - Descriptor bytes used: `desc[0]` (`==1` → mapped/action path),
-      `desc[1]` (selector/ID passed to jump table `0x1e1a028`), `desc[2]`
-      (secondary enable), `desc[6]` (condition enable → calls
-      `0x1e1a0b0`/`0x1e1a228`/`0x1e1a3c2` with mask `0x3ff`), and timing
-      thresholds 20/30/41/83 in the `0x1e1aa..` helpers. Result is max-merged
-      into an output halfword via `0x1e1ab10`.
+    - Descriptor bytes used (see §4.12.2): `desc[0]` action-mode/type
+      (`==1` → custom toggle path), `desc[1]` value/threshold, `desc[2]`
+      remap enable, `desc[3..5]` three action bytes executed via
+      `0x1e1aaca(desc+2, value)`, `desc[6]` latch enable (`0x1e1a028`/
+      `0x1e1a0b0`/`0x1e1a228`/`0x1e1a3c2` with mask `0x3ff`). Result is
+      max-merged into an output halfword via `0x1e1ab10`.
   - `r9+0xcc` / `+0xe8`: **two 28-byte (`0x1c`) trigger descriptors** passed
     to `0x1e1ac50(desc, state, 19/20)` (desc1 base `r9+0xcc`, desc2 base
-    `r9+0xe8`; same general shape as `0x1e1ab2c`: bytes 0,1,7,11..; byte7
-    selects a 32-entry table at `0x1e1a3b0`).
+    `r9+0xe8`; same general shape as `0x1e1ab2c`: bytes 0,1,7,11..; see
+    §4.12.2: `desc[7]` is remap enable, not a table index; table is
+    `0x1e1a028`).
     - Trigger mixing blocks `0x1e59090` (desc1) / `0x1e59106` (desc2):
       desc1 byte `r9+0xd8` (= `r6+0xb4`) **signed < 0** enables mixing;
       toggled by `b[0xf980+0x5f8]&1`; percent bytes `r9+0xd9`/`+0xda`; scale
@@ -975,8 +976,9 @@ confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
       `0x118c5..0x118ce` (side1) / `0x11961..0x1196a` (side2), calls
       `0x1127a8(dst, 0xb)`;
     - byte0x14 enable and (`desc[0x19]` is 3 or 4 with bytes `0x1b..0x1f`
-      all in `0x32..0xe5`) → `0x1e1b046(desc+0x14, x, y, extra)`; otherwise
-      falls through to `0x1e1ad48(x, y, side)` with x/y = signed words
+      all in `0x32..0xe5`) → `0x1e1b046(desc+0x14, x, y, extra)` (4 args;
+      `flag`/`side` are on the caller stack, see §4.12.2); otherwise falls
+      through to `0x1e1ad48(x, y, side)` with x/y = signed words
       `state+0x30/+0x32` (side1) or `state+0x34/+0x36` (side2) and extra =
       `state+0x50`/`state+0x52`.
     - `0x1e1ad48` clips each signed addition to ±32768 and accumulates at
@@ -985,10 +987,11 @@ confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
       `0xf980+0x1ac..0x1ba` (`0xfb2c..0xfb3a`) around `0x1e59306..0x1e59460`.
   - `r9+0x19c` / `+0x1be`: 32-byte descriptors passed to `0x1e1b7e4(desc,
     out, 4/5)` with outputs `b[0xf980+0xab]` (`0xfa2b`) /
-    `b[0xf980+0xac]` (`0xfa2c`); this is the action/curve/gyro section
-    documented in §4.2 (case 1/2 -> `0x1e1ad48` with threshold bytes
-    `desc[5..7]`; case 3 -> rumble patterns `desc[0x1b..0x22]`; case 4 ->
-    `0x1e1ae32`).
+    `b[0xf980+0xac]` (`0xfa2c`); see §4.12.2 for the verified type dispatch
+    (`desc[0]`: 1 raw key via `tbh 0x1e1b82a`, 2 edge via `tbh 0x1e1b88e`,
+    3 constant 1, other/0 result 0) and the curve/ramp body; the old
+    "case 1/2 -> 0x1e1ad48, case 3 -> rumble, case 4 -> 0x1e1ae32" summary
+    here was a misread of the indirect `tbh` tables and is superseded.
 - **Logical input state `0x1151c`** (`r8`, 104 bytes, zeroed every cycle at
   `0x1e5857a`, `0x1e58584` resolved `memset` = `0x1127b4`):
   - Key1 bits 0..11 → `state+0x00..+0x16` = `0x3ff` (via halfword indices
@@ -1249,17 +1252,16 @@ copied 20 B → `0x109fc`):
   goto `0x1e5a9f0`; else writes report struct at `r13+2432` with
   `b[r0+8]=r10`, `b[r0+9]=r1`, `d[r0+0]=r3_r2`, `b[0xf980+162]=r11`,
   `b[0xf980+163]=r6`, goto `0x1e59250`.
-- (Note: descriptor slot offsets in §4.12 (`r9+0x42..` 7B stride) vs the
-  `0x1e5a738` walker differ by +1/+2 because the walker points at the active
-  byte field, not slot base; reconcile when decoding `0x1e1d480`.)
+- (Note: reconciled with §4.12.2: button slot base is `P_k=profile+0x40+7k`;
+  the `0x1e5a738` walker points at `P_k[2]` (`profile+0x42+7k`), so
+  `0x1e1d480` sees `desc=P_k+2` (`desc[0]=P_k[2]` remap enable,
+  `desc[1..3]=P_k[3..5]` action bytes) and its enable arg is `desc[4]` =
+  `P_k[6]` latch enable.)
 
 **Telemetry/feature loop blocks** (partially decoded):
-- `0x1e5a4d4` builds a 13-byte struct `0x10584` from `r13+7404`/`7405` and
-  `0x1e1d4f8`, `0x1e1d58c`, `0x1e003c6`; checks bytes 205/183/181/182/233/
-  234/226 mapping flags `b[0x10586]`/`b[0x10587]`; accumulates telemetry ints
-  into `h[0xfb0c]/h[0xfb0e]` via `r13+596`.
-- `0x1e5abee` copies `h[0xfb0c]`? (`r13+596`) into `r13+2270`; `0x1e5ac12`
-  calls `0x1e1d58c`, `0x1e5ac3a` calls `0x1e003c6`, returns `0x1e5953c`.
+- `0x1e5a4d4` is the keyboard+consumer+mouse composite builder described in
+  §4.12.3 (not `0x10584`; keyboard report buffer is `0x10348`, consumer report
+  buffer `0x1021d`, composite mouse accumulators `0xfbd4/0xfbd6`).
 
 #### 4.12.2 Default profiles, remap descriptors, action-byte engine and state masks (vendor-verified)
 
@@ -1327,28 +1329,62 @@ Snapshot caller order at `0x1e58e60..0x1e5903c`: IDs 1..16, then ID17
   own-ID max-merge via `0x1e1ab10`; else `0x1e1aaca(desc+2, r5)` executes
   action bytes `desc[3..5]`. If `desc[2]!=1` → own-ID max-merge.
 
-**Action-byte dispatcher `0x1e1aaca(ptr, value)`** iterates 3 bytes at
-`ptr+1..ptr+3`: byte 0 skip; `1..49` → `0x1e1a4c0(byte, value)`; `50..199` →
-`0x1e1a6ae(&byte, value)`; `200..229` → `0x1e1aa58(&byte, value)`; `>=230` →
-`0x1e1aaa0(&byte, value)`.
-- `0x1e1a4c0(id, val)` maps IDs to output/aux halfwords in RAM
-  `0xf980+2*r2`: IDs 1..8 → `0x11604..0x11612` (r2 3650..3657); IDs 9..12
-  → `0x11620..0x11626` (3664..3667); IDs 13..16 → `0x1162c..0x11632`
-  (3670..3673); ID17 → `0x11614` (3658); ID18 → `0x11618` (3660); ID19/20 →
-  `0x1161c/0x1161e` (3662/3663); ID31 → `0x11616`; ID32 → `0x1161a`;
-  IDs 21/22 → `0x11636` (3675, axis1); 23/24 → `0x11634` (3674, axis0);
-  25/26 → `0x1163a` (3677, axis3); 27/28 → `0x11638` (3676, axis2); 29 →
-  `0x1163e`; 30 → `0x11640`. Write variants: max-update vs signed/scaled
-  accumulate vs plain store (`IDs 1..27` max path; ID27/28 signed scaled;
-  29/30 store; see stub table at `0x1e1a4d4`).
-- `0x1e1a6ae(ptr, value)`: byte 50..155 via 106-entry `tbh` at `0x1e1a6ca`
-  maps to a code, stores first empty byte in `0xf980+7405..7414` =
-  `0x1166d..0x1167c`.
-- `0x1e1aa58(ptr, value)`: byte 200..206 via `tbb` at `0x1e1aa6a` sets
-  bits/increments bytes around `0x1167b..` (200→bit0, 203→bit2, 202→bit1,
-  201→bit3, 204→bit4; others increment `b[r0+5]`/`b[r0+6]` at `0x1167d`/e).
-- `0x1e1aaa0(ptr, value)`: only handles 230/231 → max-updates
-  `h[0xf980+2*3682] = h[0x11644]` (230) and `h[0x11646]` (231).
+**Action-byte dispatcher `0x1e1aaca(ptr, value)`** iterates the 3 bytes at
+`ptr+1..ptr+3` (`r5=ptr+1`, count=3): byte 0 skip; `1..49` →
+`0x1e1a4c0(byte, value)`; `50..199` → `0x1e1a6ae(&byte, value)`; `200..229` →
+`0x1e1aa58(&byte, value)`; `>=230` → `0x1e1aaa0(&byte, value)`. Each
+sub-helper skips when `value==0` except `0x1e1a4c0`'s max/store semantics
+(check per helper).
+- `0x1e1a4c0(id, val)` — `r0=action id` (1..32 valid), `r1=value` (0..1023).
+  `tbb 0x1e1a4d2` (table base `0x1e1a4d4`, 32×1B, idx=`id-1`) selects a
+  destination halfword `h[0xf980+2*r2]` and write mode:
+  - IDs 1..8 → `r2=3650..3657` = `0x11604..0x11612` (max-update)
+  - IDs 9..12 → 3664..3667 = `0x11620..0x11626` (max)
+  - IDs 13..16 → 3670..3673 = `0x1162c..0x11632` (max)
+  - ID17 → 3658 (`0x11614`), ID18 → 3660 (`0x11618`), ID19 → 3662
+    (`0x1161c`), ID20 → 3663 (`0x1161e`), ID31 → 3659 (`0x11616`),
+    ID32 → 3661 (`0x1161a`) — all max
+  - ID21 → 3675 (`0x11636`, axis1) positive accumulate; ID22 → 3675 negative
+  - ID23 → 3674 (`0x11634`, axis0) negative; ID24 → 3674 positive
+  - ID25 → 3677 (`0x1163a`, axis3) positive; ID26 → 3677 negative
+  - ID27 → 3676 (`0x11638`, axis2) negative; ID28 → 3676 positive
+  - ID29 → 3679 (`0x1163e`) plain store; ID30 → 3680 (`0x11640`) plain store
+  - ID0 / >32 → 3681 (`0x11642`) plain store
+  - max-update `0x1e1a604`: store `h=val` only if old `h < val` (unsigned).
+  - positive accumulate `0x1e1a5c6`: `h += (u32)val*32767/1023`, clamp
+    `smax(32767, sum)`, store signed16.
+  - negative accumulate `0x1e1a59a`: `h += -(s32)(val<<15)/1023` (signed),
+    clamp `smax(-32768, sum)`.
+- `0x1e1a612` keyboard enqueue: scans first zero byte in 10-byte queue
+  `b[0xf980+7405..7414]` = `0x1166d..0x11676`; stores `r0` low byte, no-op if
+  full. `0x1e1a670` consumer enqueue: scans first zero u16 in 2-slot queue
+  `b[0xf980+7415..7418]` = `0x11677..0x1167a`, stores `r0` LE.
+- `0x1e1a6ae(ptr, value)` — keyboard/consumer actions 50..155. `tbh 0x1e1a6ae`
+  (table base `0x1e1a6cc`, 106×2B, idx=`byte-50`) selects a stub that either
+  sets `r0` = HID keyboard usage and jumps to `0x1e1a612` (enqueue), ORs a
+  modifier bit into `b[0x1166c]` (`0xf980+7404`), or sets `r0` = consumer
+  usage (u16) and falls to `0x1e1a670`:
+  - Keyboard usages (action → HID usage): 50→41 Esc; 51..62→58..69 F1..F12;
+    63→53; 64..73→30..39 (1..0); 74→45; 75→46; 76→42; 77→43; 78→20; 79→26;
+    80→8; 81→21; 82→23; 83→28; 84→24; 85→12; 86→18; 87→19; 88→47; 89→48;
+    90→49; 91→57; 92→4; 93→22; 94→7; 95→9; 96→10; 97→11; 98→13; 99→14;
+    100→15; 101→51; 102→52; 103→40; 105→29; 106→27; 107→6; 108→25; 109→5;
+    110→17; 111→16; 112→54; 113→55; 114→56; 119→44 Space; 122→73 Insert;
+    123..127→74..78; 128→82; 129→81; 130→80; 131→79; 132→83; 133..136→84..87;
+    137→99; 138→88; 139→98; 140→89; 141→90; 142→91; 143→92; 144→93; 145→94;
+    146→95; 147→96; 148→97.
+  - Modifier actions (OR into `b[0x1166c]`): 104→bit1 (`0x02`), 115→bit5
+    (`0x20`), 116→bit0 (`0x01`), 117→bit3 (`0x08`), 118→bit2 (`0x04`),
+    120→bit6 (`0x40`), 121→bit4 (`0x10`).
+  - Consumer usages: 149→205 Play/Pause, 150→183 Stop, 151→181 Next,
+    152→182 Prev, 153→233 Vol+, 154→234 Vol-, 155→226 Mute.
+- `0x1e1aa58(ptr, value)` — mouse actions 200..206 (`tbb 0x1e1aa6a`, table base
+  `0x1e1aa6c`, 7×1B, base `r0=0x1167b` = 71291; `value==0` skips):
+  200→`b[0x1167b] |= 1` (bit0), 201→`|= 4` (bit2), 202→`|= 2` (bit1),
+  203→`|= 8` (bit3), 204→`|= 16` (bit4), 205→`b[0x11680]++` (wheel up),
+  206→`b[0x11681]++` (wheel down).
+- `0x1e1aaa0(ptr, value)` — `value==0` skip; 230→max-update `h[3682]`
+  (`0x11644`); 231→max-update `h[3683]` (`0x11646`); other bytes no-op.
 
 **Latch/state bit masks**:
 - `0x1e1a028(id)`: latch byte ptr `0xf334+offset`: IDs 1..18 →
@@ -1369,13 +1405,16 @@ Snapshot caller order at `0x1e58e60..0x1e5903c`: IDs 1..16, then ID17
   ID1..8 bits 0..7; ID9 14; ID10 15; ID11 16; ID12 special insert bit17;
   ID13 20; ID14 22; ID15 21; **ID16 bit23**; ID17 8; ID18 10; ID19 12;
   ID20 13; ID31 9; ID32 11; ID33 18; ID34 19; IDs 21..30 no-op.
-- `0x1e1a394(id)`: per-ID timer pointer from table `0x1e26fd0` indexed
+- `0x1e1a394(id)`: per-ID timer/counter pointer from table `0x1e26fd0` indexed
   `id-2`: IDs 2..34 → `0x11460, 64, 68, 6c, 70, 74, 78, (ID9)0x11494, (10)
   0x11498, (11)0x1149c, (12)0x114a4, (13)0x114ac, (14)0x114b0, (15)
   0x114b4, (16)0x1145c, (17)0x1147c, (18)0x11484, (19)0x1148c, (20)
   0x11490, 21..30 0x1145c, (31)0x11480, (32)0x11488, (33)0x114a4, (34)
   0x114a8`. ID1/out-of-range takes fallback `0x1145c` then OOB byte index
-  `0x5c` (likely unsupported for ID1; no increment code found yet).
+  `0x5c`. **Update source verified**: timer callback `0x1e557ac` (registered at
+  `0x1e0c49c` via `0x1e481fe(func=0x36e8, period=2)`, runtime
+  `0x020036e8` → listing VA `0x1e520c4+0x36e8 = 0x1e557ac`) increments all
+  24 dwords starting `0xf980+6876` (`0x1145c..0x114b8`) by 1 each tick.
 - `0x1e1a228(state,id,value)`: writes halfword into logical state entry for
   ID via `tbb 0x1e1a236` (same map as `0x1e19f92`).
 - `0x1e02194(ptr)`: returns 1 if `ptr[0]==0` OR all `ptr[1..3]` outside
@@ -1413,15 +1452,49 @@ state at `0x1151c`): IDs 1..8 → `+0x00..+0x0e`; IDs 17,31,18,32 →
 `0x1161c/0x1161e`; IDs 21..30 → dummy `0x11642`; ID31 → `0x11616`;
 ID32 → `0x1161a`; IDs 33/34 → `0x11628/0x1162a`.
 
-**Axis action helper `0x1e1b046(desc+0x14, x, y, extra, side, flag)`**
-(sub-block 20 B): `[0..5]` gates/invert/mix/type/threshold; `[6]` deadzone
-default 100; `[7..11]` five direction thresholds (231→return 1); invert y/x
-via `desc[1]`/`desc[2]`; mix `desc[3]` (`<=49`: `y*=d/50`, else
-`x*=(100-d)/50`); action type `desc[5]`: 1/2 → `0x1e1ad48(x,y,side)`;
-3 → digital zones via `tbb 0x1e1b0ae` (targets `0x1e1b0b4/0c0/0cc/122`);
-4 → `0x1e1ae32(desc, desc[4], x, y, 0)`; invalid/0 → 0.
+**Axis action helper `0x1e1b046(d=desc+0x14, x, y, extra16)`** (re-verified;
+sub-block `d` is 20 B, args r0=d, r1=x, r2=y, r3=extra16; caller stack
+`[sp+44]=flag`, `[sp+48]=side`, `[sp+52]=arg7`):
+- Branchless inversion: `y' = y ^ -((y != 0) && d[2])`;
+  `x' = x ^ -((x != 0) && d[1])` (d[2] inverts y, d[1] inverts x).
+- Mix `d[3]`: `<=49` → `y' = (s16)y' * d[3] / 50` (signed divide);
+  `==50` no-op; `>=51` → `x' = (s16)x' * (100 - d[3]) / 50`.
+- Action type `d[5]` via `tbb 0x1e1b0ae` (4×1B entries → targets
+  `0x1e1b0b4/0c0/0cc/122`):
+  - type 1 → `0x1e1ad48(x', y', 1)` (note side hard-coded 1)
+  - type 2 → `0x1e1ad48(x', y', 2)`
+  - type 3 → digital zones (below)
+  - type 4 → `0x1e1ae32(x', y', d[4], 0)`
+  - type 0/invalid → return 0.
+- Type 3 digital zones:
+  - If `x'|y' == 0`: reset state byte and 20-tick counter to 0 for that
+    side/arg7 and return 0.
+  - Side1 state byte `b[0xf980+462+arg7]` (`0xfb4e`), counter
+    `h[0xf980+1608+2*arg7]` (`0xffc8`); side2 state byte
+    `b[0xf980+464+arg7]` (`0xfb50`), counter `h[0xf980+1612+2*arg7]`
+    (`0xffcc`). If state byte is 0, increment counter; at 20 set state byte=1,
+    clear counter and return 0; once state byte!=0 proceed to band checks.
+  - `t = (u16)d[6] * 45 / 100`. Bands on `extra16`: lower `[45-t, 135+t]`,
+    middle `[135-t, 225+t]`, upper `[225-t, 315+t]`, wrap
+    `(extra <= 45+t || extra >= 315-t)`.
+  - Zone flags:
+    - `r2` (action `d[7]`) = `y' > 200 && (d[2]==0 ? lower : upper)`
+    - `r7` (action `d[8]`) = `y' < -200 && (d[2]==0 ? upper : lower)`
+    - `r9` (action `d[9]`) = `x' < -200 && (d[1]==0 ? middle : wrap)`
+    - `r8` (action `d[10]`) = `x' > 200 && (d[1]==0 ? wrap : middle)`
+    - `r6` (action `d[11]`) = flag from caller `[sp+44]`
+  - `arg7 == 0` (`1e1b2b0..`): return 1 if any active zone's `d[7..11]` byte
+    == 231, else 0.
+  - `arg7 != 0` (`1e1b2f4..`): for each active zone dispatch its action byte
+    `d[7..11]` with value 1023 via the byte-range dispatcher (`1..49` →
+    `0x1e1a4c0`, `50..199` → `0x1e1a6ae(desc+k,1023)`, `200..229` →
+    `0x1e1aa58`, `>=230` → `0x1e1aaa0`); then return 0. Caller `0x1e1b452`
+    passes arg7=0 and ignores the return value.
 
-**Axis descriptor `0x1e1b452(desc, state, side)`**:
+**Axis descriptors `0x1e1b452(desc, state, side)` / `0x1e1b3a8`**:
+- `0x1e1b3a8` selects side1/2 x/y/extra/flag and calls `0x1e1b452`; verified
+  call at `0x1e1b650..0x1e1b664`: r0=`desc+0x14`, r1=x', r2=y',
+  r3=extra16, caller stack `[sp]=flag(0/1)`, `[sp+4]=side`, `[sp+8]=0`.
 - Side1: flags `b[0x11854]`/`b[0x10e8c]`, extra `r8=h[state+0x50]`,
   x/y `r11/r10 = h[state+0x30]/[+0x32]`; side2: flags
   `b[0x118f0]`/`b[0x10eda]`, extra `h[state+0x52]`, x/y
@@ -1432,8 +1505,7 @@ via `desc[1]`/`desc[2]`; mix `desc[3]` (`<=49`: `y*=d/50`, else
   (desc[10..19] interleaved with byte swap) to `0x118c5`/`0x11961` via
   `memcpy 0x1127a8`; extended branch requires `desc[0x14]!=0`,
   `desc[0x19]` in {3,4}, `desc[0x1b..0x1f]` in 50..229 (`0x32..0xe5`), then
-  calls `0x1e1b046(desc+0x14, x, y, extra, side, flag)` with stack args
-  `[sp]=y`, `[sp+4]=side`, `[sp+8]=uextra(r9,p0,l8)`; else fallback
+  calls `0x1e1b046(desc+0x14, x, y, extra, side, flag)`; else fallback
   `0x1e1ad48(x,y,side)`.
 - `0x1e1ad48` clips signed additions to ±32768 and accumulates at `0x11634`
   (side1 words 0/2) and `0x11638` (side2 words 4/6).
@@ -1441,20 +1513,195 @@ via `desc[1]`/`desc[2]`; mix `desc[3]` (`<=49`: `y*=d/50`, else
   `0x11834/0x118d0/0x10e8c/0x10eda` with min/max invariants (`adec` sets
   100/0 defaults when `r1>=r2`; `ae20` similar).
 
-**Action/curve/gyro descriptor `0x1e1b7e4`** (partially decoded): case 1
-(ID1..32) uses `tbh 0x1e1b82a` mapping mostly key1 dword bits
-`[0xf980+0x5d8]` / key1 bit7; case 2 uses `tbh 0x1e1b88e`; case 3 triggers
-rumble patterns `desc[0x1b..0x22]`; case 4 calls `0x1e1ae32`. `0x1e1ae32`
-computes curve/scaled axis and updates threshold/output state (see
-`0x1e1ae32` disassembly for exact curve math).
+**`0x1e1ae32(x, y, scale, flag)` curve/scaled-output helper** (re-checked with
+sbs):
+- `scale` clamped to ≤100; if `flag==0`: `r1 = 15000 - scale*12952/100`;
+  else: `r1 = 10000 / max(scale,1)`.
+- Signed axis values divided by `r1` (signed16), clamped ±40-ish, mapped
+  through helper `0x1e23af8` (curve LUT/approx), squared/shifted
+  (`r0*r0 >> 15`, threshold `1073774591`), piecewise linear scaling via
+  `*0x3000 + 0xd10?` / `14384` + 4096 clamped ≤16384 (for small values
+  `r0<<12/2000`); magnitude then
+  `max(26, min(scale+5,105)*200*curve/16384)` gated by product ≥ 425984.
+- Sign restored from input; fixed-point fractional remainder state at
+  `h[0xf980+1600]` (`0xffc0`) and `h[0xf980+1604]` (`0xffc4`); signed deltas
+  accumulated into 16-bit fixed-point mouse accumulator bytes at
+  `b[0x1167c..0x1167f]` (`r8+7420` X pair, `r8+7422` Y pair; high/low byte
+  stores with delay slots). Exact edge-case sign branches still partial.
+
+**Action/curve/gyro descriptor `0x1e1b7e4(desc, out_ptr, arg2=4/5)`** (re-verified):
+- Early gating: if `b[0xf980+0x90]==2 && ((b[0xf980+0x58c]^1)&1)==0`, return
+  without writing.
+- `desc[0]` type:
+  - 1: raw key level via `tbh 0x1e1b82a` (table base `0x1e1b82c`, 32×2B,
+    idx=`desc[1]-1`). Map to key1 dword bits (`dword[0xf980+0x5d8]` =
+    `dword[0xff58]`): ID1..8→bits 0..7; ID9..16→bits 14..21; ID17→bit8;
+    ID18→bit10; ID19→bit12|bit29; ID20→bit13|bit30; IDs21..30→0;
+    ID31→bit9; ID32→bit11.
+  - 2: edge/rising detection via `tbh 0x1e1b88e` (base `0x1e1b890`, 32×2B,
+    same bit map); tests `(key1 & changed dword[0xf980+373]=0xff54)` bit,
+    returns 1 if set else 0.
+  - 3: constant result 1.
+  - other (0/4+): result 0 and (unless `arg2==4`) clears state, then jumps
+    to common tail `0x1e1d170`.
+- Result byte written to `*out_ptr` (`b[r1+0]`), then if
+  `b[0xf980+1696]` (`0x10020`)==0 → exit `0x1e1d170`. If result==0 → clear
+  per-side state (`arg2==4`: `b[165]=0,h[476]=0`; `arg2==5`:
+  `b[166]=0,h[478]=0`) and exit `0x1e1d170`.
+- Nonzero result enters complex curve/ramp body (`r14=desc+16`, state base
+  `arg2==4 ? 0xf980+7156 (0x11574) : 0xf980+7160 (0x11578)`; four-pointer
+  array at `0xf980+1628 (0xffdc)` = base+0,+2,+8,+10). Uses float/fixed
+  helpers `0x1e11dea`, `0x1e1b7a4` (clamp scale), `0x1e1b66c` (rate/ramp),
+  `0x1e1b72c`, `0x1e1b782` (float mul), `0x1e1b6e8` (fixed mul/div),
+  `0x1e229d2` (float abs), `0x1e02814`, `0x1e23af8`; reads desc[1] source ID,
+  desc[2] flags bits0/1, desc[3..8], desc[11..15], and sub-block desc[16..27].
+  Exact sub-block math still open.
 
 **Open questions raised by this section**:
-- per-ID timer counters at `0x11460..0x114b4`: no increment writer found yet;
-  find updater or test in `pi32emu`/live.
-- ID1 custom-action fallback OOB index in `0x1e1a394`; ID16 bit missing in
-  `0x1e1a2b0` (bit23 only in `0x1e1a3c2`) — verify stock bug vs unused branch.
-- exact `0x1e1b046` types 3/4 and `0x1e1ae32` formula; `0x1e1b7e4` jump-table
-  targets and `b[0xfa2b]/b[0xfa2c]` consumers.
+- ID1 custom-action fallback OOB index in `0x1e1a394` (fixed by `0x1e1a394`
+  fallback?); ID16 bit missing in `0x1e1a2b0` (bit23 only in `0x1e1a3c2`) —
+  verify stock bug vs unused branch.
+- exact `0x1e1ae32` edge cases and `0x1e1b7e4` sub-block curve/ramp math;
+  consumers of `b[0xfa2b]/b[0xfa2c]`.
+
+#### 4.12.3 Keyboard / consumer / mouse / 64-byte HID report builders (vendor-verified)
+
+All at `r13 = 0xf980`; HID send helper `0x1e003c6(handle, buf, len)` with
+`handle = dword[0xf980+1848]` (`0x100b8`, i.e. `[r5+462<<2]` = `[r5+1848]`).
+
+**Gating in the report pipeline `0x1e594f8..0x1e59538`** (`r13=0xf980`, offsets
+relative to `r13`):
+- If `b[r13+864]` (abs `0xfce0`) != 0 → skip all four builders.
+- Else if `b[r13+141]` (abs `0xfa0d`) <= 7 and
+  `(0x53 & (1 << b[r13+141])) != 0` (i.e. `b[r13+141]` ∈ {0,1,4,6}) and
+  `b[r13+133]` (abs `0xfa05`) != 0 → call `0x1e1d5a6`, `0x1e1d622`,
+  `0x1e1d65a`, `0x1e1d998`.
+- Else if `r8 != 0`: if `b[r13+118]` (abs `0xf9f6`) == 3 → composite path
+  `0x1e5a4d4`; else if `b[r13+118] == 1` → call the four builders; otherwise
+  skip. (Mode flags: `b[0x588]` mode6, `b[0x41c]` mode5, `b[0x420]` mode8,
+  `b[0x58c]` mode4, `b[0x580]` PID5437 — see §4.12.1.)
+
+**Compare/update helper `0x1e1d58c(cur, prev, len)`**: bytewise compares `cur`
+vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
+
+**Keyboard report builder `0x1e1d5a6`** (13-byte boot-keyboard report):
+- Buffer `0xf980+2504` = `0x10348`; `[0]=3`, `[1]=b[0x1166c]` (modifier),
+  `[2]=0`, `[3..12]=memcpy(0x1166d,10)` (keycode queue).
+- `0x1e1d4f8(state)` keyboard state/LED helper is called with `1` if
+  `b[0x588]` (mode6) != 0; else with `0` if `b[0x41c]` (mode5) != 0; else if
+  `b[0x420]` (mode8) == 0 → `memset(buf,0,13)`. (In mode8 with neither
+  mode6/mode5 set, buffer is left as built.)
+  - `0x1e1d4f8` uses `b[0x190]` (state 1/2/3), `b[0x192]` countdown, `h[590]`
+    timer: scans keycode slots `0x1034b..0x10354` for the **first zero slot**
+    and writes keycode `70` there (clears scan flag `r3=0`); if all 10 slots
+    are nonzero it exits with `r3=1` and writes nothing. When `r0==1` it ORs
+    `0x0C` into `buf[1]` (`r1+2505` = `0x10349`, modifier). State 1 advances
+    to state 2 only if a zero slot was found (and clears `h[590]`); state 2
+    waits for `h[590] >= 50` then sets state=3; state 3 decrements `b[192]`.
+- Compare/update 13 bytes vs prev at `0xf980+2517` (`0x10355`) via
+  `0x1e1d58c`; if changed send 13 bytes via `0x1e003c6(handle, buf, 13)`.
+
+**Consumer (media) report builder `0x1e1d622`** (5-byte consumer report):
+- Buffer `0xf980+2205` = `0x1021d`; `[0]=2`, `[1..4]=memcpy(0x11677,4)`
+  (two u16 consumer usages from queue `0x11677..0x1167a`).
+- Compare/update 5 bytes vs prev at `0x10222` (`r4+5`); if changed send
+  5 bytes via `0x1e003c6`.
+
+**Mouse report builder `0x1e1d65a`**:
+- Batching counter `b[0x197]` incremented each call. Proceed if
+  `b[0x164] != 0` OR counter >= 8; otherwise return.
+- Buffer `0xf980+2271` = `0x1025f` (8 bytes): `[0]=9` (ID); `[1]=b[0x1167b]`
+  (buttons from actions 200..206); `[2..5]` = bytes `0x1167c..0x1167f`
+  (delay slot at `0x1e1d70e`: `[4]` gets old loaded byte `0x1167e`, then
+  `r0=r4`); `[6]` wheel at `0xf980+2277`: `+1` if `b[0x11680] >
+  prev b[195]` (increments `b[195]`), `0xff` (-1) if `b[0x11681] >
+  prev b[196]` (increments `b[196]`), else 0 (updates prevs downward when
+  counters are lower).
+- Counter clearing on the shared path (`0x1e1d680`): paired `r0=2271 #` +
+  `b[r0]=0` stores 0 using the old `r0`, so the **flush path**
+  (`b[0x164]!=0`, `r0=r5+164` from `b[++r0=164]` at `0x1e1d66e`) clears
+  **`b[0x164]`**, while the **8-tick path** (`r0=r5+197` at `0x1e1d67a`)
+  clears **`b[0x197]`**; the next store `b[r5+2271]=9` writes the report ID.
+- Compare/update 8 bytes vs prev at `0x10267` via `0x1e1d58c`; the returned
+  changed flag is ORed with the four delta bytes (`buf[2..5]`), and the
+  function returns unless that OR is nonzero (i.e. proceed if changed or any
+  delta byte nonzero).
+  - If `b[0xf980+1220]` (abs **`0xfe44`**, offset `0x4c4`) == 0 → send raw
+    8-byte report via `0x1e003c6(handle, 0x1025f, 8)`.
+  - Else (batched): add signed X/Y from `buf[2..5]`
+    (`X = buf[2] | buf[3]<<8`, `Y = buf[4] | buf[5]<<8`) into 16-bit
+    accumulators `h[0xf980+600]` (`0xfbd8`) / `h[0xf980+602]` (`0xfbda`); if
+    pending flag `b[0xf980+1852]` (`0x100bc`) != 0 → return (accumulators
+    still updated); else build batched format at `0x1026f`:
+    `b[0x1026f] = 9` (ID), payload at `0x10270`: `[0]=b[0x1167b]` buttons,
+    `[1..2]=X LE`, `[3..4]=Y LE`, `[5]=wheel b[2277]` (one padding byte
+    follows, consumed with the 8-byte copy below), zero both accumulators
+    `h[0xfbd8]/h[0xfbda]`, set `b[0x100bc]=1`, return.
+
+**Composite path `0x1e5a4d4`** (when `b[0xf980+118] == 3`):
+- Keyboard: report at `0x10348` with `[0]=1` (not 3), `[1]=modifier`,
+  `[2]=0`, `[3..12]=10 keys`; calls `0x1e1d4f8(0)`; compare/update 13 B prev
+  `0x10355`; if changed send 13 bytes via handle.
+- Consumer: memset 5 B at `0x1021d`; `[0]=2`; reads two u16 usages from
+  `0x11677` (`r1`) and `0x11679` (`r0`); builds button bitmap bytes:
+  `b[0x1021e]` |= `2` if usage 205, `|=8` if 181, `|=4` if 182, `|=16` if
+  233, `|=1` if 234; `b[0x1021f]` |= `4` if 183, `|=8` if 226; compare/update
+  5 B vs prev `0x10222`; if changed send 3 bytes (`[2, byte1, byte2]`) via
+  `0x1e003c6`.
+- Mouse batching: `b[0xf980+194]` incremented; if `(new & 0xff) > 15` →
+  `0x1e5a8d0`: reset `b[194]=0`; build at `0x1025f`: `[0]=6` (ID6), `[1]=
+  b[0x1167b]`, wheel at `0x10265` (`r1+5` from 2272 → 2277) computed like the
+  mouse builder (`+1`/`255`/0 with prevs `b[195]/b[196]`); goto `0x1e5abee`.
+  - `0x1e5abee`: `r4=r13+2270` (`0x1025e`), converts signed accumulators
+    `h[0xf980+596]` (`0xfbd4`, X) / `h[0xf980+598]` (`0xfbd6`, Y) into
+    `buf[0x1025f..0x10264]` (`[2..5]` at `r4+3..+6` = X/Y LE), zeroes
+    accumulators, compares 8 bytes at `0x1025f` vs prev `0x10267`; if any
+    of `buf[2..5]` nonzero sends 8 bytes from `0x1025f` via handle; else
+    jumps `0x1e5953c`.
+  - If `b[194] <= 15`: accumulate `0x1167c..0x1167f` deltas into `h[0xfbd4]`
+    (from `0x1167c/d`, `insert`) and `h[0xfbd6]` (from `0x1167e/f`), then
+    goto `0x1e5953c` common tail.
+
+**64-byte report builder `0x1e1d998`**:
+- Gated by `b[0xf980+8328]` (`0x11a08`) != 0, `0x1e0952e(handle) != 0`
+  (USB ready), and `h[0xf980+592]` (`0xfbd0`) >= 16. On pass: clears
+  `h[0xfbd0]=0`, calls `0x1e1d7a6` and `0x1e020c6`.
+- Buffer `0xf980+5116` (`0x10d7c`), 64 bytes: `[0]=16`, `[1]=0`,
+  `[2]=b[0xf980+193]`, `[3]=60`, `[4]=0xe0`, `[5..28]=memcpy(0x10cfd,24)`
+  (internal report payload +1), then fields from `b[0xf980+5018]`,
+  `b[0xf980+8506]`, `b[0xf980+8507]`, `b[0xf980+1164]`, `b[0xb8a0]`,
+  `b[0xf980+121]`, bytes `0x105da+1..11` at `[35..45]`; remaining
+  axis/centered fields at `[47..59+]` built from `h[0xfb18..0xfb1e]` and
+  bytes `0x10d41..` (exact tail offsets partially mapped).
+- Compare/update 64 B vs prev at `r5+5180` = `0x10dbc`; if changed send
+  64 bytes via `0x1e003c6`.
+
+**Batched-report consumer `0x1e1dd9c` and packet builder `0x1e1e096`**:
+- `0x1e1dd9c` (called only from `0x1e1e5f4` inside `0x1e1e096`; the latter is
+  reached from `0x1e5a316`, i.e. the `b[141] != 7` branch of `0x1e59dd6`)
+  uses `r8=0x136c0`, `r12=0x146a8` (assembly buffer; `r8+4072` region),
+  `r9=0xf980`. It starts with `0x1e0eea8` and builds a composite packet of
+  sub-records (type bytes `19`, `17`, `12`, `8`, `163`, `162`, `161`, etc),
+  calling `0x1e0ef74`, `0x1e0f444`, `0x1e3451c`.
+- Batched mouse consumption at `0x1e1de70`: reads
+  `b[0xf980+1852]` (`0x100bc`); if nonzero it stores length 8 at `r8+4086`,
+  copies 8 bytes from `0x1026f` (ID `9` + buttons + X/Y LE + wheel + pad) to
+  the output, clears `b[0x100bc]=0`, advances output pointers by 8 and jumps
+  `0x1e1df00`. If zero it handles other sub-records/USB fetch.
+- `0x1e1e096` (state machine `0x1e1e096..0x1e1e8b4`, `r5=0xf980`,
+  `r11=0x136c0`) gates on `b[118]` (1/3/5 variants) and `b[1220]` (`0xfe44`);
+  reads state fields `b[106]`, `b[105]`, `b[108]`, `b[109]`, `b[113]`,
+  `b[141]`, `b[1080]`, `b[1084]`, `h[271]`, `h[276]`, `h[322]`, `h[324]`,
+  `h[326]`, `b[1016]`, `b[1248]`, `b[1252]`, `b[1256]`, `b[1264]`,
+  `b[1272]`, etc. When `b[1220]==1` and protocol state permits, it calls
+  `0x1e1dd9c` at `0x1e1e5f4`, increments `b[106]`, clears `b[1248]`,
+  `b[1080]`, `h[326]`.
+- `0x1e0fefe` (`btstack` entry, `0x1e0fefe..0x1e111c6`) is the host/protocol
+  packet dispatcher (jump tables; fields `r5[7]`, `r5[12]`, `r5[13]`, command
+  bytes 77/78/79, 155/6/12, etc.) and **only clears `b[0xf980+1220]`
+  (`0xfe44`)** at `0x1e104c2`, `0x1e10c6a`, `0x1e110a0` (using `r10=0`).
+  No direct store setting it to 1 has been found yet; its setter (indirect
+  store, memcpy/data-init, or unused in stock) is still open.
 
 ### 4.11 2.4 GHz dongle link
 
