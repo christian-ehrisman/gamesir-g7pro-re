@@ -68,7 +68,7 @@ chpasswd:
 ssh_pwauth: false
 disable_root: true
 runcmd:
-  - [ sh, -c, "sleep 3; ip -6 route del default 2>/dev/null || true; echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null || true; echo 'nameserver 10.0.2.3' > /etc/resolv.conf; apk add --no-cache python3 py3-pip doas" ]
+  - [ sh, -c, "sleep 3; ip -6 route del default 2>/dev/null || true; echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null || true; echo 'nameserver 10.0.2.3' > /etc/resolv.conf; apk add --no-cache python3 py3-pip doas; echo sg >> /etc/modules" ]
   - [ sh, -c, "mkdir -p /etc/doas.d && echo 'permit nopass dev as root' > /etc/doas.d/doas.conf" ]
   - [ sh, -c, "python3 -m pip install --break-system-packages --no-cache-dir crcmod pyyaml pycryptodomex tqdm" ]
   - [ sh, -c, "touch /var/lib/flashvm-ready" ]

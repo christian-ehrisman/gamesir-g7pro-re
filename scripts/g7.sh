@@ -76,8 +76,8 @@ case "$cmd" in
         "$ROOT/impl/flash-vm/build-vm.sh"
         ;;
     vm-run)
-        [ $# -ge 1 ] || { echo "usage: scripts/g7.sh vm-run '<command>'" >&2; exit 2; }
-        "$ROOT/impl/flash-vm/vm-run.sh" "$*"
+        [ $# -ge 1 ] || { echo "usage: scripts/g7.sh vm-run [--usb] '<command>'" >&2; exit 2; }
+        "$ROOT/impl/flash-vm/vm-run.sh" "$@"
         ;;
     vm-dump)
         "$ROOT/impl/flash-vm/flash.sh" dump "$@"

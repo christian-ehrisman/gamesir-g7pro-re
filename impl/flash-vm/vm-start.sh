@@ -34,6 +34,10 @@ if [ -z "$FORCE_USB" ]; then
     fi
 fi
 
+# Reset UEFI vars each boot: a failed USB boot attempt can rewrite BootOrder
+# in the persistent vars file and leave the VM dropping to the EFI shell.
+cp -f "$UEFI_VARS_SRC" "$HERE/vars.fd"
+
 ARGS=(
     -M virt -cpu host -accel hvf -smp 1 -m 512
     -drive "if=pflash,format=raw,readonly=on,file=$UEFI_CODE"
@@ -48,9 +52,24 @@ if [ "$FORCE_USB" = 1 ]; then
     ARGS+=(-device qemu-xhci -device usb-host,vendorid=0x4c4a,productid=0x2342)
 fi
 
+sudo -n rm -f "$HERE/qemu.pid" 2>/dev/null || true
 rm -f "$HERE/qemu.pid" "$HERE/serial.log"
-nohup qemu-system-aarch64 "${ARGS[@]}" >"$HERE/qemu.log" 2>&1 &
-echo $! > "$HERE/qemu.pid"
+if [ "$FORCE_USB" = 1 ]; then
+    # QEMU's libusb backend needs root on macOS to detach Apple's
+    # IOUSBMassStorageDriver from the BR23 UBOOT device. The host has
+    # passwordless sudo configured for this workflow. Do NOT use -daemonize
+    # on macOS: QEMU's fork() after Swift/ObjC init crashes on this host.
+    if ! sudo -n true 2>/dev/null; then
+        echo "USB passthrough needs passwordless sudo for qemu (libusb detach)" >&2
+        exit 1
+    fi
+    sudo -n sh -c 'echo $$ > "$1"; chmod 644 "$1"; shift; exec "$@"' \
+        _ "$HERE/qemu.pid" qemu-system-aarch64 "${ARGS[@]}" >"$HERE/qemu.log" 2>&1 &
+    for _ in $(seq 1 20); do [ -s "$HERE/qemu.pid" ] && break; sleep 0.1; done
+else
+    nohup qemu-system-aarch64 "${ARGS[@]}" >"$HERE/qemu.log" 2>&1 &
+    echo $! > "$HERE/qemu.pid"
+fi
 
 # Wait for the serial console boot marker before opening any hostfwd
 # connection; connecting too early wedges the slirp forward for a long time.

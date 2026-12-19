@@ -16,10 +16,12 @@ for _ in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.5
 done
-if kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
+if ps -p "$pid" >/dev/null 2>&1; then
+    kill "$pid" 2>/dev/null || sudo -n kill "$pid" 2>/dev/null || true
     sleep 0.5
 fi
-kill -9 "$pid" 2>/dev/null || true
+if ps -p "$pid" >/dev/null 2>&1; then
+    kill -9 "$pid" 2>/dev/null || sudo -n kill -9 "$pid" 2>/dev/null || true
+fi
 rm -f "$HERE/qemu.pid"
 echo "VM stopped"

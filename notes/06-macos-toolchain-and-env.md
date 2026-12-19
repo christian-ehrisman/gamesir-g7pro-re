@@ -90,6 +90,17 @@ SDK-backed input, flash store, USB, Bluetooth Classic HID; package image /
     then power off automatically.
   - `impl/flash-vm/flash.sh dump <out.bin> [addr] [len] | write <in.bin>
     [addr] | reset | tool '<args>'` — wrapper around `jl-uboot-tool` in VM.
-- Caveat: macOS may claim USB mass storage; USB passthrough needs live
-  verification once the controller is on the Mac. Fallback remains `cpc`
-  (build on Mac, pass image over SSH/T3) or a small Linux SBC.
+- **USB passthrough verified 2026-12-19** with controller on Mac in UBOOT:
+  - QEMU's libusb backend needs root on macOS (`sudo -n`) to detach Apple's
+    `IOUSBMassStorageDriver`; `vm-start.sh --usb` now launches QEMU via
+    passwordless sudo and resets `vars.fd` each boot (do NOT use
+    `-daemonize` on macOS: QEMU's fork crashes in Swift/ObjC init).
+  - Alpine's virt kernel has `usb-storage` built in but `sg` as a module:
+    inside the VM run `doas modprobe sg`; the device then appears as
+    `/dev/sda` and `/dev/sg0`. `flash.sh` loads `sg`, chmods `/dev/sg*`, and
+    invokes `jluboottool.py --chip br23 --device /dev/sg0`.
+  - Verified read: chip key `0x4317`, online device ID `0xcd7114`, flash
+    header `JS_3103_DV` v2.55 read correctly through the VM on the Mac.
+  - Note: after `jl-uboot-tool` runs, stopping the QEMU VM/USB release appears
+    to reset the controller back to normal firmware (3537:1022); re-enter
+    UBOOT (`Xbox + Menu` while plugging USB-C) for each operation/session.

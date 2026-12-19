@@ -36,5 +36,5 @@ vm_ssh() { vm_ssh_t 30 "$@"; }
 vm_scp() { scp -q "${SSH_OPTS[@]}" -P "$SSH_PORT" "$@"; }
 
 vm_running() {
-    [ -f "$HERE/qemu.pid" ] && kill -0 "$(cat "$HERE/qemu.pid")" 2>/dev/null
+    [ -f "$HERE/qemu.pid" ] && ps -p "$(cat "$HERE/qemu.pid")" >/dev/null 2>&1
 }
