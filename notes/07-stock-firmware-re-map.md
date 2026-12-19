@@ -112,6 +112,38 @@ Observed:
     immediately after the table instruction (treat table bytes as data).
   - `uextra(r,p:k,l:1)` is 0-based bit extraction; `jmnz`-style `50 e8` mask is
     computed as above (`last byte >> 3` is the bit index).
+- **Known pi32d / SLEIGH (Ghidra/Ghidra-Kuna) / pi32fw decoder bugs** — always
+  cross-check with vendor `pi32v2-objdump` (`app.dis`) for these forms; run
+  `pi32emu --divergences` to list the spec/vendor disagreements the toolchain
+  authors know about:
+  - `lb.z eregA,[eregB+imm]` (group 7, `ins0011=0xe50`, bytes `50 ee .. ..`):
+    SLEIGH uses 12-bit immediate `(imm2427<<8)|imm1619`; hardware/vendor use
+    **8-bit** `(imm2427<<4)|imm1619` (same nibble layout as `sb`/`lb.z ++`).
+    Example: `50 ee d2 0a` is vendor `b[r13+162]` = `b[0xf980+0xa2]` (profile
+    index `0xfa22`), pi32d/Ghidra/Kuna print `+0xa02`; `50 ee 03 0a` is
+    `b[+163]` vs `+0xa03`. Vendor max offset observed 246, none > 255.
+  - `sb eregA,[eregB+imm8]` (group 7, `ins0411=0xe5`, `52 ee .. ..`): SLEIGH
+    declares 3-bit `eregAl` instead of 4-bit `eregA`, so writes from r8–r15
+    print truncated as `r(reg&7)` (e.g. `52 ee 71 c0` is vendor
+    `b[r7+1]=r12`, pi32d/pi32fw print `r4`; `52 ee 25 a0` = `b[r2+5]=r10`,
+    they print `r2`).
+  - 4-byte `jmnz` bit test (`progflow.sinc:675`, `ins0412=0x85`, e.g.
+    `59 e8 2e b2`): SLEIGH masks bits 9..15 as a bitmask and hard-codes
+    `!= 0`; vendor reads a **bit index** in hw1 bits 11..15 and sense in bit 9
+    (key1 bit22 in §4.12). pi32d prints `jmnz r9,#0x59` (wrong).
+  - Indexed memory operands (`sh r1,[r13+r0]`): pi32d/pi32fw omit the element
+    scaling `<<1`/`<<2` (`h[r13+r0<<1]`, `w[r13+r0<<2]`); vendor objdump is
+    correct.
+  - Boot-RAM callers: pi32d/pi32fw/Kuna print unrelocated raw call targets
+    (`0x1c6....` / `sub_1c6....`). Real target = `(raw - 0x1e520c4) mod
+    0x2000000`; if the result is `< 0xda00` it is a RAM address whose runtime
+    alias is `0x02000000+addr`. Use `$TMP/callsites_g7.py` `branch_target`
+    (note: the raw pseudo-target can be `+0xc0` off due to the `0x1e000c0`
+    vs `0x1e00000` base difference; `branch_target` uses the formula above).
+  - `pi32fw dis --region A:L` takes **file offset:length** (VA =
+    `0x1e000c0+file_offset`), so a flash VA must have `0xc0` subtracted.
+  - `pi32emu --divergences` prints the known spec-vs-vendor disagreements
+    (movz sign-extension, `ifs`, 4-byte bit tests, etc.).
 - `pi32fw strings --refs` did not report xrefs in this build (JSON
   `referenced_by` empty for sampled strings). Workarounds used:
   - c2 `fw-re/sdk/strxref.py` copied to temp with `XIP = 0x1E000C0`
@@ -526,8 +558,10 @@ where a driver string/function ties to it (below).
 - **Logical key query `0x1e1b7e4(descriptor, out_ptr)`** (huge function
   `0x1e1b7e4..0x1e1d170`, no direct call xref found yet — likely indirect
   callback/function pointer; `pi32fw funcs` misses it):
-  - Gating: returns/zeroes unless `b[0xf980+0x90] == 2` and
-    `b[0xf980+0x58c] == 0` (both checks at entry, `0x1e1b7ee..0x1e1b802`).
+  - Gating: returns early (no output written) when
+    `b[0xf980+0x900] == 2` **and** `b[0xf980+0x58c] & 1 == 1`
+    (`0x1e1b7ee..0x1e1b802`; Ghidra: `if (cRam00010280==2 &&
+    (((bRam0000ff0c^1)&1)==0)) return;`).
   - `descriptor[0]` type: `1` = raw key state (uses `tbh` table
     `0x1e1b82c`), `2` = pressed-edge state (uses table `0x1e1b890`,
     tests `key1 & changed`), `3` = constant 1, other = 0.
@@ -848,6 +882,184 @@ where a driver string/function ties to it (below).
   (`0x1e2811f`, refs `0x1e045a2`/`0x1e0cf8e`), `Game Pair Mode` / `GameSir-G7
   Pro` SDP names (`0x1e282e9`, `0x1e282f8`, refs in init/BT paths). Mode
   machine/config protocol is shared with other GameSir BR23 products.
+
+### 4.12 Profile config, remap descriptors, logical input state, report pipeline
+
+Decoded from `0x1e57208` (per-tick input/profile/report processor, Kuna +
+Ghidra + **vendor disassembly**, cross-checked; `r13 = 0xf980` RAM base,
+`r9` = profile config pointer, `r8 = r13+0x1b9c = 0x1151c`). Helper functions
+confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
+`0x1e1b7e4`, `0x1e1ad48`, `0x1e1b046`, `0x1e1adc6/adec/adfa/ae20`,
+`0x1e19f2e`, `0x1e19f92` (jump-table dispatch), `0x1e1a028`, `0x1e1a0b0`..
+`0x1e1a3c2`.
+
+> **Decoder warning**: `lb.z rA,[rB+imm]` at `0x1e0216e`, `0x1e589bc`,
+> `0x1e19f6c` is really `imm8` (vendor: `+162`/`+163`), not the 12-bit
+> `+0xa02`/`+0xa03` that pi32d/Ghidra/Kuna/SLEIGH print (see note 06). The
+> paired `sb` writes at `0x1e589ce/d2` are `b[r13+162]`/`b[r13+163]` =
+> `b[0xfa22]`/`b[0xfa23]`. All profile-index accesses below are the true
+> `0xf980+0xa2` / `+0xa3` = `0xfa22`/`0xfa23` addresses.
+
+- **Profile config table** `0x1e26fb0` (flash file offset `0x26ef0`), read by
+  `0x1e02168`: `r0 = b[0xfa22]` (`b[0xf980+0xa2]`), `r0 -= 1`; if
+  `uxtb(r0) > 4` it falls back to index `16` (computed as `0x3050+0x136c0 =
+  0x16710` truncated to low byte `0x10`), else indexes the table with the
+  subtract-1 value. So profiles **1..5** use table entries 0..4; every other
+  value (0 or >5) uses entry 16. Entries:
+  - 0..4 (profiles 1..5): RAM `0x16710, 0x168f0, 0x16ad0, 0x16cb0, 0x16e90`
+    — five **0x1e0-byte profile structs** in RAM (stride `0x1e0`), populated at
+    runtime (not in `app.bin`; init still to trace).
+  - 5..7: `0`.
+  - 8..14: `0x11460, 0x11464, 0x11468, 0x1146c, 0x11470, 0x11474, 0x11478`.
+  - 15: `0x11494`; 16: `0x11498`; 17: `0x1149c`; 18: `0x114a4`;
+    19: `0x114ac`; 20: `0x114b0`; 21: `0x114b4`; 22: `0x1145c`;
+    23: `0x1147c`; 24: `0x11484`; 25: `0x1148c`; 26: `0x11490`;
+    27..31: `0x1145c`.
+    Note `0x11498+0x84 = 0x1151c` (input-state struct below), so the small
+    entries are not profile structs; gating/usage for non-1..5 modes is still
+    open.
+  - `0x1e19f66` is a duplicate lookup using `b[0xfa23]` (`+0xa3`).
+- **Profile struct layout** (offsets from `r9`; `r6 = r9+0x24`):
+  - `r6+0`/`r6+1` (`r9+0x24`/`+0x25`): axis mode selector bytes (compared to
+    1 / 2 in the snapshot block at `0x1e58be2`).
+  - `r6+7`/`r6+8` (`r9+0x2b`/`+0x2c`): both must be `1` for the input-state
+    snapshot block (`0x1e58b2c..0x1e58bde`) to run; otherwise jumps to the
+    `r6+0` mode logic at `0x1e58be2`.
+  - `r6+9` (`r9+0x2d`): enables a 4-way priority latch over the first four
+    logical key fields (`0x1151c..0x11522`), tracking state `b[0xf980+0xaa]`
+    and forcing the selected field to `1023` (`0x1e58d96..0x1e58e58`).
+  - `r9+0x2e`: checked by `0x1e1ac2e` when `b[0xf980+0x8d] < 8` (otherwise
+    byte `r9+0` is checked).
+  - `r9+0x40..+0xcb`: **20 × 7-byte button descriptors** (stride 7). Slot→
+    logical ID map: slots 0..15 (offsets `0x40..0xa9`) = IDs 1..16; slot 16
+    (`0xb0`) = ID 17; slot 17 (`0xb7`) = ID 31; slot 18 (`0xbe`) = ID 18;
+    slot 19 (`0xc5`) = ID 32. The ID17/18/31/32 block is skipped when
+    `b[0xf980+0x1a7c]` (= `b[0x113fc]`) is nonzero.
+    - `0x1e1ab2c(desc, state, id[, state])` processes each descriptor. It
+      first calls `0x1e19f2e` on bytes 2..5 — returns 1 when first byte is
+      nonzero and one of the next 3 is `0xE6` (230). The same test is run
+      earlier over all descriptors at `0x1e5858e..0x1e58716` to build the
+      bitmask `dword[0x11570]` (bits map in descriptor-call order: IDs 1..8 →
+      bits 0..7, IDs 9..16 → bits 14..21, IDs 17/31/18/32 → bits
+      8/9/10/11, plus two extra bytes `r9+0xd3`→bit 12 and `r9+0xef`→bit13).
+      (Vendor-verified descriptor offsets tested for `0xE6`: slots 0..15 at
+      `profile+0x42..+0xab` stride 7, slot16 `+0xb2`, slot17 `+0xb9`, slot18
+      `+0xc0`, slot19 `+0xc7`, extras `+0xd3`, `+0xef`; the descriptor
+      *pointer* passed is `desc+2..+5`.)
+    - Descriptor bytes used: `desc[0]` (`==1` → mapped/action path),
+      `desc[1]` (selector/ID passed to jump table `0x1e1a028`), `desc[2]`
+      (secondary enable), `desc[6]` (condition enable → calls
+      `0x1e1a0b0`/`0x1e1a228`/`0x1e1a3c2` with mask `0x3ff`), and timing
+      thresholds 20/30/41/83 in the `0x1e1aa..` helpers. Result is max-merged
+      into an output halfword via `0x1e1ab10`.
+  - `r9+0xcc` / `+0xe8`: **two 28-byte (`0x1c`) trigger descriptors** passed
+    to `0x1e1ac50(desc, state, 19/20)` (desc1 base `r9+0xcc`, desc2 base
+    `r9+0xe8`; same general shape as `0x1e1ab2c`: bytes 0,1,7,11..; byte7
+    selects a 32-entry table at `0x1e1a3b0`).
+    - Trigger mixing blocks `0x1e59090` (desc1) / `0x1e59106` (desc2):
+      desc1 byte `r9+0xd8` (= `r6+0xb4`) **signed < 0** enables mixing;
+      toggled by `b[0xf980+0x5f8]&1`; percent bytes `r9+0xd9`/`+0xda`; scale
+      `0x3ff*percent/100`; output `h[0x107ce]` (0xf980+0xe4e); `key1 byte`
+      `b[0xf980+0x5d9]&0x10` sets `b[0xf980+0x624]=1`.
+      Desc2 byte `r9+0xf4` (= `r6+0xd0`) signed < 0 enables mixing; toggled
+      by `b[0xf980+0x5fc]&1`; percent bytes `r9+0xf5`/`+0xf6`; output
+      `h[0x107cf]`; `b[0x5d9]&0x20` sets `b[0x624]=1`. When both desc bytes
+      are >= 0, `b[0x624]=0`.
+  - `r9+0x13c` / `+0x15c`: 32-byte axis-output descriptors passed to
+    `0x1e1b452(desc, state, side=1/2)`:
+    - byte0 enable; byte1 toggles `0x11854`/`0x118f0` and state flags;
+      byte2 enable → `0x1e1adc6(0x11834/0x118d0, desc[3], desc[4])`,
+      `0x1e1adec(desc[5], desc[6])`, `0x1e1adfa(0x10e8c/0x10eda,
+      desc[3], desc[4])`, `0x1e1ae20(desc[5], desc[6])`;
+    - byte7 enable → copies 10 bytes `desc[10..19]` interleaved into
+      `0x118c5..0x118ce` (side1) / `0x11961..0x1196a` (side2), calls
+      `0x1127a8(dst, 0xb)`;
+    - byte0x14 enable and (`desc[0x19]` is 3 or 4 with bytes `0x1b..0x1f`
+      all in `0x32..0xe5`) → `0x1e1b046(desc+0x14, x, y, extra)`; otherwise
+      falls through to `0x1e1ad48(x, y, side)` with x/y = signed words
+      `state+0x30/+0x32` (side1) or `state+0x34/+0x36` (side2) and extra =
+      `state+0x50`/`state+0x52`.
+    - `0x1e1ad48` clips each signed addition to ±32768 and accumulates at
+      `0x11634` (side1 words 0/2) and `0x11638` (side2 words 4/6)
+      (`r13+7348..7354`); consumed by the axis smoothing filter at
+      `0xf980+0x1ac..0x1ba` (`0xfb2c..0xfb3a`) around `0x1e59306..0x1e59460`.
+  - `r9+0x19c` / `+0x1be`: 32-byte descriptors passed to `0x1e1b7e4(desc,
+    out, 4/5)` with outputs `b[0xf980+0xab]` (`0xfa2b`) /
+    `b[0xf980+0xac]` (`0xfa2c`); this is the action/curve/gyro section
+    documented in §4.2 (case 1/2 -> `0x1e1ad48` with threshold bytes
+    `desc[5..7]`; case 3 -> rumble patterns `desc[0x1b..0x22]`; case 4 ->
+    `0x1e1ae32`).
+- **Logical input state `0x1151c`** (`r8`, 104 bytes, zeroed every cycle at
+  `0x1e5857a`, `0x1e58584` resolved `memset` = `0x1127b4`):
+  - Key1 bits 0..11 → `state+0x00..+0x16` = `0x3ff` (via halfword indices
+    `0xdce..0xdd9`); bits 12/13 → `h[0xfb0c]`/`h[0xfb0e]` (`state+0x18/+0x1a`);
+    bits 14..17 → `state+0x1c..+0x22` = `0x3ff`; `state+0x24/+0x26` zeroed;
+    bits 18..21 → `state+0x28..+0x2e` = `0x3ff`
+    (`0x1e58722..0x1e5887e`; vendor-scaled `h[r13+r0<<1]`).
+  - Snapshot `0x1e58884..0x1e58920`: `+0x30..+0x36 = h[0xfb10..0xfb16]`;
+    `+0x38 = h[0xfb10]` duplicate (delay-slot at `0x1e588cc` stores the old
+    r4 before `0x1e588c8` reloads `r4=0x11854`); `+0x48/+0x4a/+0x4c/+0x4e =
+    h[0xfb1c],h[0xfb1e],h[0xfb18],h[0xfb1a]`; `+0x50 = h[0x1186a]` if
+    `b[0x11854]|b[0x11f7c]` else `h[0x10eae]`; `+0x52 = h[0x11906]` if
+    `b[0x118f0]|b[0x11f7c]` else `h[0x10efc]`; `+0x44..+0x47 =
+    b[0xf99c],b[0xf99b],b[0xf999],b[0xf99a]` (then r0=`0xf998`).
+  - Trigger-percent overrides `0x1e58924..0x1e5899a`: if `b[0xfe85]` →
+    `state+0x46 = h[state+0x18]*100/1023` (if nonzero `b[0xf980+0x340]=1`),
+    else if `b[0xfe87]` → `state+0x46=b[0xf99c]`; clear
+    `b[0xf980+0x33c]=0`; if `b[0xfe86]` →
+    `state+0x47 = h[state+0x1a]*100/1023` (if nonzero `b[0xf980+0x33c]=1`),
+    else if `b[0xfe88]` → `state+0x47=b[0xf99b]`.
+  - `dword[0x11570]` (`r13+7152`) = special-action bitmask built from the
+    descriptor `0xE6` test, consumed by the report builder.
+- **Profile hotkey switch `0x1e589ac..0x1e58af2`** (`r2 = key1`):
+  `(key1 & 0x420000)==0x420000`→1; `(key1 & 0x408000)==0x408000`→2;
+  `(key1 & 0x404000)==0x404000`→3; `(key1 & 0x410000)==0x410000`→4.
+  If current `b[0xfa22] != N`: `b[0xf980+0x678]=1`; `b[0xfa22]=b[0xfa23]=N`;
+  if `!b[0xf980+0x1fed] && b[0xf980+0x85] && b[0xf980+0x90]!=2` call
+  `0x1e0254e(1)` (resolved; raw pseudo-target `0x1c54552`); then
+  `dword[0x11a00] |= 0x20000` and `b[0xf980+0x7b]=N`; call `0x1e19f4c`
+  (resolved; raw `0x1c6c010`) and common tail at `0x1e58af2`: if
+  `b[0xf980+0x678]!=0` → clear it, call `0x1e0041c(1, 0x1600, &b[0xfa22], 1,
+  [sp]=0)` (resolved; raw `0x1c524e0`). Output/remap array `0x11604`
+  (132 B = `0x84`) is then zeroed via `0x1e58b28`→`0x1127b4` and its
+  pointer stored `[sp+0x54]` at `0x1e58b26`.
+- **Report block `0x10cfc..0x10d05`** (`r7 = r13+0x137c`), reset at
+  `0x1e5953c..5c`: `[0]=1`, `[1..4]=0x80`, `[5..7]=0`:
+  - `b[0x10d01]` hat/flags: if key1 dword bit22 set (4-byte jmnz at
+    `0x1e59562`, key1 bit22 = dpad?) → `0xf`; else bitmask from output slots
+    `h[0x11604,06,08,0a]` nonzero → bits 0..3, looked up in `tbh` table at
+    `0x1e595a0` (16-bit entries: `0x15,0x84f,0x15,0x11,0xf,0x304,0xf,0x852,
+    0x306,0x855,0x306,0x858,0x11,0x304,0xf`; targets = `0x1e595a0+2*e`,
+    entries ≥0x300 are local stubs that set `r6` = hat value and jump to
+    0x1e595ca): mask→hat: 0→0xf, 1→0, 2→4, 3→0, 4→0xf, 5→7, 6→5, 7→7,
+    8→2, 9→1, 10→3, 11→1, 12→6, 13→0xf, 14→5, 15→7. When key1 bit22 == 0,
+    `b[0x10d01] |= 0x20` if `h[0x107d0]`, `|=0x40` if `h[0x107d1]`,
+    `|=0x80` if `h[0x107d3]`, `|=0x10` if `h[0x107d2]`.
+  - `b[0x10d02]` button bitmap: bit0 `h[0x107c6]`, bit1 `h[0x107c7]`, bit6
+    `h[0x107c8]`, bit7 `h[0x107c9]` (all nonzero tests); bit2
+    `h[0x107ce]!=0`, bit3 `h[0x107cf]!=0`, bit5 `h[0x107d8]!=0`, bit4
+    `h[0x107d7]!=0`.
+  - `b[0x10d03]`: if `h[0x107d6]!=0` → `3` if `h[0x107d9]!=0` else `1`;
+    else `2` if `h[0x107d9]!=0` else `0`.
+  - `b[0x10d04] = h[0x107ce]!=0 ? h[0x107ce]*0xff/0x3ff : 0`;
+    `b[0x10d05] = h[0x107cf]!=0 ? h[0x107cf]*0xff/0x3ff : 0`.
+  - Axis bytes at `0x1e5975a..`: `b[0x10cfd]=(h[0x11634]>>8)+0x80`;
+    `b[0x10cfe]=((h[0x11636]>>8)^0x7f)` if `h[0x11636]>>8 != 0` else `0x80`;
+    `b[0x10cff]=(h[0x11638]>>8)+0x80`;
+    `b[0x10d00]=((h[0x1163a]>>8)^0x7f)` if `h[0x1163a]>>8 != 0` else `0x80`.
+  - Axis smoothing `0x1e59306..0x1e59444`: 2-tap average of
+    `h[0x11634..0x1163a]` with previous `h[0xfb2c..0xfb32]` stored to
+    `h[0xfb34..0xfb3a]`; previous updated from current; optional 8-byte
+    filter compare against `b[0xf980+0x8d7..0x8de]` calling resolved
+    `0x1e1d4e2` (raw pseudo `0x1c6f5a6`).
+  - After `0x1e597b0`: if `b[0xf980+0x588]!=0` a report block is built at RAM
+    `0x10524` (`r13+0xba4`: first byte 0, second byte `0x14`, fields
+    `[4]=trig1 scaled`, etc.); else branches on `b[0x41c]`, `b[0x420]`,
+    `b[0x58c]` (mostly unmapped). The `0x10cfc` block is the internal gamepad
+    state later serialized into the HID/GIP report; exact packet
+    id/field mapping to the USB/BT descriptors is still to confirm
+    (`0x1e59576` also handles the gyro-equipped `0x10086==3` path and vendor
+    report pieces at `0x1021d`/`0x1025f`).
 
 ### 4.11 2.4 GHz dongle link
 

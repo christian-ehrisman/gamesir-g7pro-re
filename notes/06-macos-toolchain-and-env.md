@@ -44,6 +44,60 @@ source scripts/env.sh
   its full link currently hits a minor SDK-API drift (`config_vendor_le_bb`
   `const` mismatch vs our c2-pinned SDK commit), not a toolchain problem.
 
+## Reverse-engineering decompilers (Ghidra + Kuna)
+
+- **Ghidra 12.2** at `~/Applications/ghidra_12.2_PUBLIC`, with the pinned
+  `ghidra-jieli` SLEIGH module installed by
+  `GHIDRA_PREFIX="$HOME/Applications/ghidra_12.2_PUBLIC" toolchains/pi32v2/pi32v2ctl setup -ghidra-module`
+  (all 12 spec sources hash-match commit `e1bd070787`, same spec as
+  `pi32d`). Imports `app.elf` (pi32fw ELF wrapper around stock `app.bin`,
+  base `0x1e000c0`) as language `pi32v2:LE:32:default:default`.
+  - One-time import (temp project):
+    `GHIDRA_HEADLESS_MAXMEM=8G ~/Applications/ghidra_12.2_PUBLIC/support/analyzeHeadless "$TMP/ghidra_proj" g7pro -import "$TMP/app.elf" -noanalysis`
+  - Targeted decompile via `~/ghidra_scripts/ResearchDecompile.java`
+    (`0xADDR` args, prints C + constants):
+    `... analyzeHeadless "$TMP/ghidra_proj" g7pro -process app.elf -noanalysis -scriptPath ~/ghidra_scripts -postScript ResearchDecompile.java 0x1e1b7e4`
+  - Works well for small/medium functions (`0x1e1b7e4` 759 lines,
+    `0x1e1b452`, `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e57208` helpers).
+    Large `0x1e57208` itself fails (`Unable to resolve constructor`) on some
+    SLEIGH-undecoded forms.
+  - **Caveats**: scaled index `[r8 + r0<<2]` is mis-rendered as
+    `base*4 + offset` (so `uRam0003ebd8` = key1 `[0xf980+0x5d8]` = `0xff58`;
+    `uRam0003ebd4` = `[0xf980+0x5d4]`); RAM globals print as absolute labels
+    (e.g. `cRam00010280` = `0xf980+0x900`, `bRam0000ff0c` = `0xf980+0x58c`);
+    some `b/h[++rX=off]`/wide/byte-index instructions remain undecoded.
+    Always cross-check addresses against vendor objdump.
+- **Kuna 1.1022** on the raw image (no ELF needed), using the same SLEIGH
+  module:
+  `kuna decompile "$APP" --raw-image --target pi32v2:LE:32:default --base 0x1e000c0 --addr 0xADDR --sleighpath "$HOME/Applications/ghidra_12.2_PUBLIC/Ghidra/Processors/JieLi/data/languages"`
+  - Verified: `0x1e57208` decompiles to 3570 lines (`$TMP/kuna_caller.c`),
+    `0x1e1b7e4` also works. `kuna functions` needs `--entry/--addr` for raw
+    images.
+  - **Caveats**: boot-RAM call targets are unrelocated (`sub_1c6....` labels
+    instead of `0x1e1....`; add `0x200000` and map to `0x1e520c4+` when
+    target `< 0xda00`); it inherits the same SLEIGH scaled-index bug
+    (`dat_3ebd8` = `0xff58` key1, `dat_3ebd4` = `0xff54`) and sometimes emits
+    odd `dat_xxxxx` labels; trust vendor disassembly for absolute math.
+- **Vendor `pi32v2-objdump` is the reference for decoder bugs** shared by
+  pi32d / SLEIGH (Ghidra) / Kuna / pi32fw (see note 07 §1 "Known decoder
+  bugs" for full detail and examples):
+  - `lb.z [reg+imm]` (`50 ee .. ..`, ins0011=0xe50): SLEIGH computes a 12-bit
+    imm `(imm2427<<8)|imm1619`, hardware/vendor use 8-bit
+    `(imm2427<<4)|imm1619` — e.g. `50 ee d2 0a` is `b[r13+162]`
+    (`0xf980+0xa2` = `0xfa22`), printed as `+0xa02` by toolchain tools.
+  - `sb reg,[reg+imm]` (`52 ee .. ..`, ins0411=0xe5): SLEIGH truncates the
+    source register to 3 bits (r8–r15 print as r0–r7).
+  - 4-byte `jmnz` bit-test (`59 e8 .. ..`): SLEIGH treats bits as a mask and
+    `!= 0`; vendor uses a bit **index** (hw1 bits 11..15) and sense bit 9.
+  - pi32d/pi32fw omit `<<1`/`<<2` element scaling in indexed operands; vendor
+    is correct.
+  - Boot-RAM callers: pi32d/pi32fw/Kuna print raw unrelocated targets
+    (`0x1c6....`/`sub_1c6....`); real target = `(raw - 0x1e520c4) mod
+    0x2000000` (or use `$TMP/callsites_g7.py branch_target`; raw pseudo target
+    can be `+0xc0` off).
+  - `pi32fw dis --region A:L` is file-offset:length (subtract `0xc0` from a
+    VA); `pi32emu --divergences` lists spec-vendor disagreements.
+
 ## Firmware project skeleton (`impl/g7pro-fw/`)
 
 ```
