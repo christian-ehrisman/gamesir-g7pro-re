@@ -93,6 +93,14 @@ Observed:
     when `(reg & mask) != 0` (vendor objdump prints this correctly; `pi32fw`
     prints both as `!= 0`). `ifcnt`/`elsecnt` = halfword-1 bits 14-15 / 12-13
     (`then` count = `ifcnt+1`, `else` count = `elsecnt`).
+    The **low nibble of the first byte is the tested register**: `20 ea` tests
+    `r0`, `22 ea` tests `r2` (likewise `30`/`32` for the `!= 0` form). This
+    resolves the `22 ea 80 ec` at `0x1e16e88`: it is
+    `if ((r2 & 0x4000) == 0)` (hw1 `0xec80` -> then 4 insns, else 2 insns);
+    vendor objdump polarity is correct, `pi32fw` is not.
+  - `a1 19` = `r1 &= r2` (verified by assembling `r1 &= r2` directly);
+    `a9 19` = `r1 = ~r2`, `8c 19` = `r4 = ~r0`. `pi32fw` misprints `a1 19`
+    as `not r1, r2`; trust vendor objdump for this encoding.
   - 4-byte short bit-test branch `50 e8 <b2> <b3>`: mask =
     `1 << (b3 >> 3)`, **sense = bit1 of `b3`** (`b3 & 2` set -> branch when
     `(reg & mask) != 0`; clear -> branch when `(reg & mask) == 0`). Example:
@@ -494,6 +502,54 @@ where a driver string/function ties to it (below).
   Note `L1`/`R1` use PC0 low / PR1 low in phase 4, matching key1 bit4 = PC0
   low and bit5 = PR1 low; the rest of the bits are not named here yet.
 
+- **Debounce / edge tracker: `0x1e16e18`** (called from `joypadtask` right
+  after trigger processing at `0x1e19200`; state fields at `0xf980`):
+  - `b[0xf980+0x98]` = debounce timer (10 ticks); `dword[0xf980+0x5d4]`
+    (index 373) = changed/edge bits; `dword[0xf980+0x5d8]` (index 374) = key1
+    current; `dword[0xf980+0x5dc]` (index 375) = previous accepted key1;
+    `dword[0xf980+0x5e0]` (index 376) = previous accepted sample used for XOR.
+  - Each call: if timer != 0, decrement it (`r4 = timer-1`); always clear
+    `[0xf980+0x5d4]`. If `key1 != [0xf980+0x5dc]`: accept new key1 into
+    `0x5dc`, set timer=10, leave edge bits cleared.
+  - Else if timer expired (`r4 == 0`): set timer=10; `changed = key1 ^
+    [0xf980+0x5e0]`; store `changed` to `0x5d4`; update `0x5e0 = key1`.
+    If `(changed & 0x80080) == 0x80080` and `(key1 & 0x80080) == 0x80080`
+    (bits 7 and 19 newly pressed together), set
+    `b[0xf980+0x2d] = (b[0xf980+0x20d] == 0)`.
+  - Bit14 (`0x4000`) level/edge flags (resolved stale note: `22 ea 80 ec` is
+    `if ((r2 & 0x4000) == 0)`, see §1): `b[0xf980+0x25fe]` = key1 bit14
+    level (set when bit14=1, cleared together with `0x25ff` when bit14=0);
+    `b[0xf980+0x25ff]` = sticky bit14 newly-pressed edge, set when
+    `(changed & key1 & 0x4000) != 0` (`r1 &= r2` at `0x1e16eaa`) and cleared
+    only when bit14 is released.
+
+- **Logical key query `0x1e1b7e4(descriptor, out_ptr)`** (huge function
+  `0x1e1b7e4..0x1e1d170`, no direct call xref found yet — likely indirect
+  callback/function pointer; `pi32fw funcs` misses it):
+  - Gating: returns/zeroes unless `b[0xf980+0x90] == 2` and
+    `b[0xf980+0x58c] == 0` (both checks at entry, `0x1e1b7ee..0x1e1b802`).
+  - `descriptor[0]` type: `1` = raw key state (uses `tbh` table
+    `0x1e1b82c`), `2` = pressed-edge state (uses table `0x1e1b890`,
+    tests `key1 & changed`), `3` = constant 1, other = 0.
+  - `descriptor[1]` = logical key ID 1..32 (`id-1` indexes the table; entry
+    `e` at table base gives target `table_base + 2*e`). IDs 21..30 map to
+    the shared invalid/zero case.
+  - **Table 1 (raw, `0x1e1b82c`)**: IDs 1..7 = key1 bits 0..6; ID8 =
+    bit7 (`b[0x5d8] >> 7`); ID9 = bit14; ID10 = bit15; ID11 = bit16;
+    ID12 = bit17; ID13 = bit18; ID14 = bit19; ID15 = bit20; ID16 = bit21;
+    ID17 = bit8; ID18 = bit10; ID19 = bit12 OR bit29; ID20 = bit13 OR
+    bit30; ID31 = bit9; ID32 = bit11.
+  - **Table 2 (edge, `0x1e1b890`)**: same ID→bit map, but tests
+    `key1 & changed` (newly pressed this debounce window); IDs 1..7 bits
+    0..6, ID8 bit7, IDs 9..16 bits 14..21, ID17 bit8, ID18 bit10,
+    ID19 bit12 OR bit29, ID20 bit13 OR bit30, ID31 bit9, ID32 bit11.
+  - IDs 19/20 confirm trigger full-press = virtual trigger curve bit
+    (12/13) OR hardware end-stop bit 29 (PR1 low phase 1) / 30 (PB9 low
+    phase 1).
+  - Result byte written to `*out_ptr` at `0x1e1bc3e`; then if
+    `b[0xf980+0x6a0] != 0` execution continues into the remap/action part
+    at `0x1e1bc4c..` (not yet decoded; see §6).
+
 - **Keyscan task**: entry `0x1e1e846`; loop at `0x1e1e868` waits on
   `0x0200b132`, handles messages `0x4000c8`/`0x4000ca`, allocates 0x800/0x200
   buffers via `0x1e0932a`/`0x1e12f16`. Its exact relation to `0x1e08d00`
@@ -537,6 +593,12 @@ where a driver string/function ties to it (below).
   `0x01c5a21c` (wrap-aware call) with channels seen: `0x9`, `0x6`, `0xf`,
   `0x50000f`. Logs `power scan adc over!!` (`0x1e29a3f`, ref `0x1e53b3a`) and
   `vbg adc value err!!!!!` (`0x1e29cf2`, ref `0x1e53b52`).
+  - **Slot storage decoded** (`0x1e53aa0..0x1e53b0a`): every conversion stores
+    the raw result at `h[0xf980+0x28e]` (index 327), then copies it to
+    `h[0xf980+0xab8 + slot*2]` where `slot = dword[0xf980+0x730]`; a flag
+    `b[0xf980+0x72c]`/`[+0x730+0x34]` and slot cursor (`[+0x730]`, wraps over
+    0..6) advance the scan. `h[0xf980+0xab8]` and `h[0xf980+0xaba]` are
+    therefore **ADC slot 0 and slot 1 raw samples** (used as trigger 1/2).
 - Init/read sites: `0x1e0c0fc..0x1e0c14a` ("adc scan not over!!" `0x1e25b68`
   ref `0x1e0824a`, `0x1e082aa`), and app_core init VBG/VBAT reads
   `0x1e48d2c..0x1e48f4e` (`adc_read` calls at `0x1e48d32`, `0x1e48e22`,
@@ -545,8 +607,52 @@ where a driver string/function ties to it (below).
   the C2 (same shared GameSir codebase) PB3/PB10 are the hall triggers
   (AD_CH_PB3=6, AD_CH_PB10=9); here the same two channel numbers appear in the
   scan IRQ, so **likely G7 Pro hall triggers are PB3/PB10**, but this is
-  inferred, not yet proven by report-path tracing. Need to map ADC slot ->
-  trigger field and check calibration/rest values.
+  inferred, not yet proven by report-path tracing. The trigger slot mapping
+  below ties slot 0/1 to the trigger fields.
+- **Trigger ADC processing `0x1e16d6c` (decoded; called from `joypadtask` at
+  `0x1e191fc`)**:
+  - Gets current profile config via `0x1e02168` into `r4`. It reads
+    `b[0xf980+0xa2]`, subtracts 1, and if the result is `<= 4` indexes the
+    dword table at `0x1e26fb0`; otherwise the `sxtb` low byte of
+    `0x3050 + 0x136c0 = 0x16710` gives index `16` (`0x10`). The table holds
+    small RAM addresses, not XIP pointers: entries 0..4 =
+    `0x16710, 0x168f0, 0x16ad0, 0x16cb0, 0x16e90`; entries 8..19 =
+    `0x11460, 0x11464, 0x11468, 0x1146c, 0x11470, 0x11474, 0x11478,
+    0x11494, 0x11498, 0x1149c, 0x114a4, 0x114ac` (default index 16 ->
+    `0x11498`).
+  - raw1 = `h[0xf980+0xab8]`, raw2 = `h[0xf980+0xaba]`; each is transformed
+    as `((raw << 2) ^ 0xffc) & 0xffff` (12-bit inverted hall value).
+  - **Filter `0x1e167b4(state, value)`**: called with state base
+    `0xf980+0xffe` (slot 0) and `0xf980+0xfc0` (slot 1, adjacent 62-byte
+    state structs). Shifts an 8-halfword history at `state+46..state+60`,
+    inserts the new sample at `state+46`, averages via `sum >> 3`
+    (`state+44` holds previous filtered value), and runs extra slew/hold
+    state logic fields (`state+0/+2/+4/+6/+8/+12..`, flags `+42/+43`).
+  - Stores filtered raw: trigger 1 at `h[0xf980+0x1a2]`, trigger 2 at
+    `h[0xf980+0x1a4]`.
+  - **Curve/calibration `0x1e16b6e(cfg_ptr, val)`**: called with
+    `cfg+0xcc` (trigger 1) and `cfg+0xe8` (trigger 2). Enable
+    `b[cfg+2]==1`; start/end percentages `b[cfg+3]`/`b[cfg+4]` scale raw
+    value to 0..1023; optional multi-segment output curve when
+    `b[cfg+15]==1` using byte node pairs at `cfg+18..27` (each byte
+    `*1023/255`), plus signed `b[cfg+12]` linear modes using `b[cfg+5]` /
+    `b[cfg+6]`. Returns 0..1023 (0 if disabled).
+  - Curve output stored at `h[0xf980+0x18c]` (trigger 1) and
+    `h[0xf980+0x18e]` (trigger 2). If output != 0, ORs key1 virtual bit
+    **12** (`0x1000`) / **13** (`0x2000`) into `dword[0xf980+0x5d8]`
+    (`0x1e16dba` / `0x1e16de4`). (The filtered raw is first written to
+    `0x18c/0x18e` then overwritten by curve output; finals are as above.)
+  - Range/end-stop tracking: if filtered raw1 >= 13 clears
+    `b[0xf980+0x5e8]`; if filtered raw2 >= 13 clears `b[0xf980+0x5ec]`;
+    increments `b[0xf980+0x9a]`.
+- **Trigger zero/calibration state machine `0x1e16ebc`** (called at
+  `0x1e1920c`; wrappers `0x1e1720c`/`0x1e1726e`/`0x1e172cc`): first calls
+  `0x1e133dc`, `0x1e1343c`, `0x1e1349c`, `0x1e134e6`; has 4 sub-states keyed
+  by `b[0xf980+204..207]`, outputs `h[0xf980+248/250/252/254]`, raw inputs
+  `h[313/314]`, `h[309/310]`, `h[321/322]`, `h[317/318]`, and thresholds in
+  config at `0xf980+606/608/612/614`. Gated by `b[0xf980+3220]`;
+  `0x1e16ece` initializes the threshold table `h[0xf980+614..]` (7000, 100,
+  9500, 9500, 4000, 100, 3500, 8000, ...) — exact semantics still open.
 - `adc_sr:%d,%d` string at `0x1e28104` referenced at `0x1e4eac0` (RTC/audio
   or other ADC path; inspect if needed).
 
