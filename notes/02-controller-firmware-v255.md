@@ -93,6 +93,11 @@ called from `keyscantask` loop `0x1e1e846` and `joypadtask`); details in
   (transport `0x1e04a1c`); internal report `0x10cfc`; output array `0x11604`.
 - Mode 6/5/4/8/PID5437 layouts and all hat tables verified from vendor
   disassembly (§4.12.1 of note 07).
+- Default profile initializers (`0x1e0a9a8` etc.), button/trigger/axis/action
+  remap-descriptor layout, custom toggle/action-byte engine (`0x1e1ab2c`,
+  `0x1e1ac50`, `0x1e1aaca`, `0x1e1a4c0/6ae/aa58/aaa0`), latch/state bit
+  masks (`0x1e1a028/0b0/2b0/3c2`) and logical-state/output-slot maps are
+  vendor-verified in note 07 §4.12.2.
 
 ## Disassembly map update (see `notes/07-stock-firmware-re-map.md`)
 

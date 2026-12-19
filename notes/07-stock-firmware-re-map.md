@@ -1261,6 +1261,201 @@ copied 20 B → `0x109fc`):
 - `0x1e5abee` copies `h[0xfb0c]`? (`r13+596`) into `r13+2270`; `0x1e5ac12`
   calls `0x1e1d58c`, `0x1e5ac3a` calls `0x1e003c6`, returns `0x1e5953c`.
 
+#### 4.12.2 Default profiles, remap descriptors, action-byte engine and state masks (vendor-verified)
+
+All addresses below vendor-verified (`vdis.py`) and cross-checked with pi32d
+where useful; `r13 = 0xf980`. This section refines/extends §4.12 and is
+authoritative where they differ (trigger `desc[7]` is remap enable, not a
+table index; the table is `0x1e1a028`).
+
+**Default profile initializers** `0x1e0a93c..0x1e0ab8c` (called in dongle init
+`0x1e0caa6..0x1e0cab8`; `r6 = 0x136c0`, profile1 = `r6+0x3050 = 0x16710`):
+- `0x1e0a93c`: base `r6=0x136c0`; `b[+0x3ba1]=0`, `b[+0x3ba2]=1`; zero
+  `b[+0x39b0]`; copy four 124-byte (`0x7c`) chunks from flash `0x1e2b9e0` /
+  `0x1e2f990` into RAM `0x39b1..` (`0x17070..0x17260`, likely LED/effect
+  tables); set `0x3ba3..0x3ba5 = 255`.
+- `0x1e0a9a8(profile)`: `r0=profile+0x30`; sets `+0x20..+0x23=75`,
+  `+0x24=0`, `+0x25=0`, `+0x26=1`, `+0x27=50`, `+0x28=50`, `+0x29=0`,
+  `+0x2a=2`, `+0x30=1`.
+- `0x1e0a9e8(profile)`: sets `byte[profile+0x41+7k]=10` for k=0..15 →
+  descriptor `P_k[1]=10` for slots 0..15 (`P_k = profile+0x40+7k`).
+- `0x1e0aa42(profile)`: trigger descriptors `profile+0xcc` / `+0xe8`
+  (2 × 0x1c): desc1 `[1..6]=(10,1,5,95,0,100)`, `[12..14]=(1,10,90)`;
+  desc2 identical at `+0xe9..ee` and `+0xf4..f6`.
+- `0x1e0aaaa(profile)`: extra button slots k=16..19 set `P_k[1]=10`,
+  `P_k[2]=1`, `P_k[3]=ID` with IDs `17,31,18,32` in slot order.
+- `0x1e0aaf4(profile)`: axis descriptors `+0x13c` / `+0x15c`:
+  `[0]=1, [2]=1, [3]=10, [4]=100, [5]=0, [6]=100`.
+- `0x1e0ab40(profile)`: action descriptors `+0x19c` / `+0x1be`: desc1
+  `+0x19c=0, +0x1a3=1, +0x1a4=0, +0x1a5=100, +0x1a6=0, +0x1a7=100`; desc2
+  `+0x1be=0, +0x1c1=1, +0x1c2=5, +0x1c3=100, +0x1c4=0, +0x1c5=100`.
+- `0x1e0ab8c`: writes `0x17266=1, 0x17267=10, 0x17268=1, 0x17269=100`.
+
+**Button descriptor slots** `P_k = profile+0x40+7k`, k=0..19. Slot→ID:
+k0..15 → IDs 1..16; k16 → ID17; k17 → ID31; k18 → ID18; k19 → ID32.
+Snapshot caller order at `0x1e58e60..0x1e5903c`: IDs 1..16, then ID17
+(`r6+140`), ID18 (`r6+154`), ID31 (`r6+147`), ID32 (`r6+161`)
+(`r6=profile+0x24`); IDs 17/18/31/32 skipped if `b[0x113fc]!=0`. Trigger calls
+`0x1e1ac50(profile+0xcc/+0xe8, state, 19/20)`; axis calls
+`0x1e1b452(profile+0x13c/+0x15c, state, 1/2)`; action calls
+`0x1e1b7e4(profile+0x19c/+0x1be, &0xfa2b/&0xfa2c, 4/5)`.
+- `P[0]` action-mode/type (0 default; custom action path when `==1`),
+  `P[1]` value/threshold (default 10; feeds
+  `0x1e1a3b0(v) = (1000 / max(v,10)) >> 2`), `P[2]` remap enable (0 identity;
+  extras 1), `P[3..5]` → three action bytes executed via
+  `0x1e1aaca(desc+2, value)`, `P[6]` latch enable passed to `0x1e1d480` and
+  the latch logic.
+
+**`0x1e1ab2c(desc, state, id)` button processor**:
+- `r5 = 0x1e19f92(state, id)` (logical input), `r3 = 0x1e1a028(id)` (latch
+  byte ptr).
+- Latch: if `b[desc+6]!=0`: calls `0x1e1a0b0(id)`; when latch ptr, logical
+  input and bit-test all nonzero, toggles `b[r3]` (old 0→1, else 0); if new
+  latch==0 calls `0x1e1a228(state, id, 1023)` (resets logical field to 1023).
+  If `desc+6==0`, clears `b[r3]=0`.
+- If `desc[0]!=1`: normal path → `h[0x1e1ab10(id)] = max(..., r5)`.
+- If `desc[0]==1` custom toggle path:
+  - `r5 = 0x1e1a2b0(id)` (bit from dword `0xf954`), `r3 = logical_state(id)`,
+    `r2 = 0x1e1a394(id)` (per-ID counter ptr), `r0 = 0x1e1a3b0(desc[1])`.
+  - if `*r2 >= r0`: `*r2 = 0`, then `0x1e1a3c2(id, bit==0 ? 1 : 0)` toggles
+    that bit.
+  - if input nonzero: update `b[0xfa50]` with min threshold (`83` if
+    `desc[1]<=19`, `41` if `20..29`, `20` if `>=30`); if bit set `r5=input`
+    else 0. If input==0, `r5=0`.
+  - output is `r5` when the toggle bit is set.
+- If `desc[2]==1`: if mode4 (`b[0x58c]!=0`) and `0x1e02194(desc+2)!=0` →
+  own-ID max-merge via `0x1e1ab10`; else `0x1e1aaca(desc+2, r5)` executes
+  action bytes `desc[3..5]`. If `desc[2]!=1` → own-ID max-merge.
+
+**Action-byte dispatcher `0x1e1aaca(ptr, value)`** iterates 3 bytes at
+`ptr+1..ptr+3`: byte 0 skip; `1..49` → `0x1e1a4c0(byte, value)`; `50..199` →
+`0x1e1a6ae(&byte, value)`; `200..229` → `0x1e1aa58(&byte, value)`; `>=230` →
+`0x1e1aaa0(&byte, value)`.
+- `0x1e1a4c0(id, val)` maps IDs to output/aux halfwords in RAM
+  `0xf980+2*r2`: IDs 1..8 → `0x11604..0x11612` (r2 3650..3657); IDs 9..12
+  → `0x11620..0x11626` (3664..3667); IDs 13..16 → `0x1162c..0x11632`
+  (3670..3673); ID17 → `0x11614` (3658); ID18 → `0x11618` (3660); ID19/20 →
+  `0x1161c/0x1161e` (3662/3663); ID31 → `0x11616`; ID32 → `0x1161a`;
+  IDs 21/22 → `0x11636` (3675, axis1); 23/24 → `0x11634` (3674, axis0);
+  25/26 → `0x1163a` (3677, axis3); 27/28 → `0x11638` (3676, axis2); 29 →
+  `0x1163e`; 30 → `0x11640`. Write variants: max-update vs signed/scaled
+  accumulate vs plain store (`IDs 1..27` max path; ID27/28 signed scaled;
+  29/30 store; see stub table at `0x1e1a4d4`).
+- `0x1e1a6ae(ptr, value)`: byte 50..155 via 106-entry `tbh` at `0x1e1a6ca`
+  maps to a code, stores first empty byte in `0xf980+7405..7414` =
+  `0x1166d..0x1167c`.
+- `0x1e1aa58(ptr, value)`: byte 200..206 via `tbb` at `0x1e1aa6a` sets
+  bits/increments bytes around `0x1167b..` (200→bit0, 203→bit2, 202→bit1,
+  201→bit3, 204→bit4; others increment `b[r0+5]`/`b[r0+6]` at `0x1167d`/e).
+- `0x1e1aaa0(ptr, value)`: only handles 230/231 → max-updates
+  `h[0xf980+2*3682] = h[0x11644]` (230) and `h[0x11646]` (231).
+
+**Latch/state bit masks**:
+- `0x1e1a028(id)`: latch byte ptr `0xf334+offset`: IDs 1..18 →
+  `2*(id-1)` (`0xf334..0xf356`); ID19 → +40 (`0xf35c`), ID20 → +42
+  (`0xf35e`), ID31 → +36 (`0xf358`), ID32 → +38 (`0xf35a`); IDs 21..30 → 0.
+  (`tbb 0x1e1a036`, 32 entries.)
+- `0x1e1a0b0(id)`: reads dword `0xffbc` (table `tbb 0x1e1a0c0`): ID1..8 bits
+  0..7; ID9 bit14; ID10 bit15; ID11 bit16; ID12 bit17; ID13 bit18; ID14
+  bit19; ID15 bit20; ID16 bit21; ID17 bit8; ID18 bit10; ID31 bit9; ID32
+  bit11; **ID19 mask bits12|29 (`0x20001000`); ID20 bits13|30 (`0x40002000`)**;
+  IDs 21..30 return 0.
+- `0x1e1a2b0(id)`: reads bit of dword `0xf954` (`tbb 0x1e1a2c2`): ID1..8
+  bits 0..7; ID9 bit14; ID10 bit15; ID11 bit16; ID12 bit17; ID13 bit20;
+  ID14 bit22; ID15 bit21; **ID16 returns 0**; ID17 bit8; ID18 bit10; ID19
+  bit12; ID20 bit13; IDs 21..30 0; ID31 bit9; ID32 bit11; ID33 bit18;
+  ID34 bit19.
+- `0x1e1a3c2(id, on)`: sets/clears same dword `0xf954` bits (`tbb 0x1e1a3d8`):
+  ID1..8 bits 0..7; ID9 14; ID10 15; ID11 16; ID12 special insert bit17;
+  ID13 20; ID14 22; ID15 21; **ID16 bit23**; ID17 8; ID18 10; ID19 12;
+  ID20 13; ID31 9; ID32 11; ID33 18; ID34 19; IDs 21..30 no-op.
+- `0x1e1a394(id)`: per-ID timer pointer from table `0x1e26fd0` indexed
+  `id-2`: IDs 2..34 → `0x11460, 64, 68, 6c, 70, 74, 78, (ID9)0x11494, (10)
+  0x11498, (11)0x1149c, (12)0x114a4, (13)0x114ac, (14)0x114b0, (15)
+  0x114b4, (16)0x1145c, (17)0x1147c, (18)0x11484, (19)0x1148c, (20)
+  0x11490, 21..30 0x1145c, (31)0x11480, (32)0x11488, (33)0x114a4, (34)
+  0x114a8`. ID1/out-of-range takes fallback `0x1145c` then OOB byte index
+  `0x5c` (likely unsupported for ID1; no increment code found yet).
+- `0x1e1a228(state,id,value)`: writes halfword into logical state entry for
+  ID via `tbb 0x1e1a236` (same map as `0x1e19f92`).
+- `0x1e02194(ptr)`: returns 1 if `ptr[0]==0` OR all `ptr[1..3]` outside
+  50..229; 0 if `ptr[0]!=0` and any of `ptr[1..3]` in 50..229.
+- `0x1e1ac2e(profile)`: if `b[0xfa0d]<=7` returns `b[profile+0x2e]!=0`,
+  else `b[profile+0]!=0`; no direct callers found.
+
+**Trigger descriptor processor `0x1e1ac50(desc, state, id)`** (`id=19/20`):
+- `r8 = 0x1e19f92(state,id)`, `r3 = 0x1e1a028(id)`.
+- Latch: `desc[11]` enable → toggle via `0x1e1a0b0(id)` /
+  `0x1e1a228(state,id,1023)`; `desc[11]==0` clears latch to 0. If latch==0
+  also calls `0x1e1a228(state,id,1023)` and sets `r8=1023`.
+- Custom path `desc[0]==1`: bit `0x1e1a2b0(id)`, timer `0x1e1a394(id)`,
+  threshold `0x1e1a3b0(desc[1])`; timeout resets counter and calls
+  `0x1e1a3c2(id, bit==0?1:0)`; active input updates `b[0xfa50]` 83/41/20 by
+  `desc[1]<=19/<=29/>29`; output = state if bit set else 0.
+- Remap enable is `desc[7]` (`b[++r6=7]` → r6=desc+7): if ==1, mode4 +
+  `0x1e02194(desc+7)` → own-ID max-merge, else `0x1e1aaca(desc+7, r8)`
+  executes action bytes `desc[8..10]`; if ==0 → own-ID max-merge into
+  `0x1e1ab10(id)`.
+- Trigger layout: `desc[0]` type (==1 custom), `desc[1]` timing/threshold;
+  `desc[7]` remap enable; `desc[8..10]` action bytes; `desc[11]` latch enable;
+  `[1..6]`/`[12..14]` trigger scaling/mixing (mixing blocks `0x1e59090`
+  desc1 / `0x1e59106` desc2 use `desc[0xc..0xe]`; see §4.12).
+
+**Logical state array mapping `0x1e19f92(state,id)`** (halfwords in 0x100-B
+state at `0x1151c`): IDs 1..8 → `+0x00..+0x0e`; IDs 17,31,18,32 →
+`+0x10,+0x12,+0x14,+0x16`; IDs 19,20 → `+0x18,+0x1a`; IDs 9..12 →
+`+0x1c..+0x22`; IDs 33/34 → `+0x24/+0x26`; IDs 13..16 →
+`+0x28..+0x2e`; IDs 21..30/>34 → 0.
+
+**Output halfword pointer table `0x1e27060`** (index id-1): IDs 1..8 →
+`0x11604..0x11612`; IDs 9..12 → `0x11620..0x11626`; IDs 13..16 →
+`0x1162c..0x11632`; ID17 → `0x11614`; ID18 → `0x11618`; IDs 19/20 →
+`0x1161c/0x1161e`; IDs 21..30 → dummy `0x11642`; ID31 → `0x11616`;
+ID32 → `0x1161a`; IDs 33/34 → `0x11628/0x1162a`.
+
+**Axis action helper `0x1e1b046(desc+0x14, x, y, extra, side, flag)`**
+(sub-block 20 B): `[0..5]` gates/invert/mix/type/threshold; `[6]` deadzone
+default 100; `[7..11]` five direction thresholds (231→return 1); invert y/x
+via `desc[1]`/`desc[2]`; mix `desc[3]` (`<=49`: `y*=d/50`, else
+`x*=(100-d)/50`); action type `desc[5]`: 1/2 → `0x1e1ad48(x,y,side)`;
+3 → digital zones via `tbb 0x1e1b0ae` (targets `0x1e1b0b4/0c0/0cc/122`);
+4 → `0x1e1ae32(desc, desc[4], x, y, 0)`; invalid/0 → 0.
+
+**Axis descriptor `0x1e1b452(desc, state, side)`**:
+- Side1: flags `b[0x11854]`/`b[0x10e8c]`, extra `r8=h[state+0x50]`,
+  x/y `r11/r10 = h[state+0x30]/[+0x32]`; side2: flags
+  `b[0x118f0]`/`b[0x10eda]`, extra `h[state+0x52]`, x/y
+  `h[state+0x34]/[+0x36]`.
+- `desc[0]` enable; `desc[1]` toggles state flags/`0x11854`/`0x118f0`;
+  `desc[2]` sets thresholds via
+  `0x1e1adc6/0x1e1adec/0x1e1adfa/0x1e1ae20`; `desc[7]` copies 11 bytes
+  (desc[10..19] interleaved with byte swap) to `0x118c5`/`0x11961` via
+  `memcpy 0x1127a8`; extended branch requires `desc[0x14]!=0`,
+  `desc[0x19]` in {3,4}, `desc[0x1b..0x1f]` in 50..229 (`0x32..0xe5`), then
+  calls `0x1e1b046(desc+0x14, x, y, extra, side, flag)` with stack args
+  `[sp]=y`, `[sp+4]=side`, `[sp+8]=uextra(r9,p0,l8)`; else fallback
+  `0x1e1ad48(x,y,side)`.
+- `0x1e1ad48` clips signed additions to ±32768 and accumulates at `0x11634`
+  (side1 words 0/2) and `0x11638` (side2 words 4/6).
+- `0x1e1adc6/adec/dfa/e20`: update per-axis state structs at
+  `0x11834/0x118d0/0x10e8c/0x10eda` with min/max invariants (`adec` sets
+  100/0 defaults when `r1>=r2`; `ae20` similar).
+
+**Action/curve/gyro descriptor `0x1e1b7e4`** (partially decoded): case 1
+(ID1..32) uses `tbh 0x1e1b82a` mapping mostly key1 dword bits
+`[0xf980+0x5d8]` / key1 bit7; case 2 uses `tbh 0x1e1b88e`; case 3 triggers
+rumble patterns `desc[0x1b..0x22]`; case 4 calls `0x1e1ae32`. `0x1e1ae32`
+computes curve/scaled axis and updates threshold/output state (see
+`0x1e1ae32` disassembly for exact curve math).
+
+**Open questions raised by this section**:
+- per-ID timer counters at `0x11460..0x114b4`: no increment writer found yet;
+  find updater or test in `pi32emu`/live.
+- ID1 custom-action fallback OOB index in `0x1e1a394`; ID16 bit missing in
+  `0x1e1a2b0` (bit23 only in `0x1e1a3c2`) — verify stock bug vs unused branch.
+- exact `0x1e1b046` types 3/4 and `0x1e1ae32` formula; `0x1e1b7e4` jump-table
+  targets and `b[0xfa2b]/b[0xfa2c]` consumers.
+
 ### 4.11 2.4 GHz dongle link
 
 - Strings/xrefs:
