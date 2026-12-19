@@ -1052,14 +1052,214 @@ confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
     `h[0xfb34..0xfb3a]`; previous updated from current; optional 8-byte
     filter compare against `b[0xf980+0x8d7..0x8de]` calling resolved
     `0x1e1d4e2` (raw pseudo `0x1c6f5a6`).
-  - After `0x1e597b0`: if `b[0xf980+0x588]!=0` a report block is built at RAM
-    `0x10524` (`r13+0xba4`: first byte 0, second byte `0x14`, fields
-    `[4]=trig1 scaled`, etc.); else branches on `b[0x41c]`, `b[0x420]`,
-    `b[0x58c]` (mostly unmapped). The `0x10cfc` block is the internal gamepad
-    state later serialized into the HID/GIP report; exact packet
-    id/field mapping to the USB/BT descriptors is still to confirm
-    (`0x1e59576` also handles the gyro-equipped `0x10086==3` path and vendor
-    report pieces at `0x1021d`/`0x1025f`).
+  - After `0x1e597b0` the per-mode report builders run (mode 6/5/8/4/PID5437),
+    then all modes converge on the shared post-report tail `0x1e59dd6`
+    (telemetry/feature/profile processing, NOT a default report path).
+    Full verified layouts are in §4.12.1 below.
+  - The `0x10cfc` block is the internal gamepad state later serialized into
+    the HID/GIP report; exact packet id/field mapping to the USB/BT descriptors
+    is still to confirm (`0x1e59576` also handles the gyro-equipped `0x10086==3`
+    path and vendor report pieces at `0x1021d`/`0x1025f`).
+
+#### 4.12.1 Report builders, protocol modes and mode↔PID map (vendor-verified)
+
+All addresses from vendor `pi32v2-objdump` (`app.dis`) + `vdis.py`, cross-checked
+against pi32d where decoder bugs allow (`sbs.py`). `r13 = 0xf980`.
+
+**Mode/protocol dispatch at `0x1e597b0`** (corrected): `b[0x588]` (mode6) →
+`0x1e597ba`; else `b[0x41c]` (mode5) → `0x1e59864`; else `b[0x420]` (mode8) →
+`0x1e598c2`; else `b[0x58c]` (mode4) → `0x1e59936`; else `b[0x580]` (PID
+0x5437) → `0x1e59cc8`; else common tail `0x1e59dd6`.
+- `0x1e0212c` returns the mode enum: `b[0x58c]`→4, `b[0x588]`→6, `b[0x41c]`→5,
+  `b[0x420]`→8, else `0xff`.
+- Mode ↔ USB device descriptor (table `0x1e28866`, 18-byte records, VID 0x3537,
+  bcdDevice 0x0255): default/base PID 0x1022; `+0x24` PID 0x1003 (mode4
+  `b[0x32c]==0`); `+0x36` PID 0x0158 (mode4 `b[0x32c]!=0`); `+0xfc` PID
+  0x100a (mode6, bcdUSB 0x0200); `+0x10e` PID 0x6700 (mode8, bcdUSB 0x0200);
+  `0x1e264d1` PID 0x5437 (`b[0x580]`, selected by `0x1e00d6a`). Separate
+  table entry `0x1e28878` VID 0x2c16 PID 0xc001 (unrelated). Mode6 copies the
+  Unicode product string `0x1e26270` = "Xbox 360 Controller for Windows"
+  (`0x1e00dec`).
+- Mode5 `b[0x41c]` corresponds to the base PID 0x1022.
+
+**Shared report buffers / helpers**:
+- Shared 64-byte outgoing report buffer `0x109fc` (`r13+4220`); `memcpy`
+  `0x1127a8(dst,src,len)`, `memset` `0x1127b4`.
+- Send wrapper `0x1e1db5c(r0=2, r1=buf, r2=len)` → tail-calls transport
+  `0x1e04a1c(r0=0, r1=r0, r2=r1, r3=r2)` (payload length = 3rd arg).
+- `0x1e1db20(r0)` sets state flags `b[0xf980+190..192]`.
+- `0x1e1dc72(buf,len)` counts differing bytes vs previous report buffer
+  `0x1080d`; `0x1e020ba(prev,len,cur)` processes a changed report (pending
+  exact semantics: copies/sends).
+- `0x1e1dc26(ptr16B, &w0, &w1, &w2)` = 3-channel signed16 smoother; internals
+  in `0x1e1dbd2` still pending.
+- Internal report `0x10cfc` and logical output array `0x11604..0x11688`:
+  ID1..32 halfwords at `0x11604..0x1162a`; triggers `0x1161c/0x1161e`; axes
+  `0x11634..0x1163a`. Internal report: `[0]=1`, `[1..4]` centered axes,
+  `[5]` hat+ID9..12 flags, `[6]` ID5..8/13?, `[7]` ID13/16, `[8]`=trig1,
+  `[9]`=trig2. Helpers `0x1e1ab10` (ID→ptr), `0x1e1ab2c` (max-merge).
+- Stack slots set up at `0x1e595d2..0x1e597b0`: `[sp+84]=&0x11604` (overwritten
+  to `0x10777` in mode4); `[sp+72]=h[0x11634]`, `[sp+76]=hi`,
+  `[sp+64]=h[0x11636]`, `[sp+56]=hi`, `[sp+68]=h[0x11638]`,
+  `[sp+60]=hi+0x80`; ax3 full in r7/r9, hi in r8; `[sp+36]=ID5`,
+  `[sp+40]=ID7`, `[sp+28]=ID6`, `[sp+32]=ID8`, `[sp+44]=ID19`,
+  `[sp+52]=trig1 byte = ID19*255/1023`, r10 = trig2 byte = ID20*255/1023;
+  `[sp+16]=ID14`, `[sp+20]=ID15`, `[sp+12]=ID13`, `[sp+24]=ID16`,
+  `[sp+8]=key1&0x400000` (bit22).
+
+**Mode 6 — XInput, `b[0x588]`, PID 0x100a** (20-byte report at `0x10524`,
+copied 20 B → `0x109fc`):
+- `[0]=0`, `[1]=0x14`, `[2]` = XInput dpad nibble | `ID15?0x10` |
+  `ID14?0x20` | `ID7?0x40` | `ID8?0x80`.
+- XInput dpad table `0x1e59850` (8 entries; index = hat&0xF, hat 8..15 via
+  `sextra(hat,0,4)<0` → 0): hat 0→1, 1→9, 2→8, 3→10, 4→2, 5→6, 6→4, 7→5,
+  8..15→0.
+  Internal hat table `0x1e595a0` (key1&0xF): 0→15, 1→0, 2→4, 3→0, 4→6, 5→7,
+  6→5, 7→7, 8→2, 9→1, 10→3, 11→1, 12→6, 13→15, 14→5, 15→7; key1 bit22
+  forces hat=15.
+- `[3]` = `(ID5?1)|(ID6?2)|(ID13?4)|(ID9?0x10)|(ID10?0x20)|(ID11?0x40)|
+  (ID12?0x80)`; bit3 always 0. Signed-gate at `0x1e5980e..3a`: if
+  `r6.b0 >= 16`, remaps internal `[5]` high flags: `ID9→0x20`, `ID10→0x40`,
+  `ID11→0x10`, `ID12→0x80` → output `0x10/0x20/0x40/0x80`; if `r6<16`,
+  `r0 = (r0 & 0x7f) | 0x80` (i.e. bit7 set when hat present? verify).
+- `[4]=trig1 byte [sp+52]`, `[5]=trig2 byte r10`; `[6..7]=h[0x11634]` LE,
+  `[8..9]=h[0x11636]` LE, `[10]=h[0x11638]` low, `[11]=(h[0x11638]>>8)+0x80`,
+  `[12..13]=h[0x1163a]` LE, `[14..19]=0`.
+- After copy: `0x1e1db20(r11 & 2)`, telemetry increments (`0x1e59d9c..`),
+  then tail `0x1e59dd6`.
+
+**Mode 8 — `b[0x420]`, PID 0x6700** (report at `0x10478`):
+- `[0]=1`.
+- `[1..2]=h[0x11634]+0x8000` LE, `[3..4]=h[0x11636]^0x7fff` LE,
+  `[5..6]=h[0x11638]+0x8000` LE, `[7..8]=h[0x1163a]^0x7fff` LE.
+- `[9..10]=ID19 clamp≤0x3ff` LE, `[11..12]=ID20 clamp≤0x3ff` LE.
+- `[13]`=hat via `tbh 0x1e5991e` (mask ID1..4 mask-1): 1→1, 2→5, 3→0, 4→7,
+  5→8, 6→6, 7→0, 8→3, 9→2, 10→4, else 0.
+- `[14..15]` 16-bit LE button mask: `0x0001=ID9`, `0x0002=ID10`,
+  `0x0008=ID11`, `0x0010=ID12`, `0x0040=ID5`, `0x0080=ID6`,
+  `0x0400=ID14`, `0x0800=ID15`, `0x1000=ID13`, `0x2000=ID7`,
+  `0x4000=ID8`.
+- `[16]=ID16?1:0`.
+
+**Mode 4 — `b[0x58c]`, PID 0x1003 (`b[0x32c]==0`) / PID 0x0158 (`b[0x32c]!=0`)**:
+- Struct A at `0x10777` (`r13+3575`, 32 B):
+  - `[0]=(ID9?0x10)|(ID10?0x20)|(ID11?0x40)|(ID12?0x80)|(ID15?0x04)|(ID14?0x08)`
+  - `[1]=(ID1?1)|(ID2?2)|(ID3?4)|(ID4?8)|(ID5?0x10)|(ID6?0x20)|(ID7?0x40)|(ID8?0x80)`
+    (key1 bit22 skips ID1..4 mask)
+  - `[2..3]=ID19 raw LE16`; `[4..5]=ID20 raw LE16`;
+    `[6..7]=h[0x11634]` LE; `[8..9]=h[0x11636]` LE;
+    `[10]=h[0x11638]` low; `[11]=(h[0x11638]>>8)+0x80`;
+    `[12..13]=h[0x1163a]` LE; `[14]=ID16?1:0`; `b[0xfcec]=1` if ID13.
+- Variant B (`b[0x32c]!=0`, PID 0x0158) jumps `0x1e5a910`: `r4=[sp+84]`
+  (`0x10777`); `0x1e1dc72(0x10777,32)`; if changed →
+  `0x1e020ba(0x1080d,32,0x10777)`; sets `b[0xfcb4]=1`, `b[0xfce4]=1`.
+- Variant A (`b[0x32c]==0`, PID 0x1003) builds report2 at `0x107c0`
+  (`r13+3648`, 35 B): `[0]`=ID9..15 flags & 0xFE; `[1]`=mask&0x3F;
+  `[2..3]=h[0x11634]` LE; `[4..5]=ID20 raw LE16`; `[6..7]=ID19 raw LE16`;
+  `[8..12]=0`; `[13]=0xb4` (180); `[14..15]=0`; `b[0x107d0]=0xc0`;
+  `b[0x107d1]=0`; calls `0x1e1dc72(0x107c0,35)` then
+  `0x1e020ba(0x1080d,35,0x107c0)`; sets `b[0xfcb4]`,`b[0xfce4]`; then
+  `0x1e5a938` dirty handling.
+- Mode4 can be bypassed if `b[0xfcb0]` nonzero → `0x1e5a962`.
+
+**Mode 5 — `b[0x41c]`, PID 0x1022** (state `b[0x11714]`, submode `b[0x11715]`,
+37-byte report `0x11724`, ready `b[0x1171c]`, 10-byte fallback `0x10294`):
+- Dispatch: if `b[0x41c]==0` → next; if `b[0x11714]==0` → `0x1e59b4c`
+  fallback; else if submode==2 → `0x1e5a31e` init; if submode != 1 →
+  `0x1e5a34c` build; if submode==1 → `0x1e59896` init then send `0x1e5ae6c`.
+- Submode1 init (`0x1e59896`) / submode2 init (`0x1e5a31e`): `b[0x11715]=0`,
+  memset `0x11724,0,37`, `[0]=0x43`, `[1]=1` (submode2: `[1]=2`), `[2]=0`,
+  ready=1.
+- Build (`0x1e5a34c`): memset 37 B; `h[0x11724]=0xa143` (bytes 43 A1);
+  `b[0x11726]=0xc8` (200); key1 mapping:
+  - `[3]`: bit0=key1 b14, bit1=b15, bit3=b16, bit4=b17, bit6=b4, bit7=b5.
+  - `[4]`: bit0=key1 b12, bit1=b13, bit2=b19, bit3=b20, bit4=b18,
+    bit5=b6, bit6=b7, bit7=b21.
+  - `[5]`: hat from key1&0xF via `tbh 0x1e5a47e`: 1→1, 2→5, 3→1, 4→7,
+    5→8, 6→6, 7→8, 8→3, 9→2, 10→4, 11→2, 12→7, 13→(no store=0), 14→6,
+    15→8, 0→0; plus key1 bit22→0x10, bit8→0x40, bit10→0x80.
+  - `[6]`: bit0=key1 b9, bit1=key1 b11.
+  - `[7..8]=h[0xfb10]` BE; `[9..10]=h[0xfb12]` BE; `[11..12]=h[0xfb14]`
+    BE; `[13..14]=h[0xfb16]` BE; `[15]=h[0xfb0c]>>2`; `[16]=h[0xfb0e]>>2`.
+  - `[17..18]` filter1 out1 BE from `0x10d08` bytes 7,8 as LE16;
+    `[19..20]` filter1 out2 from bytes 9,10; `[21..22]` filter1 out3 from
+    bytes 11,12; `[23..24]` filter2 out1 from bytes 1,2; `[25..26]` filter2
+    out2 from bytes 3,4; `[27..28]` filter2 out3 from bytes 5,6. Filter calls
+    `0x1e1dc26` with state structs `r13+2680` (`0x10a78`) and `r13+2696`
+    (`0x10a88`).
+  - `[29..36]=0`; sets ready=1.
+- Fallback/telemetry (`0x1e59b4c`): clear ready; if
+  `b[0x10404]|b[0x10414]==0` goto `0x1e5a656`; else zero 16-byte structs at
+  `0x103f8`/`0x10408`, load internal report bytes `0x10cfd..0x10d05` into
+  r12/r0/r3/r5/r6/r10/r11 and goto `0x1e5a658`. 10-byte report `0x10294`:
+  `[0]=1`; `[1..3]=0`; `[4..7]=centered ax0..ax3` (r12/r0/r3/r5);
+  `[8]=trig1 byte` (r6); `[9]=trig2 byte` (r10). If ID13 (`r11&1`) set
+  `[2]=0x10`; `[1]` bits6/7 = ID5/ID6 from internal `[6]&3`; if internal
+  `[5]>=16`, `[1]` also gets bit0=ID9 (`0x20`), bit1=ID10 (`0x40`),
+  bit3=ID11 (`0x10`), bit4=ID12 (`0x80`); `[2]` =
+  `(ID19?1)|(ID20?2)|(ID14?4)|(ID15?8)|(ID13?0x10)|(ID7?0x20)|(ID8?0x40)`;
+  `[3]=internal [5]&0x0F` (hat); `0x1e1db20(r11 & 2)`; goto send.
+- Send (`0x1e5ae6c`): if `[r13+708]` (`b[0xfc44]`) nonzero → heartbeat
+  counter/call and skip; else if `b[0xfa05]!=0` and USB-ready(2) etc.; then
+  if `b[0x11714]!=0`: require ready `b[0x1171c]`, clear ready, `[708]=1`,
+  send 37 B `0x11724` via `0x1e1db5c(2,buf,37)`; else `[708]=1`, send 10 B
+  `0x10294` via `0x1e1db5c(2,buf,10)`.
+
+**PID 0x5437 — `b[0x580]`** (descriptor `0x1e264d1`):
+- Branch `0x1e59cc8`: reset internal report `0x10cfc`: `[0]=1`,
+  `[1..4]=0x80`, `[5..7]=0`; hat from key1&0xF via `tbh 0x1e59d00`: 1→0,
+  2→4, 3→0, 4→2, 5→7, 6→5, 7→7, 8→2, 9→1, 10→3, 11→1, 12→6, 13→15,
+  14→5, 15→7, 0→15; store hat in `[5]`.
+- `[6]`: initial bits `bit0=key1 b4`, `bit1=key1 b5`, `bit6=key1 b6`,
+  `bit7=key1 b7`; if key1 b12 → bit2 and `[8]=h[0xfb0c]*255/1023`; if
+  b13 → bit3 and `[9]=h[0xfb0e]*255/1023`; if b19 → bit4; if b20 → bit5.
+- `[5]` high bits: `bit5=key1 b14`, `bit6=key1 b15` (sign of low16),
+  `bit4=key1 b16`, `bit7=key1 b17`.
+- `[7]`: `bit0=key1 b18`, `bit1=key1 b21`, and if any key1 bits
+  8/10/22/29/30 set: `bit3=b8`, `bit4=b10`, `bit5=b22`, `bit6=b29`,
+  `bit7=b30`.
+- Telemetry `0x10d08` (44 B) initialized at `0x1e5b064`: zero/dummy bytes,
+  `0x10d08[0]=(key1 b9?1)|(key1 b11?2)|(key1 b24?4)|(key1 b28?8)`;
+  `0x10d92` (`r13+5042`) gets `h[0xfa9a]` BE at +0/+1, `b[0xfa0c]` at +6,
+  `(b[0x12019]!=0)?1:0` at +7; `b[0x10d99]`: bit1=`b[0x1201a]!=0`,
+  bit2=`b[0x1001c]!=0`, bit3=`b[0x100d0]==0`.
+- Axes `[1..4]` from pointer `[sp+4]` (`r5`): `[1]=b[r5+1]+0x80`;
+  `[2]=((h[r5+2]>>8)^0x7f)` if high byte !=0 else `0x80`; `[3]=b[r5+5]+0x80`;
+  `[4]=((h[r5+6]>>8)^0x7f)` if high byte !=0 else `0x80`.
+- Copies 64 B `0x10cfc→0x109fc` via `0x1127a8` at `0x1e5b18a`; feature/rumble
+  block `0x1e5b196..0x1e5b4f0` checks `b[0xfa05]`, USB ready, flags
+  `b[0xfa6c]` (`r13+0x2d4`), `b[r13+2]`, `b[0xfc58]` (+0x2d8), `b[0xfc5c]`
+  (+0x2dc), `b[0xfc60]` (+0x2e0), `b[0x11bc]`, `b[0x11fc]`, builds/sends
+  `10 42 54 xx` 64-byte feature reports or `0x020000??` commands, may
+  overwrite `0x109fc`; normal 64 B PID5437 send when no feature pending:
+  `0x1e5b4de` sets `b[0x10ba]=0`, `b[0x10bb]=0xcc`, goto `0x1e5b33c`
+  (`[r13+708]=1`, `r0=2,r2=64,r1=r4`) → `0x1e5b348` calls `0x1e1db5c`
+  (r4 = `0x109fc`; needs final verify of `r4` live value).
+
+**Shared descriptor-processing block `0x1e5a738..0x1e5a910`** (partially decoded):
+- Checks `b[0xf980+0x988]` (`0x10308`) → optional `0x1e1d37c`;
+  `0x1e02168` gets profile ptr `r12`; zeroes 8-byte output `[sp+96]`;
+  `r7=r12+0x42`; calls `0x1e1d480(desc, desc[4], id, &[sp+96])` for 20 button
+  descriptors IDs 1..17, 31, 18, 32, 19, 20:
+  - IDs 1..17: `r7+7*(id-1)`, enable `desc+4`.
+  - ID31 at `r12+0xb9` (desc ptr; enable `r12+0xbd`), ID18 at `r12+0xc0`
+    (enable `+0xc4`), ID32 at `r12+0xc7` (enable `+0xcb`).
+  - ID19 at `r12+0xd3` (enable `+0xd7`); ID20 at `r12+0xef` (enable `+0xf3`).
+- Then `r5_r4=d[sp+96]`, `r7=r9&r8`, calls `0x1e1d3a8(r12)`; if `(r7&r5)==0`
+  goto `0x1e5a9f0`; else writes report struct at `r13+2432` with
+  `b[r0+8]=r10`, `b[r0+9]=r1`, `d[r0+0]=r3_r2`, `b[0xf980+162]=r11`,
+  `b[0xf980+163]=r6`, goto `0x1e59250`.
+- (Note: descriptor slot offsets in §4.12 (`r9+0x42..` 7B stride) vs the
+  `0x1e5a738` walker differ by +1/+2 because the walker points at the active
+  byte field, not slot base; reconcile when decoding `0x1e1d480`.)
+
+**Telemetry/feature loop blocks** (partially decoded):
+- `0x1e5a4d4` builds a 13-byte struct `0x10584` from `r13+7404`/`7405` and
+  `0x1e1d4f8`, `0x1e1d58c`, `0x1e003c6`; checks bytes 205/183/181/182/233/
+  234/226 mapping flags `b[0x10586]`/`b[0x10587]`; accumulates telemetry ints
+  into `h[0xfb0c]/h[0xfb0e]` via `r13+596`.
+- `0x1e5abee` copies `h[0xfb0c]`? (`r13+596`) into `r13+2270`; `0x1e5ac12`
+  calls `0x1e1d58c`, `0x1e5ac3a` calls `0x1e003c6`, returns `0x1e5953c`.
 
 ### 4.11 2.4 GHz dongle link
 
@@ -1110,6 +1310,10 @@ confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
   HID report descriptor offsets (re-verified by `hid_desc_scan.py`).
 - GIP/XInput/HID log strings and handler regions (`0x1e017a8`, `0x1e02b18`,
   boot-RAM GIP code).
+- Mode enum mapping (`0x1e0212c`) and USB PID↔mode correspondence (mode4
+  1003/0158, mode5 1022, mode6 100a, mode8 6700, PID5437); complete report
+  layouts for modes 4/5/6/8 and PID 0x5437 including hat tables, button bit
+  masks and trigger/axis placement (§4.12.1).
 
 **Inferred / hypotheses (do not treat as facts):**
 - PB3/PB10 as G7 Pro hall triggers (matches C2/shared code and analog pin

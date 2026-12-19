@@ -73,6 +73,27 @@ collection, plus Xbox BT/GIP. So the hardware/radio/SDK can do the desired
 missing piece is open custom logic (QMK-like layers/macros) rather than radio
 capability.
 
+## Stock report pipeline, protocol modes and mode↔PID map (verified)
+
+Per-tick input/profile/report builder `0x1e57208` (boot-RAM `0x02005144`,
+called from `keyscantask` loop `0x1e1e846` and `joypadtask`); details in
+`notes/07-stock-firmware-re-map.md` §4.12/§4.12.1. Summary:
+- Mode enum helper `0x1e0212c`: `b[0xf980+0x58c]`→4 (`b[+0x32c]==0` PID
+  `0x1003`, else PID `0x0158`), `b[+0x588]`→6 (PID `0x100a`, XInput 20-byte
+  report, product string "Xbox 360 Controller for Windows"), `b[+0x41c]`→5
+  (PID `0x1022`, 37-byte `0x43` report + 10-byte fallback), `b[+0x420]`→8
+  (PID `0x6700`, 17-byte HID-style report), `b[+0x580]`→PID `0x5437`
+  (64-byte vendor-feature report); default PID `0x1022`.
+- Device descriptor selector `0x1e00d6a` picks 18-byte records from table
+  `0x1e28866` (all VID `0x3537`, bcdDevice `0x0255`) or `0x1e264d1` for
+  `0x5437`; PID↔mode mapping confirmed by matching mode branches to
+  descriptor offsets (`+0x24` 1003, `+0x36` 0158, `+0xfc` 100a, `+0x10e`
+  6700, base 1022).
+- Shared 64-byte outgoing buffer `0x109fc`; send wrapper `0x1e1db5c`
+  (transport `0x1e04a1c`); internal report `0x10cfc`; output array `0x11604`.
+- Mode 6/5/4/8/PID5437 layouts and all hat tables verified from vendor
+  disassembly (§4.12.1 of note 07).
+
 ## Disassembly map update (see `notes/07-stock-firmware-re-map.md`)
 
 First-pass static map and verified Mac tool workflow are in
