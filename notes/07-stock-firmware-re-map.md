@@ -6,9 +6,11 @@ Image: `binaries/g7pro-official/extracted/controller-v255/dec/app.bin`
 - size 391,684 B (`0x5fa04`), XIP base/entry `0x01E000C0` (confirmed by `pi32fw base`)
 - build date string `Nov 25 2026` at VA `0x1e27fa4` (file `0x27ee4`)
 
-Status: first-pass static map (2026-12-19). **No code was executed on hardware
-for this pass**; all findings are from static disassembly/strings/data. Confidence
-labels below are explicit.
+Status: second-pass static map (2026-12-19): board pin-init sequence and the
+main button scan (`0x1e08d00` + phase helper) are decoded register-by-register
+(§4.1/§4.2); other sections remain a first-pass map. **No code was executed on
+hardware for this pass**; all findings are from static disassembly/strings/data.
+Confidence labels below are explicit.
 
 ## Address conventions (important)
 
@@ -83,6 +85,25 @@ Observed:
     etc.) — treat bytes after `tbb`/`tbh` as data and decode tables separately;
   - boot-RAM block code is listed at its flash VA; call targets into flash can
     be wrong without the 25-bit wrap fix.
+- **pi32 conditional/bit-test semantics verified by compiling test cases**
+  with the same `pi32v2-clang -mcpu=r3` (use vendor `pi32v2-objdump` output;
+  `pi32fw` misprints some of these):
+  - `20 ea <imm8> <mask8>` block and `30 ea <imm8> <mask8>` block:
+    `20 ea` runs the then/else block when `(reg & mask) == 0`; `30 ea` runs it
+    when `(reg & mask) != 0` (vendor objdump prints this correctly; `pi32fw`
+    prints both as `!= 0`). `ifcnt`/`elsecnt` = halfword-1 bits 14-15 / 12-13
+    (`then` count = `ifcnt+1`, `else` count = `elsecnt`).
+  - 4-byte short bit-test branch `50 e8 <b2> <b3>`: mask =
+    `1 << (b3 >> 3)`, **sense = bit1 of `b3`** (`b3 & 2` set -> branch when
+    `(reg & mask) != 0`; clear -> branch when `(reg & mask) == 0`). Example:
+    `50 e8 63 5a` = bit 11 (`0x800`), branch if set; `50 e8 04 08` = bit 1
+    (`0x2`), branch if clear.
+  - Short conditional branches `00 44` branch when `r0 == 0`, `80 44` branch
+    when `r0 != 0` (both verified with clang `-O0`).
+  - `tbb`/`tbh` inline jump tables: entry × 2 relative to the address
+    immediately after the table instruction (treat table bytes as data).
+  - `uextra(r,p:k,l:1)` is 0-based bit extraction; `jmnz`-style `50 e8` mask is
+    computed as above (`last byte >> 3` is the bit index).
 - `pi32fw strings --refs` did not report xrefs in this build (JSON
   `referenced_by` empty for sampled strings). Workarounds used:
   - c2 `fw-re/sdk/strxref.py` copied to temp with `XIP = 0x1E000C0`
@@ -258,48 +279,84 @@ tiny event/state stubs; `0x1e0e1e8` handles `intent action == 2` by calling
 
 - Main board/pad init is in the `dongle` app START handler **`0x1e0baa4`**
   (with `app_core` task `0x1e48ba2` doing earlier clock/power/config setup and
-  `main` doing SDK init). `0x1e0beaa..0x1e0c0b8` contains a direct sequence of
-  port register bit operations. Registers:
-  `JL_PORTA=0x1e5000`, `JL_PORTB=0x1e5040`, `JL_PORTC=0x1e5080`,
-  `JL_PORTD=0x1e50c0`; fields `OUT+0, IN+4, DIR+8, DIE+0xc, PU+0x10, PD+0x14`.
-  SDK `gpio.h` enum: `GPIO_OUT=0, GPIO_IN=1`.
+  `main` doing SDK init). Inside it: `r10 = 0x1e279d0` (string base),
+  `r11 = 0xf980` (gamepad state base, set at `0x1e0be4c`), `r15 = 0x1e2b9e0`.
+  `0x1e0beaa..0x1e0c0b8` is a direct sequence of port register bit operations
+  (all decoded below from vendor objdump). Port bases/fields confirmed against
+  SDK `br23.h`:
+  - `PORTA=0x1e5000`, `PORTB=0x1e5040`, `PORTC=0x1e5080`, `PORTD=0x1e50c0`;
+    each is 0x40 bytes apart, fields `OUT+0, IN+4, DIR+8, DIE+0xc, PU+0x10,
+    PD+0x14, HD0+0x18, HD+0x1c, DIEH+0x20`.
+  - SDK `gpio.h` enum: `GPIO_OUT=0, GPIO_IN=1`. Outputs normally also have
+    `DIE=1`.
+  - In this function `r5 = 0x1e5000` (PORTA base) and `r8 = 0x1e5084`
+    (`PORTC.IN` pointer): `[r8+4]=PORTC.DIR`, `[r8+8]=PORTC.DIE`,
+    `[r8+12]=PORTC.PU`, `[r8+16]=PORTC.PD`, `[r8+0x3c]=PORTD.OUT`,
+    `[r8+0x44]=PORTD.DIR`, `[r8+0x48]=PORTD.DIE`, `[r8+0x4c]=PORTD.PU`,
+    `[r8+0x50]=PORTD.PD`.
+
+- **P33/PR helper pair used for PR0/PR1** (P33 registers accessed via SPI
+  helpers `0x02000058` read / `0x020000a0` write; `0x8098=PR_IN`,
+  `0x8099=PR_OUT`, `0x809a=PR_DIR`, `0x809b=PR_DIE`, `0x809c=PR_PU`,
+  `0x809d=PR_PD`, `0x80a5=PR_PWR`; matches SDK `p33.h`):
+  - `0x1e07856(pin)`: sets `R3_PR_DIR` bit = 1 (input; `c2` reference uses the
+    same convention).
+  - `0x1e07878(pin,val)`: sets/clears `R3_PR_PU` bit to `val`.
+  - `0x1e078aa(pin)`: clears `R3_PR_PD` bit.
+  - `0x1e078ce(pin,val)`: sets/clears `R3_PR_DIE` bit to `val`.
+  - `0x1e08b76(pin)`: returns `(R3_PR_IN >> pin) & 1`.
+  (`c2-open-firmware` uses `P33_CON_SET(R3_PR_DIR,n,1,1)` etc. for its PR0/PR1
+  hall-trigger end stops, confirming bit=1 means input.)
+
 - Decoded writes (address order; some pins are touched again elsewhere, so
   treat as observed setup, not final pin function):
 
 | VA | Pin | Registers changed (decoded) |
 |---|---|---|
-| `0x1e0beaa` | PA15 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0beba` | PB1 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0beca` | PB2 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0bef8` | PB11 | PU=1, PD=0, DIR=in, DIE=1 |
+| `0x1e0beaa` | PA15 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0beba` | PB1 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0beca` | PB2 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0bedc` | PR0 | helper calls: DIR=1 (in), PU=1, PD=0, DIE=1 (pull-up digital input) |
+| `0x1e0bef8` | PB11 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
 | `0x1e0bf08` | PB3 | PU=0, PD=0, DIR=in, DIE=0 (analog input) |
 | `0x1e0bf18` | PB10 | PU=0, PD=0, DIR=in, DIE=0 (analog input) |
 | `0x1e0bf28` | PA12 | PU=0, PD=0, DIR=in, DIE=0 (analog input) |
-| `0x1e0bf38` | PD5 | PU=0, PD=0, DIR=out, DIE=1, OUT=0 |
-| `0x1e0bf4c` | PC1 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0bf5c` | PC2 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0bf6c` | PA11 | PU=0, PD=1, DIR=in, DIE=1 (pull-down input) |
-| `0x1e0bf7c` | PA2 | PU=0, PD=1, DIR=in, DIE=1 (pull-down input) |
-| `0x1e0bf8c` | PC0 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0bfb8` | PB9 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0bfc8` | PC7 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0bfd8` | PB8 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0bfe8` | PA4 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0bff8` | PA5 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0c008` | PA7 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0c018` | PA13 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0c028` | PC4 | PU=0, PD=0, DIR=in, DIE=0 (digital disabled) |
-| `0x1e0c038` | PA8 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0c048` | PA6 | PU=0, PD=0, DIR=out, DIE=1, OUT=0 |
+| `0x1e0bf38` | PD5 | PU=0, PD=0, DIR=out, DIE=1, OUT=0 (output low) |
+| `0x1e0bf4c` | PC1 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0bf5c` | PC2 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0bf6c` | PA11 | PU=0, PD=1, DIR=in, DIE=1 (pull-down digital input) |
+| `0x1e0bf7c` | PA2 | PU=0, PD=1, DIR=in, DIE=1 (pull-down digital input) |
+| `0x1e0bf8c` | PC0 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0bf9e` | PR1 | helper calls: DIR=1 (in), PU=1, PD=0, DIE=1 (pull-up digital input) |
+| `0x1e0bfb8` | PB9 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0bfc8` | PC7 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0bfd8` | PB8 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0bfe8` | PA4 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0bff8` | PA5 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0c008` | PA7 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0c018` | PA13 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0c028` | PC4 | PU=0, PD=0, DIR=in, DIE=0 (analog input) |
+| `0x1e0c038` | PA8 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0c048` | PA6 | PU=0, PD=0, DIR=out, DIE=1, OUT=0 (output low at `0x1e0c060`) |
 | `0x1e0c06c` | PA10 | PU=0, PD=0, DIR=in, DIE=0 (analog input) |
-| `0x1e0c07c` | PB5 | PU=1, PD=0, DIR=in, DIE=1 |
-| `0x1e0c08c` | PC3 | PU=0, PD=0, DIR=in, DIE=1 |
-| `0x1e0c09c` | PA14 | PU=0, PD=0, DIR=out, DIE=1, OUT=1 |
-| `0x1e0c0b0` | PA1 | PU=0, PD=0, DIR=out (OUT not changed here) |
+| `0x1e0c07c` | PB5 | PU=1, PD=0, DIR=in, DIE=1 (pull-up digital input) |
+| `0x1e0c08c` | PC3 | PU=0, PD=0, DIR=in, DIE=1 (digital input, no pull) |
+| `0x1e0c09c` | PA14 | PU=0, PD=0, DIR=out, OUT=1 (set twice; DIE not touched here) |
+| `0x1e0c0b0` | PA1 | PU=0, PD=0, DIR=out (OUT and DIE not touched here) |
 
-Earlier in the same function at `0x1e0bc48` PC4 is set input + pull-up +
-digital-in (`PU=1, PD=0, DIR=in, DIE=1`), then SPI1 (`0x1e1d00`) is
-configured at `0x1e0bc72..0x1e0bcc0`; PC4 is later changed at `0x1e0c028`.
+Summary by initial function:
+- input pull-up digital: **PA15, PB1, PB2, PB11, PC1, PC2, PC0, PC7, PB9, PB5,
+  PR0, PR1**
+- analog input (no pull, DIE=0): **PB3, PB10, PA12, PC4, PA10**
+- input pull-down digital: **PA11, PA2**
+- input digital no pull: **PB8, PA4, PA5, PA7, PA8, PA13, PC3**
+- output low: **PD5, PA6**; output high: **PA14**; output (state not set
+  here): **PA1**
+
+Earlier in the same function at `0x1e0bc48..0x1e0bc5a` PC4 is first set
+input + pull-up + digital-in (`PU=1, PD=0, DIR=in, DIE=1`), then SPI1
+(`0x1e1d00`) is configured at `0x1e0bc72..0x1e0bcc0` (plus an index table at
+`r15=0x1e2b9e0`); PC4 is later changed to analog input at `0x1e0c028`.
 Follow control flow before treating any pin state as final.
 
 Other board setup in `app_core` task `0x1e48ba2`:
@@ -315,41 +372,134 @@ Note: these pin directions are confirmed register-level writes; **which
 physical component each pin serves on the G7 Pro is not yet confirmed** except
 where a driver string/function ties to it (below).
 
-### 4.2 Buttons / key scanning
+### 4.2 Buttons / key scanning (decoded)
 
-- **Main input scan: `0x1e08d00`** (1368 instructions; `pi32fw funcs` entry
-  `sub_01e08d00`). This is the routine that fills the raw button word at
-  RAM `0xf980 + 0x5d8` (index `0x176<<2`), and also calls stick/trigger
-  processing (below).
-  - Reads port inputs through `r6 = 0x1e5000` (PORTA base): `[r6+4]` =
-    PORTA IN, `[r6+0x44]` = PORTB IN, `[r6+0x84]` = PORTC IN, and rewrites
-    PU/PD/DIR registers to switch scan phases.
-  - `0x1e08d0e` clears the key word (`[0xf980+0x5d8] = 0`), `0x1e08d14`
-    clears the next word (`+0x5e0`? index +3 -> 0x179).
-  - Sets key-word bits conditionally (`or [r5+0x5d8], bit`), e.g. observed
-    direct mappings: `[PORTB IN & 0x2] -> bit 17`, `[PORTB IN & 0x4] -> bit 16`,
-    `[PORTA IN & 0x8000] -> bit 14`, `[PORTC IN & 0x1] -> bit 24`; many bits
-    come through scan-phase helpers `0x1e08b76` (reads P33 register via
-    `0x02000058` with `r0=0x8098`, bit-select) and `0x1e08b92` (drives scan
-    lines on PORTA/B/C/D), so a full bit -> button table needs the scan phases
-    decoded (open).
-  - `0x1e091cc..0x1e091d8` also handles a `PB9`/`PB?`/`PA?` group and writes
-    second key word at `0xf980+0x5e4`.
+- **Main input scan: `0x1e08d00`** (called from `joypadtask` at `0x1e191f8`;
+  `pi32fw funcs` entry `sub_01e08d00`). It fills two raw key words in the
+  `0xf980` state: **key1 at `0xf980+0x5d8`** (dword index 374) and **key2 at
+  `0xf980+0x5e4`** (dword index 377), alongside stick/trigger processing.
+  - `r5 = 0xf980`; `r6 = 0x1e5000` (PORTA base); `r4 = r6+68 = 0x1e5044`
+    (PORTB.IN pointer; `[r4+0]=PORTB.IN`, `[r4+64]=PORTC.IN`,
+    `[r4+76]=PORTC.PU`, ...); `r7 = r4+64 = 0x1e5084` (PORTC.IN pointer inside
+    the phase scan).
+  - Prologue: clears key1 and key2, sets `b[0xf980+0x5e8]=1` and
+    `b[0xf980+0x5ec]=1`, then configures **PA13** as output high
+    (`PU/PD` clear, `DIR=0`, `DIE=1`, `OUT|=0x2000`) at `0x1e08d2e..0x1e08d3e`.
+  - **Stick/trigger section** `0x1e08d42..0x1e08f22` (before keys):
+    if `b[0xf980+0x628] == 0`, calls `delay(200)` (`0x1e03c52`) and jumps to
+    the key pre-phase at `0x1e08f24`; otherwise calls `0x1e1e8b8`, stores
+    `b[0xf980+0x99]`, and runs either the normal stick path
+    (`0x1e0865e` on state at `0xf980+0x150c` / `0xf980+0x155a`; masked output
+    stored at `h[0xf980+0x190..0x19e]`) or the alt path via boot-RAM
+    `0x02003ca0` (with `0x1e0853a`), gated by `b[0x1ed4]`/`b[0x25fc]`,
+    `b[0x213a]`, etc. The trigger field copies at `0xf980+0x19c/0x19e` are in
+    this section too; see §4.4 for what still needs mapping.
+
+- **Pre-phase direct key reads (`0x1e08f24..0x1e08f7a`)** — read before any
+  scan phase; bits 14..18 of key1:
+  - `PORTB.IN & 0x2` (PB1 **high**) -> key1 **bit17** (`0x20000`)
+  - `PORTB.IN & 0x4` (PB2 **high**) -> key1 **bit16** (`0x10000`)
+  - `0x1e08b76(0)` != 0 (PR0 **high**) -> key1 **bit15** (`0x8000`)
+  - `PORTA.IN & 0x8000` (PA15 **high**) -> key1 **bit14** (`0x4000`)
+  - enables pull-ups: PC0 (`PORTC.PU|=0x1`, `0x1e08f62`), PB9
+    (`PORTB.PU|=0x200`, `0x1e08f66`), PC7 (`PORTC.PU|=0x80`, `0x1e08f6a`)
+  - `PORTB.IN & 0x800 == 0` (PB11 **low**) -> key1 **bit18** (`0x40000`)
+    (`50 e8 63 5a` jumps over it when PB11 is high)
+  - Then a combo/feature gate: if `b[0xf980+0x8d] == 6` (vendor offset 141,
+    not 0x80d) and `b[0xf928] == 0x11`, code at `0x1e08f90..0x1e09038` runs
+    (gated further by `b[0xf980+0x58c]` etc.; not yet decoded). Otherwise it
+    continues at `0x1e09050` (normal phase scan). The feature block itself
+    either jumps to `0x1e0920a` (when `b[0xf980+0x58c]==0`) or starts at
+    `0x1e0903a`; both paths reach the phase scan.
+
+- **Scan-line setup helper `0x1e08b92(phase)`** — `tbb r1` table at
+  `0x1e08ba2` bytes `03 16 31 54 81` -> cases:
+  | phase | case VA | driven line = output low | other test lines | PA13 |
+  |---:|---|---|---|---|
+  | 1 | `0x1e08ba8` | PB8 (DIR=out, DIE=1, OUT=0) | PA4, PA5, PA7 analog (DIR=in, DIE=0, PU=PD=0) | out high |
+  | 2 | `0x1e08bce` | PA4 | PB8, PA5, PA7 analog | out high |
+  | 3 | `0x1e08c04` | PA5 | PB8, PA4, PA7 analog | out high |
+  | 4 | `0x1e08c4a` | PA7 | PB8, PA4, PA5 analog | out high |
+  | 5 | `0x1e08ca4` | (none; PB8/PA4/PA5/PA7 all analog) | — | out **low** |
+  Each case ends with `r0 = 20; goto 0x1e03c52` (delay 20) via the common
+  tail at `0x1e08cfa`.
+
+- **Key1 (`[0xf980+0x5d8]`) full bit map** (all reads are gated by the current
+  phase; `low` = pin is 0, `high` = pin is 1):
+
+  | bit | mask | source | polarity / phase |
+  |---:|---|---|---|
+  | 0 | `0x1` | PC0 | low, phase 2 (`0x1e090b0..0x1e090c2`) |
+  | 1 | `0x2` | PR1 (helper `0x1e08b76(1)`) | low, phase 2 |
+  | 2 | `0x4` | PB9 | low, phase 2 |
+  | 3 | `0x8` | PC7 | low, phase 2 |
+  | 4 | `0x10` | PC0 | low, phase 4 (`0x1e09116..0x1e09120`) |
+  | 5 | `0x20` | PR1 | low, phase 4 |
+  | 6 | `0x40` | PC1 | low, phase 5 |
+  | 7 | `0x80` | PC2 | low, phase 5 |
+  | 8 | `0x100` | PC0 | low, phase 5 |
+  | 9 | `0x200` | PB9 | low, phase 5 |
+  | 10 | `0x400` | PR1 | low, phase 5 |
+  | 11 | `0x800` | PC7 | low, phase 5 |
+  | 12 | `0x1000` | virtual (trigger processing `0x1e16dba` sets it) | — |
+  | 13 | `0x2000` | virtual (trigger processing `0x1e16de4` sets it) | — |
+  | 14 | `0x4000` | PA15 | **high**, pre-phase |
+  | 15 | `0x8000` | PR0 | **high**, pre-phase |
+  | 16 | `0x10000` | PB2 | **high**, pre-phase |
+  | 17 | `0x20000` | PB1 | **high**, pre-phase |
+  | 18 | `0x40000` | PB11 | **low**, pre-phase |
+  | 19 | `0x80000` | PB9 | low, phase 3 |
+  | 20 | `0x100000` | PC7 | low, phase 3 |
+  | 21 | `0x200000` | PC7 | low, phase 1 |
+  | 22 | `0x400000` | PC7 | low, phase 4 |
+  | 23 | `0x800000` | (unused) | — |
+  | 24 | `0x1000000` | PC0 | low, phase 1 |
+  | 25-27 | — | (unused) | — |
+  | 28 | `0x10000000` | PB9 low phase 4, **OR** (`dword[0xf980+0x1bf0]!=0 && h[0xf980+0x1cc4]!=0`) | (`0x1e09134..0x1e0915c`) |
+  | 29 | `0x20000000` | PR1 | **low**, phase 1; also clears `b[0xf980+0x5e8]=0` |
+  | 30 | `0x40000000` | PB9 | **low**, phase 1; also clears `b[0xf980+0x5ec]=0` |
+  | 31 | `0x80000000` | (unused) | — |
+
+- **Key2 (`[0xf980+0x5e4]`)**: bit0 = PA11 **high** (`PORTA.IN & 0x800`),
+  bit1 = PA2 **high** (`PORTA.IN & 0x4`), both read after phase 5 at
+  `0x1e091cc..0x1e091e4`.
+
+- **Cleanup (`0x1e091e8..0x1e09208`)**: clears pull-ups on PC0 (PORTC.PU
+  bit0), PB9 (PORTB.PU bit9), PC7 (PORTC.PU bit7); configures PA13 as output
+  low (`PU/PD` clear, `DIR=0`, `DIE=1`, `OUT &= ~0x2000`).
+
+- **Polarity caveat**: bits 0-11, 19-24 and 28-30 are set when the scanned pin
+  is **low** (pull-up matrix), while bits 14-17 are set when PA15/PR0/PB2/PB1
+  are **high** and bit15 is PR0 high while PR1 is read active-low. Do not
+  assume active-low for bits 14-17 without hardware confirmation; consumers
+  treat key1 bit=1 as pressed, so those pins are either externally inverted or
+  wired active-high. (Power-on debug names below are PS-style shared labels
+  and should not be taken as physical G7 Pro button labels.)
+
+- **Power-on button log/flag handler `0x1e0c37a..0x1e0c454`** (inside
+  `0x1e0baa4`; `r11=0xf980`, `r4=0x176`, reads `dword[0xf980+0x5d8]`; all
+  strings relative to `r10=0x1e279d0`):
+  | key1 bit | test | log string (VA) | flag set in `0xf980+...` |
+  |---:|---|---|---|
+  | 14 (`0x4000`) | at `0x1e0c382` | `power on Cross press` (`0x1e29675`) | — |
+  | 16 (`0x10000`) | `0x1e0c392` | `power on square press` (`0x1e29a11`) | `0x598=1` |
+  | 15 (`0x8000`) | `0x1e0c3b0` | `power on Circule press` (`0x1e29ba1`) | `0x59c=1` |
+  | 17 (`0x20000`) | `0x1e0c3ce` | `power on Triangle press` (`0x1e29e7d`) | `0x5a0=1` |
+  | 18 (`0x40000`) | `0x1e0c3ec` | `power on PS press` (`0x1e28cf9`) | `0x5a4=1` |
+  | 19 (`0x80000`) | `0x1e0c408` | `power on Share press` (`0x1e2968b`) | `0x5a8=1` |
+  | 20 (`0x100000`) | `0x1e0c424` | `power on Options press` (`0x1e29bb9`) | — |
+  After those it calls phase helper(4) (`0x1e0c434`), checks `PORTC.IN & 1`
+  (`[r8+0]`) == 0 -> `power on L1 press` (`0x1e28d0c`), then calls
+  `0x1e08b76(1)` (PR1) and if 0 (low) -> `power on R1 press` (`0x1e28d1f`).
+  Note `L1`/`R1` use PC0 low / PR1 low in phase 4, matching key1 bit4 = PC0
+  low and bit5 = PR1 low; the rest of the bits are not named here yet.
+
 - **Keyscan task**: entry `0x1e1e846`; loop at `0x1e1e868` waits on
   `0x0200b132`, handles messages `0x4000c8`/`0x4000ca`, allocates 0x800/0x200
   buffers via `0x1e0932a`/`0x1e12f16`. Its exact relation to `0x1e08d00`
-  (whether it owns a timer/queue that drives the scan or is auxiliary) is an
-  open item; `0x1e191f8` (inside joypadtask) is a confirmed caller of
+  (whether it owns a timer/queue that drives the scan or is auxiliary) is
+  still open; `0x1e191f8` (inside `joypadtask`) is a confirmed caller of
   `0x1e08d00`.
-- Debug/power-on key names: strings at `0x1e29675` `power on Cross press`,
-  `power on square press` (`0x1e29a11`), `power on Triangle press`
-  (`0x1e29e7d`), `power on PS press` (`0x1e28cf9`), `power on Share press`
-  (`0x1e2968b`), `power on Options press` (`0x1e29bb9`), `power on L1 press`
-  (`0x1e28d0c`), `power on R1 press` (`0x1e28d1f`) are referenced inside
-  `0x1e0c386..0x1e0c450` in the `dongle` START handler, by testing raw key
-  bits `0x38,0x40,0x3c,0x44,0x48,0x4c,0x100000` of the same word
-  (`[0xf980 + r4<<2]`, `r4=0x176`). Names are PS-style shared naming; do not
-  assume G7 Pro labels.
 - Also `[JOYPADTASK]` logs at `0x1e2cc67` (`wire pc set:USB_PC`) and
   `0x1e2d437` (`wire xbox set:USB_XBOX`).
 
@@ -625,9 +775,12 @@ where a driver string/function ties to it (below).
 - `joypadtask` entry `0x1e17360`, message loop `0x1e19756` dispatching
   0x400001..0x400019 via `tbb` table `0x1e19768`; input scan caller
   `0x1e191f8`.
-- Input scan `0x1e08d00` writes key mask at `0xf980+0x5d8`; port register
-  access pattern; helper `0x1e08b76`/`0x1e08b92`.
-- Explicit pin configuration sequence in §4.1 (register effects).
+- Input scan `0x1e08d00`: complete key1 (`0xf980+0x5d8`) and key2
+  (`0xf980+0x5e4`) bit map, scan phase helper `0x1e08b92` (5 phases), P33 read
+  helper `0x1e08b76`, pin pull-up setup and cleanup; power-on button log/flag
+  handler `0x1e0c37a..0x1e0c454`.
+- Explicit pin configuration sequence in §4.1 (register effects) and P33/PR
+  helper semantics (`0x1e07856/0x1e07878/0x1e078aa/0x1e078ce`).
 - hjc723 UART open `0x1e074b2` called from `0x1e0be38`; stick processing
   `0x1e0865e`/`ScanStickInit`; ADC read helper `0x1e08158`/ADC IRQ `0x1e53a90`
   with channels 6/9/0xf/0x50000f; I2C init/logs and qmi8658/lsm6ds error
@@ -649,11 +802,19 @@ where a driver string/function ties to it (below).
   I2C pins likely PB4/PB6 from `0x1e07ffa` but not cross-checked against G7
   Pro PCB.
 - Motor outputs/PWM channels/pins and LED pin mapping not yet resolved.
+- Active polarity of key1 bits 14-17 (PA15/PR0/PB2/PB1 read high, unlike the
+  low-active matrix pins) and which physical G7 Pro buttons each key1/key2 bit
+  maps to (power-on log names are inherited PS-style labels).
 - 2.4G path active on controller vs shared/dongle code not distinguished.
 
 **Open questions (see also prioritized next steps):**
-- Exact key-mask bit -> physical button mapping across scan phases.
-- Key scan phases/timing and role of `keyscantask` vs `0x1e08d00` caller.
+- Finish mapping key1/key2 bits to physical G7 Pro buttons: decode trigger
+  virtual bits 12/13 (`0x1e16d6c`/`0x1e16e18`), stick/trigger calibration
+  consumers `0x1e17810`/`0x1e17a92`, and the remap/combo function
+  `0x1e1b7e4..0x1e1d170`; validate bits 14-17 polarity on hardware.
+- Key scan timing and role of `keyscantask` vs `0x1e08d00` caller; decode the
+  combo/feature gate block `0x1e08f90..0x1e09038` (`b[0xf980+0x8d]==6 &&
+  b[0xf928]==0x11`).
 - Trigger ADC slot allocation/calibration fields; trigger end-stop/PR pins?
 - IMU chip/address, SCC/auth chip presence, I2C bus pins.
 - Rumble motor pin/channel mapping and duty/level table.
@@ -671,11 +832,13 @@ where a driver string/function ties to it (below).
    build an SDK `sdk.elf` and run `sdkmatch.py` / compare helper shapes), then
    adapt `pinscan.py` (`--gpio2reg`, `--helpers`, `--ramblk 0x1e520c4 0xda00`)
    and record every pin setup with address/confidence.
-2. **Decode the key scan completely**: parse `0x1e08d00` scan phases
-   (`0x1e08b92` cases) and `0x1e08b76` P33 reads; enumerate key-word bits and
-   correlate with `power on <name> press` handler bits at `0x1e0c386..` and
-   HID report maps. Cross-check by toggling one button on stock hardware and
-   observing a debug log/UART if available.
+2. **Key scan -> physical buttons (phases + bits decoded, labels open)**:
+   the scan phases, key1/key2 bit map and power-on log handler are decoded in
+   §4.2. Remaining: decode consumers `0x1e16d6c`/`0x1e16e18` (trigger virtual
+   bits 12/13), `0x1e17810`/`0x1e17a92` (calibration), `0x1e1b7e4..0x1e1d170`
+   (remap/combo) and the HID/gamepad report builders to tie each bit to physical
+   G7 Pro buttons; validate active-high bits 14-17 against hardware (or a
+   non-invasive debug log).
 3. **Trace trigger + stick data path**: follow `0x1e53a90` ADC slot store ->
    `0x1e08d00` trigger/stick fields -> HID report (XInput/HID/gamepad
    descriptor fields). Confirm whether sticks come from hjc723 UART or ADC and
@@ -713,8 +876,11 @@ where a driver string/function ties to it (below).
 | keyscan entry | `0x1e1e846` | created at `0x1e12a28` |
 | hw_i2c task entry | `0x1e1299a` | created at `0x1e0dfec` |
 | btstack / btctrler | `0x1e0fefe` / `0x1e3480e` | entries |
-| input scan | `0x1e08d00` | key mask `0xf980+0x5d8` |
-| key scan helpers | `0x1e08b76`, `0x1e08b92` | P33 read / scan-line config |
+| input scan | `0x1e08d00` | key1 `0xf980+0x5d8`, key2 `0xf980+0x5e4`; §4.2 bit map |
+| key scan helpers | `0x1e08b76`, `0x1e08b92` | P33 PR_IN bit read / 5-phase scan-line config |
+| PR pin helpers | `0x1e07856`, `0x1e07878`, `0x1e078aa`, `0x1e078ce` | R3_PR_DIR / PU / PD-clear / DIE |
+| board pin init | `0x1e0beaa..0x1e0c0b8` | explicit port pin table in §4.1 |
+| power-on key log | `0x1e0c37a..0x1e0c454` | `power on <name> press` bits/flags |
 | stick processing | `0x1e0865e` | `ScanStickInit` `0x1e08740` |
 | hjc723 UART open | `0x1e074b2` (call at `0x1e0be80`) | strings `0x1e28c87`/`0x1e2932f` |
 | ADC read / IRQ | `0x1e08158` / boot-RAM `0x1e53a90` (RAM `0x19cc`) | channels 6/9/0xf/0x50000f |
