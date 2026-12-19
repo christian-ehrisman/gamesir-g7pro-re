@@ -19,13 +19,17 @@ if [ "$got" != "$ALPINE_SHA512" ]; then
     exit 1
 fi
 
-if [ ! -x "$HERE/id_ed25519" ]; then
+if [ ! -f "$HERE/id_ed25519" ]; then
     echo "== generating VM ssh key"
     ssh-keygen -q -t ed25519 -N '' -f "$HERE/id_ed25519"
 fi
 
 if [ ! -f "$UEFI_CODE" ] || [ ! -f "$UEFI_VARS_SRC" ]; then
     echo "QEMU arm64 UEFI firmware not found under $QEMU_FW_DIR" >&2
+    exit 1
+fi
+if [ ! -f "$ROOT/third_party/jl-uboot-tool/scsiio/linuxport.py" ]; then
+    echo "third_party/jl-uboot-tool is missing scsiio/linuxport.py; run scripts/setup-env.sh" >&2
     exit 1
 fi
 
@@ -38,6 +42,9 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$HERE/$ALPINE_BASE" "$HERE/flash-vm.qco
 
 mkdir -p "$HERE/seed"
 PUBKEY=$(cat "$HERE/id_ed25519.pub")
+# Ephemeral random password so the account is not marked locked (sshd rejects
+# pubkey auth for shadow '!' accounts); password auth stays disabled.
+VM_PASS=$(openssl rand -hex 24)
 cat > "$HERE/seed/meta-data" <<EOF
 instance-id: g7-flash-vm-1
 local-hostname: g7flash
@@ -49,16 +56,19 @@ users:
   - name: dev
     groups: wheel
     shell: /bin/ash
-    lock_passwd: true
+    lock_passwd: false
     ssh_authorized_keys:
       - $PUBKEY
+chpasswd:
+  expire: false
+  users:
+    - name: dev
+      password: $VM_PASS
+      type: text
 ssh_pwauth: false
 disable_root: true
-packages:
-  - python3
-  - py3-pip
-  - doas
 runcmd:
+  - [ sh, -c, "sleep 3; ip -6 route del default 2>/dev/null || true; echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null || true; echo 'nameserver 10.0.2.3' > /etc/resolv.conf; apk add --no-cache python3 py3-pip doas" ]
   - [ sh, -c, "mkdir -p /etc/doas.d && echo 'permit nopass dev as root' > /etc/doas.d/doas.conf" ]
   - [ sh, -c, "python3 -m pip install --break-system-packages --no-cache-dir crcmod pyyaml pycryptodomex tqdm" ]
   - [ sh, -c, "touch /var/lib/flashvm-ready" ]
@@ -85,6 +95,9 @@ echo "== installing jl-uboot-tool into VM"
 vm_ssh "rm -rf ~/jl-uboot-tool"
 vm_scp -r "$ROOT/third_party/jl-uboot-tool" dev@127.0.0.1:jl-uboot-tool
 vm_ssh "touch ~/.flashvm-ready"
+
+echo "== verifying VM"
+vm_ssh "set -e; python3 -c 'import crcmod, yaml, Cryptodome, tqdm'; test -f ~/.flashvm-ready; cd ~/jl-uboot-tool && python3 jluboottool.py --help >/dev/null && echo 'VM checks passed'"
 
 echo "== stopping VM"
 "$HERE/vm-stop.sh"

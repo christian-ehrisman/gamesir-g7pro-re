@@ -69,9 +69,19 @@ SDK-backed input, flash store, USB, Bluetooth Classic HID; package image /
 - Pinned Alpine 3.25.1 aarch64 cloud-init qcow2 (217 MB, sha512 checked),
   qcow2 overlay, 1 vCPU / 512 MB RAM, headless QEMU (`-M virt -accel hvf`),
   UEFI pflash from Homebrew QEMU.
-- Cloud-init creates `dev` user with dedicated `id_ed25519`, installs
-  Python3 + `crcmod`, `pyyaml`, `pycryptodomex`, `tqdm`, `doas`, and copies
-  `third_party/jl-uboot-tool` to `~/jl-uboot-tool`.
+- Cloud-init creates `dev` user with dedicated `id_ed25519` (random
+  ephemeral password, not locked, so pubkey SSH works), disables IPv6 default
+  route/DHCP ordering issues, installs Python3 + `crcmod`, `pyyaml`,
+  `pycryptodomex`, `tqdm`, `doas`, and copies `third_party/jl-uboot-tool`
+  (including `scsiio/linuxport.py`) to `~/jl-uboot-tool`.
+- `build-vm.sh` self-verifies after first boot: deps import, `~/.flashvm-ready`,
+  and `python3 jluboottool.py --help` inside the VM. `vm-start.sh` waits for the
+  serial login marker before opening SSH (early hostfwd connections hang on
+  banner exchange); `common.sh` bounds SSH waits.
+- Verified 2026-12-19: `vm-build` 33 s; `vm-run` boots in ~27 s, prints
+  Python 3.14.11, deps-ok, tool-ok, doas uid 0, and powers off cleanly.
+  USB passthrough (`--usb`) remains unverified until a controller in UBOOT
+  mode is attached to the Mac.
 - Scripts:
   - `impl/flash-vm/build-vm.sh` — one-time download/build/first-boot.
   - `impl/flash-vm/vm-start.sh [--usb|--no-usb]` — start on demand; auto

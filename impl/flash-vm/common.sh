@@ -18,7 +18,21 @@ SSH_OPTS=(-i "$SSH_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
           -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
           -o PasswordAuthentication=no -o BatchMode=yes -o ConnectTimeout=2)
 
-vm_ssh() { ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" dev@127.0.0.1 "$@"; }
+# Bounded ssh: QEMU hostfwd accepts the TCP connection before the guest sshd
+# is listening, then waits indefinitely for the SSH banner; alarm guarantees
+# the caller cannot hang on it.
+vm_ssh_t() {
+    local t=$1; shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "$t" ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" dev@127.0.0.1 "$@"
+    elif command -v gtimeout >/dev/null 2>&1; then
+        gtimeout "$t" ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" dev@127.0.0.1 "$@"
+    else
+        perl -e 'alarm shift; exec @ARGV' "$t" \
+            ssh "${SSH_OPTS[@]}" -p "$SSH_PORT" dev@127.0.0.1 "$@"
+    fi
+}
+vm_ssh() { vm_ssh_t 30 "$@"; }
 vm_scp() { scp -q "${SSH_OPTS[@]}" -P "$SSH_PORT" "$@"; }
 
 vm_running() {

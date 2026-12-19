@@ -71,12 +71,17 @@ for repo in muhchaudhary/c2-open-firmware yoyicue/chitu-pro2-cfw ParkWardRR/pi32
   fi
 done
 
-# jl-uboot-tool needs its loader blobs; a full clone includes them.
+# jl-uboot-tool needs its loader blobs and the Linux SCSI backend.
 if [ ! -f third_party/jl-uboot-tool/data/loaderblobs/usb/br23loader.bin ]; then
   mkdir -p third_party/jl-uboot-tool/data/loaderblobs/usb
   curl -fsSL -A "Mozilla/5.0" \
     -o third_party/jl-uboot-tool/data/loaderblobs/usb/br23loader.bin \
     https://raw.githubusercontent.com/kagaimiq/jl-uboot-tool/main/data/loaderblobs/usb/br23loader.bin
+fi
+if [ ! -f third_party/jl-uboot-tool/scsiio/linuxport.py ]; then
+  curl -fsSL -A "Mozilla/5.0" \
+    -o third_party/jl-uboot-tool/scsiio/linuxport.py \
+    https://raw.githubusercontent.com/kagaimiq/jl-uboot-tool/main/scsiio/linuxport.py
 fi
 
 echo "== 4/5 optional Python dependencies for probes"

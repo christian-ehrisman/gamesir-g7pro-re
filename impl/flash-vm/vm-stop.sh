@@ -11,7 +11,7 @@ if ! vm_running; then
 fi
 pid=$(cat "$HERE/qemu.pid")
 # Best-effort graceful shutdown, then wait, then kill.
-vm_ssh "sync; doas poweroff" >/dev/null 2>&1 || true
+vm_ssh_t 10 "sync; doas poweroff" >/dev/null 2>&1 || true
 for _ in $(seq 1 20); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.5

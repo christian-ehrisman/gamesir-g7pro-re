@@ -17,6 +17,10 @@ runs when you are not flashing; normal development is native macOS.
 impl/flash-vm/build-vm.sh
 ```
 
+The build verifies the base image sha512, boots once, installs the Python
+deps and `~/jl-uboot-tool`, runs VM checks (deps import + `jluboottool.py
+--help`), then powers off.
+
 ## Usage
 
 ```sh
@@ -29,8 +33,10 @@ impl/flash-vm/flash.sh reset
 ```
 
 USB passthrough is added automatically when a `4c4a` device is present on the
-Mac (or force with `vm-run.sh --usb ...`). If macOS refuses to release the
-USB mass-storage device to QEMU, keep `cpc` as the fallback flash bench; see
+Mac (or force with `vm-run.sh --usb ...`). The VM-only path is verified; USB
+passthrough itself has not been tested yet because it needs a controller in
+UBOOT mode attached to the Mac. If macOS refuses to release the USB
+mass-storage device to QEMU, keep `cpc` as the fallback flash bench; see
 `notes/05-hardware-update-path-and-backup.md`.
 
 ## Files (all generated/ignored)

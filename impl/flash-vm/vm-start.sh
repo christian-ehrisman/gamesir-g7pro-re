@@ -48,23 +48,38 @@ if [ "$FORCE_USB" = 1 ]; then
     ARGS+=(-device qemu-xhci -device usb-host,vendorid=0x4c4a,productid=0x2342)
 fi
 
-rm -f "$HERE/qemu.pid"
+rm -f "$HERE/qemu.pid" "$HERE/serial.log"
 nohup qemu-system-aarch64 "${ARGS[@]}" >"$HERE/qemu.log" 2>&1 &
 echo $! > "$HERE/qemu.pid"
 
-if [ "$FIRST_BOOT" = 0 ]; then
-    echo -n "waiting for VM ssh"
-    ok=0
-    for _ in $(seq 1 120); do
-        if vm_ssh true >/dev/null 2>&1; then ok=1; break; fi
-        echo -n "."
-        sleep 1
-    done
-    echo
-    if [ "$ok" != 1 ]; then
-        echo "VM did not come up; see $HERE/serial.log / $HERE/qemu.log" >&2
-        tail -30 "$HERE/serial.log" 2>/dev/null || true
-        exit 1
-    fi
+# Wait for the serial console boot marker before opening any hostfwd
+# connection; connecting too early wedges the slirp forward for a long time.
+echo -n "waiting for VM boot"
+booted=0
+for _ in $(seq 1 120); do
+    if grep -q "login:" "$HERE/serial.log" 2>/dev/null; then booted=1; break; fi
+    echo -n "."
+    sleep 0.5
+done
+echo
+if [ "$booted" != 1 ]; then
+    echo "VM did not boot; see $HERE/serial.log / $HERE/qemu.log" >&2
+    tail -30 "$HERE/serial.log" 2>/dev/null || true
+    exit 1
+fi
+sleep 2
+
+echo -n "waiting for VM ssh"
+ok=0
+for _ in $(seq 1 60); do
+    if vm_ssh_t 5 true >/dev/null 2>&1; then ok=1; break; fi
+    echo -n "."
+    sleep 1
+done
+echo
+if [ "$ok" != 1 ]; then
+    echo "VM did not come up; see $HERE/serial.log / $HERE/qemu.log" >&2
+    tail -30 "$HERE/serial.log" 2>/dev/null || true
+    exit 1
 fi
 echo "VM started (pid $(cat "$HERE/qemu.pid"))"
