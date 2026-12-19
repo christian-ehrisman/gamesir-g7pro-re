@@ -93,11 +93,18 @@ yet.
 
 See `04-custom-firmware-path.md` for tools, safety, and open items.
 
+## Update (2026-12-19): UBOOT backup works without opening the controller
+
+The official button-combo firmware-upgrade mode (`Xbox + Menu` held while
+plugging USB-C) enumerates as `4c4a:2342` "BR23 UBOOT1.00" and exposes the
+1 MiB SPI NOR flash over SCSI. Full stock flash backup saved at
+`binaries/g7pro-official/backups/controller-v255-full-flash.bin`
+(sha256 `e158b1b4...bc16`), and the controller was reset back to normal
+firmware. See `05-hardware-update-path-and-backup.md`.
+
 ## Open questions / user help needed
 
-- Confirm the controller's own firmware is 2.55 (query selector `0x09` over
-  the family protocol after switching out of `6701`; requires button combo /
-  cable on the real unit). Dongle is confirmed 1.57 from `bcdDevice`.
+- Controller firmware is now confirmed live: wired PID `100A` `REV_0255` = 2.55; dongle 1.57.
 - For firmware dumping/flashing tests: connect controller by USB-C cable
   directly to `cpc` (not only through dongle) and press button combos when
   asked (SHARE+MENU etc.).
