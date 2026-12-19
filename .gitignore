@@ -6,3 +6,17 @@ ghidra_projects/*
 __pycache__/
 .venv/
 target/
+/toolchains/*
+/third_party/*
+/cache/
+/impl/g7pro-fw/build/
+/impl/flash-vm/alpine-*.qcow2
+/impl/flash-vm/vars.fd
+/impl/flash-vm/*.iso
+/impl/flash-vm/id_ed25519*
+/impl/flash-vm/qemu.pid
+/impl/flash-vm/serial.log
+/impl/flash-vm/seed/
+/impl/flash-vm/qemu.log
+/impl/flash-vm/flash-vm.qcow2
+/impl/flash-vm/*.part

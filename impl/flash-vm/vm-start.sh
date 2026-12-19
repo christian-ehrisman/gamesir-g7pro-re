@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Start the Alpine flash VM on demand, headless, with SSH on 127.0.0.1:2222.
+# Pass --usb to force USB passthrough (4c4a:2342) or --first-boot for build.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+source "$HERE/common.sh"
+
+FIRST_BOOT=0
+FORCE_USB=""
+for a in "$@"; do
+    case "$a" in
+        --first-boot) FIRST_BOOT=1 ;;
+        --usb) FORCE_USB=1 ;;
+        --no-usb) FORCE_USB=0 ;;
+        *) echo "unknown option $a" >&2; exit 2 ;;
+    esac
+done
+
+if [ ! -f "$HERE/flash-vm.qcow2" ] || [ ! -f "$HERE/seed.iso" ]; then
+    echo "VM not built; run $HERE/build-vm.sh first" >&2
+    exit 1
+fi
+if vm_running; then
+    echo "VM already running (pid $(cat "$HERE/qemu.pid"))"
+    exit 0
+fi
+
+# Attach the controller in BR23 UBOOT mode if present on this Mac.
+if [ -z "$FORCE_USB" ]; then
+    if system_profiler SPUSBDataType 2>/dev/null | grep -qiE '0x4c4a|4c4a'; then
+        FORCE_USB=1
+    else
+        FORCE_USB=0
+    fi
+fi
+
+ARGS=(
+    -M virt -cpu host -accel hvf -smp 1 -m 512
+    -drive "if=pflash,format=raw,readonly=on,file=$UEFI_CODE"
+    -drive "if=pflash,format=raw,file=$HERE/vars.fd"
+    -drive "file=$HERE/flash-vm.qcow2,if=virtio,format=qcow2"
+    -drive "file=$HERE/seed.iso,media=cdrom,format=raw,readonly=on"
+    -device virtio-net-pci,netdev=n0
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
+    -display none -serial "file:$HERE/serial.log" -monitor none
+)
+if [ "$FORCE_USB" = 1 ]; then
+    ARGS+=(-device qemu-xhci -device usb-host,vendorid=0x4c4a,productid=0x2342)
+fi
+
+rm -f "$HERE/qemu.pid"
+nohup qemu-system-aarch64 "${ARGS[@]}" >"$HERE/qemu.log" 2>&1 &
+echo $! > "$HERE/qemu.pid"
+
+if [ "$FIRST_BOOT" = 0 ]; then
+    echo -n "waiting for VM ssh"
+    ok=0
+    for _ in $(seq 1 120); do
+        if vm_ssh true >/dev/null 2>&1; then ok=1; break; fi
+        echo -n "."
+        sleep 1
+    done
+    echo
+    if [ "$ok" != 1 ]; then
+        echo "VM did not come up; see $HERE/serial.log / $HERE/qemu.log" >&2
+        tail -30 "$HERE/serial.log" 2>/dev/null || true
+        exit 1
+    fi
+fi
+echo "VM started (pid $(cat "$HERE/qemu.pid"))"

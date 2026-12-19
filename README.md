@@ -4,6 +4,7 @@
 
 Controller/dongle firmware acquisition, unpacking, and custom-firmware
 feasibility notes live in [`notes/00-overview.md`](notes/00-overview.md).
+Mac-native build/test environment and flashing VM notes: `notes/06-macos-toolchain-and-env.md`; firmware skeleton in `impl/g7pro-fw/`; `scripts/setup-env.sh` + `scripts/env.sh` set up the toolchain/SDK.
 Firmware images are not committed (proprietary vendor binaries); the scripts
 that carve and decode them from a user-supplied GameSir Nexus install are in
 `probes/` (`carve_nexus.py`, `ufw.py`, `jl_flash.py`, `hid_desc_scan.py`).
