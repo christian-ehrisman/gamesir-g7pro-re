@@ -1698,10 +1698,38 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
   `b[1080]`, `h[326]`.
 - `0x1e0fefe` (`btstack` entry, `0x1e0fefe..0x1e111c6`) is the host/protocol
   packet dispatcher (jump tables; fields `r5[7]`, `r5[12]`, `r5[13]`, command
-  bytes 77/78/79, 155/6/12, etc.) and **only clears `b[0xf980+1220]`
-  (`0xfe44`)** at `0x1e104c2`, `0x1e10c6a`, `0x1e110a0` (using `r10=0`).
-  No direct store setting it to 1 has been found yet; its setter (indirect
-  store, memcpy/data-init, or unused in stock) is still open.
+  bytes 77/78/79, 155/6/12, etc.).
+- **Setter and lifecycle of `b[0xf980+1220]` (`0xfe44`)** (verified):
+  - Incoming host packets arrive as btstack event `0x400002` (tbb
+    `0x1e0ff38` index 1 → handler `0x1e0ffb2`), which loads the packet
+    pointer into `r5` (`r15 = 0xf980` at `0x1e0ff0a`). The handler first
+    checks the echoed tag (`0x1e0eea8` vs
+    `((b[r5+1]&0xF)<<8)|b[r5+0]`, `0x1e0ffb2..0x1e0ffc6`), then requires
+    `((b[r5+7]&0xF)<<8)|b[r5+6] == 1` (`0x1e0ffcc..0x1e0ffda`), then
+    dispatches subtype `b[r5+8]` via `tbh 0x1e0ffec` (indices 0..8 =
+    subtype values 2..10).
+  - **Subtype 4** (`b[r5+8]==4`, entry `0x1e102e6`) stores `b[r5+9]` and
+    switches on `b[r5+12]`: `79` (`0x4f`) → `0x1e10838`, `78` → `0x1e10908`,
+    `77` → `0x1e10304`. The `79` path builds/sends a response
+    (`0x1e0eec6(5,0)`, `0x1e0ef74`, `0x1e3451c`) and then at
+    `0x1e10872..0x1e10886` does
+    `r0 = r15+1212 (0xfe3c); r1 = 1; b[r0+8] = r1` → **sets
+    `b[0xfe44]=1`**, and clears dword `[0xfe3c]`, dword `[0xfe50]`,
+    `b[0xfe48]`, `h[0xf980+580]`. Subtype-4 commands `77`/`78` just send
+    responses (`78` also sets `b[0xfe58]` if payload
+    `r4[2]==155 && r4[3]==6 && r5[4]==12`, where `r4=r5+16`).
+  - **Clear paths:** subtype 6 (`b[r5+8]==6`, `0x1e103b4`) with
+    `b[r5+12]==78 && b[r5+13]==0` reaches `0x1e104c2` which clears
+    `b[0xfe44]=0`; btstack transport-reset paths also clear it at
+    `0x1e10c6a`, `0x1e110a0`, and via the base-`0xfe3c` store at
+    `0x1e110b6` (`b[r0+8]=r10`, `r0=r15+1212`), when `b[1396]==0` or
+    `0x1e05fe0()==0`.
+  - **Effect:** with `b[1220]!=0`, `joypadtask` takes its extended path at
+    `0x1e1739c` (sets `b[1396]=1` at `0x1e173ac`, calls `0x1e0ef80`),
+    the mouse builder switches to batched accumulation (`0x1e1d730`), and
+    `0x1e1e096`/`0x1e1dd9c` forwards the batched 8-byte mouse record. This
+    is a reachable host-triggered "app/extended report" mode, not dead
+    code.
 
 ### 4.11 2.4 GHz dongle link
 
