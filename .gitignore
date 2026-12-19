@@ -1,0 +1,8 @@
+binaries/*
+!binaries/.gitkeep
+ghidra_projects/*
+!ghidra_projects/.gitkeep
+*.kuna/
+__pycache__/
+.venv/
+target/
