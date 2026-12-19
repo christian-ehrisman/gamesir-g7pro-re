@@ -408,9 +408,25 @@ Other board setup in `app_core` task `0x1e48ba2`:
 - Board debug log format `[Info]: [BOARD]Port index %d` (`0x1e2af2e`),
   `[BOARD]Power init : %s` (`0x1e2b505`) are good string anchors.
 
-Note: these pin directions are confirmed register-level writes; **which
-physical component each pin serves on the G7 Pro is not yet confirmed** except
-where a driver string/function ties to it (below).
+Note: these pin directions are confirmed register-level writes; the
+peripheral owners are now mapped in §4.1.1 (from driver-specific code, not just
+the generic pin init).
+
+#### 4.1.1 Peripheral ownership map (decoded from drivers)
+
+| Peripheral | Controller / pins | Evidence |
+|---|---|---|
+| Rumble motors (MCPWM) | `JL_MCPWM=0x1e3000`; ch0/timer0 **PA0 100 Hz**, ch1/timer1 **PB0 18 kHz**, ch2/timer2 **PB7 140 Hz**, ch4/timer4 **PA9 18 kHz** | init `0x1e07f16` ("motro init" `0x1e25c12`, callers `0x1e0c0da`/`0x1e0e8ec`); duty `0x1e07ad2` (`cmpl/ch = tmr_pr*duty/10000`, cached `0xf980+0x9bc+2*ch`); helpers `0x1e07a52/0x1e07a92/0x1e07b46/0x1e07b68`; wrapper `0x1e13a9a`; profile intensity bytes `[ptr+0x200..0x203]` mapped at `0x1e16ebc` (ch2←0xf8, ch0←0xfa, ch1←0xfc, ch4←0xfe); close `0x1e0acf0`, `0x1e0ad08` |
+| RGB LED (SPI1) | **PC5 DO/MOSI, PC4 CLK, PC3 DI/MISO**, 6.7 MHz master | `0x1e07a00` stages 27-byte table at `0xf980+0xf2e4`, expands each byte MSB-first into 8 SPI bytes (`0xC0/0xFC`) in 216-byte buffer `0xf980+0x2520`, zeros `0xf980+0x25f8/25f9`, calls `0x1e079cc(len=218)`; `0x1e079cc` sets busy `b[0xf980+0x524]=1`, configures SPI1 `CON=0x1e1d00`, addr `0xf980+0x2520`, calls RAM helpers `0x1e535e0/0x1e535fc`; pins via IOMAP `CON1` `0x1e511c` bit4 + row `0x1e2da77` `{PC3,PC5,PC4}`; IRQ15 prio3 handler `0x1e11c14`; `0x1e07a3e` clears RGB table |
+| PLED / status LED | **PA5** output high | app-core init `0x1e491ca..0x1e49242` clears `JL_PLED(0x1e5200)` `CON0..CON3`, sets `CON3 |= 0x60`, P33 reg `0xa6=2`, `b[0xf980+0xadc+14]=4`, logs `[PWM_LED] clock = ...`, state `+13=5/+15=1/+12=1`, callback `[+16]=0x1e279d0+0x1f8`; notes: `0x1e0ad80` is **PMU LDO15 init**, not PLED |
+| Sticks (hjc723 UART2) | **UART2 RX PA3** (`IO_PORTA_03`), TX unused (`tx=-1`), 470,588 baud requested (wire ≈500 kbaud, inferred) | `0x1e0be38..0x1e0be80` builds `uart_platform_data_t` at `sp+4`: `tx=-1`, `rx=3`, `rx_cbuf=0xf980+0x169c` size `0x40`, `frame_length=4`, `rx_timeout=1`, `isr_cbfun=0x4782` → boot-RAM VA `0x1e56846`, packed config `0xe5c78`; calls `0x1e074b2` (uart_dev_open), handle `[0xf980+0x1698]`; UART2 branch `0x1e07670..0x1e07746` base `0x1e2200`, IOMAP `0x1e5124` bit11, state `0xf980+0x244c`, callbacks `0x1e1f81a/836/8ce/980`, `CON0=0x3400`, IRQ20 prio3 handler `0x1e1f9ba`; baud `0x1e0727a`, OTCNT `0x1e0733e=0x1770`; ISR `0x1e56846` parses 4-byte frames `[ID,val_hi,val_lo,CRC8 poly 0x31 init 0]` (CRC helper RAM `0x01c63cb4`), IDs `0xAA=LX, 0x55=LY, 0xCC=RX, 0x33=RY`, stores `h[0xf980+0xb6f..0xb72]` (LY/RX inverted in `0x1e08d62`/`0x1e08e52`); stick processing `0x1e0865e` from `0x1e08d00` for states `0xf980+0x150c`/`0x155a`, center `0x2000`, span `0x3ffe`, ±`0x1333` |
+| I²C bus (EEPROM / IMU / SCC) | **SCL PB4, SDA PB6**, 480 kHz | `0x1e07ffa` IOMAP `CON1` group 2, `JL_IIC=0x1e2400`, BAUD 480 kHz, IRQ22 prio3 handler `0x1e096c6`, flags `b[0xf980+0x52c]/+0x530`; helpers `0x1e099fc` read, `0x1e09af6` write; EEPROM **24C64** `0xa0/0xa1` (`0x1e09808` read, `0x1e0a8b8` write), sensor record EEPROM `0x1840` len 3 `{sensor_id<=0xc,0x6a,0xa6}` checked `0x1e0c884..0x1e0c94c`; IMU dispatcher `0x1e0a046(id)` table `0x1e0a06e` IDs `0..12` (0 QMI8658 0xd4, 1 LSM6DS3TR 0xd6, 2 LSM6DSVD 0xd6, 3 ICM42607C 0xd2, 4 LSM6DSOETR3 0xd6, 5 no-op, 6 BMI160 probe 0xd1, 7 BMI120 probe 0xd3, 8 ICM42670L 0xd2 reg75=0x63, 9 SCS3308TR 0xd6 reg0f=0x64, 10 BMI325 probe 0x45, 11 BMI423 0xd2, 12 BMI323 probe 0x43); SCC auth I²C `0x40` write/`0x41` read, CRC16 table `0x1e262c8`, routines `0x1e095d4/0x1e09666/0x1e096d0` |
+| ADC / battery / dock | `JL_ADC->CON=0x1e3100`; slots 0..6 = **ch6 PB3, ch9 PB10, chA PC4, ch3 PA10, ch4 PA12, chF mux, 0x50000F VBAT**; **PA6 pedestal power enable active-high**; **PA8 dock/charge input** | `0x1e08158(ch)` writes `((ch<<8)&0xF00)|0x6E` then ORs `0x10|0x40`; scan start `0x1e08232`; ADC IRQ `0x1e53a90` reads RES `+4` → `h[0xf980+0x28e]` + slot copy `h[0xf980+0xab8+2*slot]`; channel table `0x1e2ee1c`; PA6 enable `0x1e0827c`/close `0x1e145cc`; PA8 dock/charge `0x1e14500` (`[PORTA+4]&0x100` vs stored `b[0xf980+0x90f]`); boot ADC `0x1e48d18..0x1e48f88` channels `0xf/0x70000F` and `0x50000F`, sums `h[0xf980+0xd0c]`, logs `vbg_adc_value`/`vbat_adc_value`; battery helper `0x1e082aa` |
+| Power / sleep | `0x1e0ac9a..0x1e0ad7e` power-off/soft-reset/PMU helpers; `0x1e0b26e..0x1e0b396` soft power-off; `0x1e0b39a` sleep entry; `0x1e0b4d8` sleep teardown; `0x1e09566` soft reset (not SCC read) | decoded call graph; `0x1e0ad80` = PMU LDO15 init |
+
+Corrections to earlier notes: `0x1e07a00` is RGB SPI bitstream staging
+(not MCPWM init; the modified `mcpwm_init` is `0x1e07b88`), and `0x1e0ad80` is
+PMU LDO15 init (not PLED).
 
 ### 4.2 Buttons / key scanning (decoded)
 
@@ -611,12 +627,21 @@ where a driver string/function ties to it (below).
   (left/right stick). `>>>>>>>>>>>>>>Stick Err` string at `0x1e29de7`
   (ref in boot-RAM block near `0x1e56330`).
 - `0x1e0853a` is a separate axis/radius helper used by the stick routine.
-- Open: G7 Pro's TMR sticks could use the same hjc723 UART or onboard
-  ADC; the hjc723 UART open and analog pin configs are both present in stock
-  code. Resolve by tracing which data feeds the report axes and checking
-  hardware.
+- **Resolved (§4.1.1):** UART2 with RX **PA3** (`IO_PORTA_03`), TX unused;
+  requested 470,588 baud (wire ≈500 kbaud); 4-byte frames
+  `[ID,val_hi,val_lo,CRC8 poly 0x31 init 0]` with IDs `0xAA=LX, 0x55=LY,
+  0xCC=RX, 0x33=RY`, parsed by boot-RAM ISR `0x1e56846` into
+  `h[0xf980+0xb6f..0xb72]`; LY/RX inverted in the scan (`0x1e08d62`/`0x1e08e52`).
+  Hardware confirmation of the chip/protocol still pending (no PCB check yet).
 
 ### 4.4 ADC / triggers / battery / hall inputs
+
+- **Resolved (§4.1.1):** channel table `0x1e2ee1c` slots 0..6 = ch6 **PB3**,
+  ch9 **PB10**, chA **PC4**, ch3 **PA10**, ch4 **PA12**, chF mux,
+  `0x50000F` **VBAT**; **PA6** pedestal power enable (active high, `0x1e0827c`
+  / close `0x1e145cc`); **PA8** dock/charge input (`0x1e14500`); ADC IRQ
+  `0x1e53a90` (RAM `0x19cc`) stores `h[0xf980+0x28e]` and slot copies
+  `h[0xf980+0xab8+2*slot]`; boot VBG/VBAT reads at `0x1e48d18..0x1e48f88`.
 
 - **ADC read helper**: `0x1e08158` takes channel in `r0`, writes
   `JL_ADC->CON` (`0x1e3100`) with channel bits `<<8 | 0x6e`, sets bits
@@ -696,67 +721,70 @@ where a driver string/function ties to it (below).
   (`0x1e281d5`, ref `0x1e0a82e`), `lsm6dsvd err!` (`0x1e2837f`, ref
   `0x1e0a834`), `bmi423 chip_id = 0x%x`, `scs3308tr chip_id = 0x%x`,
   `bmi423 ok!`, `scs3308tr ok!` (shared IMU support list).
-- **I2C bus init**: function `0x1e07ffa` (labels `iic_isr_init\n` at
-  `0x1e080e8`); sfrscan shows it configures `JL_PORTB` pins 4 and 6 (`HD`,
-  pulls), `JL_IOMAP->CON1`, and `JL_IIC` (`0x1e2400`). (Matches C2's hwiic
-  PB4/PB6 but confirm G7 Pro pins from this code path.)
+- **I2C bus init (resolved, §4.1.1)**: function `0x1e07ffa` (labels
+  `iic_isr_init\n` at `0x1e080e8`) configures **SCL PB4, SDA PB6** via IOMAP
+  `CON1` group 2, `JL_IIC` (`0x1e2400`) at 480 kHz, IRQ22 prio3 handler
+  `0x1e096c6`, flags `b[0xf980+0x52c]/+0x530`. EEPROM is a 24C64 at
+  `0xa0/0xa1` (`0x1e09808` read, `0x1e0a8b8` write), sensor record at EEPROM
+  `0x1840` len 3 `{sensor_id<=0xc,0x6a,0xa6}` checked at `0x1e0c884..0x1e0c94c`.
 - I2C transactions: `0x1e093ae`, `0x1e094ca`, `0x1e095d4`, `0x1e09808`,
   `0x1e09af6` etc; timeout logs `hw iic read sensor over time` (`0x1e25a4f`,
   ref `0x1e09abc`) and `hw iic write sensor over time` (`0x1e25a30`, ref
   `0x1e09b9a`).
 - `hw_i2c_task` entry `0x1e1299a` (created at `0x1e0dfec`) runs the polling
   loop, calling `0x01e11eba`; also uses event codes `0x40012c`/`0x40012d`.
-- **Sensor probe/init**: function starting `0x1e0a046` (probe/select) with
-  error branches at `0x1e0a81e..0x1e0a838`; `0x1e0a8b8` is an I2C helper.
-  Actual chip on G7 Pro still needs confirmation (likely QMI8658 as on other
-  GameSir boards, but strings prove only that multiple drivers are compiled
-  in).
-- **SCC / PS auth chip path**: `0x1e09566` with `scc_read_timeout`
-  (`0x1e25a83`), `0x1e09678` with `scc_0xffffffff` (`0x1e28253`), and
-  `scc_cmd_load`, `SCC_Data_Proc`, `SLS52OneWayAuthTestReady` strings suggest
-  the PS4/PS5 security chip handling is present (shared code); note as
-  lead/open question for hardware whether G7 Pro populates it.
+- **Sensor probe/init (resolved, §4.1.1)**: dispatcher `0x1e0a046(id)` with
+  table `0x1e0a06e` covers IDs `0..12` (QMI8658 0xd4, LSM6DS3TR/LSM6DSVD
+  0xd6, ICM42607C 0xd2, LSM6DSOETR3 0xd6, BMI160/BMI120/ICM42670L/SCS3308TR/
+  BMI325/BMI423/BMI323). Which chip is physically populated on the G7 Pro is
+  still unmeasured (likely QMI8658).
+- **SCC / PS auth chip path**: I²C address `0x40` write / `0x41` read,
+  CRC16 table `0x1e262c8`, routines `0x1e095d4/0x1e09666/0x1e096d0`
+  (`scc_read_timeout` `0x1e25a83`, `scc_0xffffffff` `0x1e28253`, `scc_cmd_load`,
+  `SCC_Data_Proc`, `SLS52OneWayAuthTestReady`); `0x1e09566` in this cluster is
+  a soft-reset helper. Note as lead/open question whether G7 Pro populates the
+  auth chip.
 
 ### 4.6 Rumble motors / MCPWM
 
-- Driver: MCPWM base `0x1e3000`; helpers:
-  - `0x1e07a00`: walks a table at `0xf980+0xf2e4` (27 bytes = 9 entries × 3)
-    configuring 9 PWM objects via `0x1e07946`; resets state and calls
-    `0x1e079cc`.
-  - `0x1e07ad2`: timer/channel register lookup (`TMR0_CON..TMR5_CON`,
-    `CH0_CON0..CH5_CON0` at `0x1e3000..`).
-  - `0x1e07b88`: MCPWM configuration (logs `[MCPWM] mcpwm clk`, `pwm_ch`,
-    `tmr`, `con0`, `MCPWM_CON0`, `pwm ch%d_con0/con1`; strings at
-    `0x1e29ab2..0x1e2de3a`).
-  - `0x1e07946`: SPI-like/timebase helper? (touches JL_SPI1/ADR/CNT; actually
-    used by LED? verify).
-- Motor control wrappers near `0x1e0acf0` (sets PWM via `0x1e07b46`/
-  `0x1e07b68`) and **`0x1e0ad08`** (sets channel pairs and logs
-  `close motor pwm` at `0x1e0ad20`, string `0x1e25c1e`). Initialization calls
-  in `0x1e0b4da..0x1e0b4f2` set channels (0,0),(2,2),(4,4),(1,1).
-- Sleep path `0x1e0b39a` logs `[SLEEP]start enter sleep` (`0x1e2bf9a`),
-  closes motor port at `0x1e0b546` (`motro port close`, string `0x1e28b24`),
-  calls `0x1e0acd8`/`0x1e0ad08`; `motro` is a GameSir typo in stock strings.
-- Actual motor pins/timer channels still to extract (look at arguments passed
-  into `0x1e07b88`/`0x1e0acf0` and `JL_MCPWM` channel tables).
+- **Resolved (see §4.1.1):** `JL_MCPWM=0x1e3000`; init `0x1e07f16` ("motro
+  init" `0x1e25c12`) configures ch0/timer0 **PA0 100 Hz**, ch1/timer1
+  **PB0 18 kHz**, ch2/timer2 **PB7 140 Hz**, ch4/timer4 **PA9 18 kHz**.
+  Duty helper `0x1e07ad2` computes `cmpl/ch = tmr_pr*duty/10000` and caches at
+  `0xf980+0x9bc+2*ch`; wrappers `0x1e07a52/0x1e07a92/0x1e07b46/0x1e07b68`,
+  `0x1e13a9a`; profile intensity bytes `[ptr+0x200..0x203]` map to channels at
+  `0x1e16ebc` (ch2←0xf8, ch0←0xfa, ch1←0xfc, ch4←0xfe).
+- `0x1e07b88`: modified MCPWM init (logs `[MCPWM] mcpwm clk`, `pwm_ch`,
+  `tmr`, `con0`, `MCPWM_CON0`, `pwm ch%d_con0/con1`; strings
+  `0x1e29ab2..0x1e2de3a`). `0x1e07946` is a SPI/timebase helper used by the
+  RGB LED path, not MCPWM.
+- Close paths: **`0x1e0acf0`** and **`0x1e0ad08`** (`close motor pwm` at
+  `0x1e0ad20`, string `0x1e25c1e`); sleep teardown `0x1e0b4d8` logs
+  `motro port close` (`0x1e28b24`) and calls `0x1e0acd8`/`0x1e0ad08`.
 
 ### 4.7 LEDs (SPI RGB + PWM LED controller)
 
+- **Resolved (see §4.1.1):** RGB LED chain is on **SPI1** with **PC5 MOSI,
+  PC4 CLK, PC3 MISO**, 6.7 MHz. `0x1e07a00` stages the 27-byte table at
+  `0xf980+0xf2e4`, expands each byte MSB-first to 8 SPI bytes (`0xC0/0xFC`)
+  into the 216-byte buffer `0xf980+0x2520`, zeroes `0xf980+0x25f8/25f9`, then
+  calls `0x1e079cc(len=218)`. `0x1e079cc` sets busy `b[0xf980+0x524]=1`,
+  configures SPI1 `CON=0x1e1d00` with address `0xf980+0x2520`, and calls
+  boot-RAM helpers `0x1e535e0/0x1e535fc`. Pins come from IOMAP `CON1`
+  `0x1e511c` bit4 plus row `0x1e2da77` (`{PC3,PC5,PC4}`). IRQ15 prio3 handler
+  `0x1e11c14`; `0x1e07a3e` clears the RGB table.
 - `rgb spi_isr_init` (`0x1e28a28`, ref `0x1e0be14`) and
-  `rgb led spi init over` (`0x1e298e6`, ref `0x1e0be30`) in `dongle` init:
-  `0x1e0be1c` calls `0x01e479b4` with `r0=0xf, r1=3, r2=0x1e11c14` (timer/IRQ
-  registration); `0x1e11c14` is an ISR stub that sets `JL_SPI1->CON`
-  (`0x1e1d00`) bit `0x4000` and clears state at `0xf980+0x524`.
-  `0x1e11bf0` computes a 3-byte CRC/XOR table (`0x1e26a58`) for LED data
-  framing; `0x1e11c3c..` is a state helper; `0x1e11bf0`/`0x1e11460` handle
-  SPI1 transfers.
-- `rev rgb data!` (`0x1e257f7`, ref `0x1e00cfe`) and `set rgb ctrl %d %d`
-  (`0x1e29090`, ref `0x1e02d80`) are in USB/GIP HID
-  config-command handlers (RGB data/control from host app), not the low-level
-  LED SPI driver.
-- Separate **PWM LED** path in app_core init: `pwm led init ...` (`0x1e491ca`),
-  `[PWM_LED] clock` (`0x1e4921e`), using `JL_PLED` (`0x1e5200`) and PA5
-  output config (`0x1e4922c..`). Also `PWM_LED` logs at `0x1e2e628`.
+  `rgb led spi init over` (`0x1e298e6`, ref `0x1e0be30`); `0x1e0be1c` calls
+  `0x01e479b4` with `r0=0xf, r1=3, r2=0x1e11c14` (IRQ registration).
+  `0x1e11bf0` computes a 3-byte CRC/XOR table (`0x1e26a58`) for LED framing.
+- Host-app LED commands: `rev rgb data!` (`0x1e257f7`, ref `0x1e00cfe`) and
+  `set rgb ctrl %d %d` (`0x1e29090`, ref `0x1e02d80`).
+- **PLED** path in app_core init (`0x1e491ca..0x1e49242`): clears
+  `JL_PLED` (`0x1e5200`) CON0..CON3, sets `CON3 |= 0x60`, P33 reg `0xa6=2`,
+  `b[0xf980+0xadc+14]=4`, logs `[PWM_LED] clock = ...`, configures **PA5**
+  output high (`0x1e4922c..`), state `+13=5/+15=1/+12=1`, callback
+  `[+16]=0x1e279d0+0x1f8`; `PWM_LED` logs at `0x1e2e628`. `0x1e0ad80` is PMU
+  LDO15 init, not PLED.
 - Open: which physical LED groups map to SPI1 vs PLED vs PA5; player LED
   bit mapping.
 
@@ -815,27 +843,126 @@ where a driver string/function ties to it (below).
     - default `+0` = `0x1e28866` (PID `0x1022`).
   All are VID `0x3537`, bcdDevice `0x0255`.
 - Note: `notes/02` device descriptor table matches these file offsets.
-- **HID report descriptors (file offsets; VA = base + off)** confirmed by
-  `probes/hid_desc_scan.py` and raw bytes:
-  - Android/BT composite: gamepad `0x2fc72` (VA `0x1e2fd32`), keyboard
-    `0x2fdd5` (`0x1e2fe95`), consumer `0x2fe1c` (`0x1e2fedc`), mouse
-    `0x2fe36` (`0x1e2fef6`), vendor `0x2fe7c` (`0x1e2ff3c`).
-  - Second composite set (likely wired HID variant): consumer `0x30627`,
-    gamepad `0x3065a`, keyboard `0x306bb`, mouse `0x306fd`.
-  - Xbox-style: `0x30450` (283 B), `0x3084e` (334 B), `0x30d5b` (356 B),
-    `0x3101a` (442 B), `0x312df` (334 B), `0x315c7` (442 B); plain 78-byte
-    `0x2f521`.
-  - Code around `0x1e038a2` (function `sub_01e0379c`) references descriptor
-    base `0x1e2fc8c` (file `0x2fbcc`, VA of `0x2fbcc`) and adds offsets
-    `+0x209` etc, so descriptor selection/feature handling is in this
-    USB-HID handler family; exact mode -> descriptor mapping still open.
-  - SDP name/record table (not report descriptors): `0x1e3004c` (`HORIPAD
-    STEAM`), `0x1e3013c` (`Xbox Bluetooth Gamepad`), `0x1e3022c` (`Game Pair
-    Mode`), `0x1e3031c` (`GameSir-G7 Pro`) with selection code at
+- **USB report descriptor selection `0x1e038a2`** (GET_DESCRIPTOR bRequest 6,
+  wValue high `0x22`; standard/HID request handler `0x1e037ce`, registered by
+  `0x1e03624`/`0x1e0364a` into interface struct tables at
+  `[b[0xf980+487<<2]]+548/+568`):
+  - Special case: `b[0xf980+712]` (`0xfc48`) != 0 and `wIndex` low ==
+    `b[0xf980]` → source VA `0x1e2fe95` (file `0x2fdd5`), length **214**
+    (composite keyboard RID3 + consumer RID2 + mouse RID9 + vendor `0xFFF0`
+    IDs `0x10/0x12` in, `0x0F` out). Set up by interface-1 builder `0x1e0524a`
+    (which also sets `b[0xf980+0]=iface#`, `b[0xf980+0x2c8]=1`).
+  - Else length from **`0x1e0366c`**: priority `0x580`→177, `0x588`→105,
+    `0x41c`→166, `0x420`→283, else 78.
+  - Source selection on the same flags:
+    - `0x580` → VA `0x1e2fd32` (file `0x2fc72`), **177 B** axes-first gamepad
+      RID1 + vendor page `0xFFF0` `0x10/0x12/0x0F`.
+    - else `0x41c` → VA `0x1e2fc8c` (file `0x2fbcc`), **166 B** buttons-first
+      gamepad RID1 + second top-level vendor collection RID `0x43`/`0xA2`.
+    - else `0x420` → VA `0x1e30510` (file `0x30450`), **283 B** Xbox-style
+      RID1 16-bit axes input + RID2 output.
+    - else default → VA `0x1e2f5e1` (file `0x2f521`), **78 B** plain
+      17-button/6-axis gamepad with no report ID.
+    - Note: there is **no `0x588` source branch** — if `0x588` is set the
+      length is 105 but the source falls through to the 78 B default template
+      (over-reading 27 B of following rodata). `0x588` is a vendor-class mode
+      (see below), so compliant hosts never request type `0x22`.
+- **HID/class descriptor handler `0x1e03816`** (GET_DESCRIPTOR type `0x21`):
+  - Special `b[0xfc48]!=0` + `wIndex` low == `b[0xf980]` → source VA
+    `0x1e2b10a` (file `0x2b04a`), 9-byte HID descriptor copied, length field
+    patched to **214**.
+  - Else `0x580` → source VA `0x1e2b16a` (file `0x2b0aa`), patched to 177.
+  - Else `0x588` → source VA `0x1e2c74d` (file `0x2c68d`), copies 9 bytes,
+    patched to 105. **Resolved:** this is not a HID class descriptor at all,
+    but the start of a 16-byte vendor blob (`10 21 10 01 01 24 82 14 03 00 03
+    13 02 00 03 00`); `0x588` interface 0 is vendor class `0xff/0x5d/0x01`, so
+    the generic responder patching wDescriptorLength=105 is a stock quirk.
+  - Else `0x41c` → source VA `0x1e2b0ca` (file `0x2b00a`), patched to 166.
+  - Else picks `0x420`-config HID desc VA `0x1e2b0ea` (file `0x2b02a`,
+    bcdHID `0x1101`) if `0x420` is **zero**, else default-config desc VA
+    `0x1e2b18a` (file `0x2b0ca`, bcdHID `0x0111`), then patches bytes +7/+8 to
+    the report-descriptor length. The apparent swap (`0x420` nonzero selects
+    the default descriptor) is a stock branch quirk; verify with live `lsusb`.
+- **Configuration descriptor builder `0x1e052d4`** (GET_DESCRIPTOR type 2):
+  - 9-byte header from file `0x27c38` (`09 02 00 00 00 01 00 80 fa`; total
+    length/num-interfaces patched at runtime).
+  - Interface-0 block from `0x1e036a8`:
+
+    | Flag | File | Len | Class/endpoints |
+    |---|---|---|---|
+    | `0x588` | `0x2c6ab` | 39 | vendor `ff/5d/01`, 9B iface + 16B blob + IN `0x82` 32B int1 + OUT `0x02` 32B int8 |
+    | `0x580` | `0x2b0a1` | 32 | HID, bcdHID `0x0111`, IN `0x82`/OUT `0x02` 64B int1/int5 |
+    | `0x58c` | `0x29757` | 23 | vendor `ff/47/d0` Xbox GIP, OUT `0x02` 64B int4, IN `0x82` 64B int2 |
+    | `0x41c` | `0x2b001` | 32 | HID bcdHID `0x0110`, IN `0x82`/OUT `0x02` 64B int1/int10 (HID desc wLen static 191, patched to 166) |
+    | `0x420` | `0x2b021` | 32 | HID bcdHID `0x1101`, IN `0x82`/OUT `0x02` 64B int5/int5 |
+    | default | `0x2b0c1` | 32 | HID bcdHID `0x0111`, IN `0x82`/OUT `0x02` 64B int1/int1 |
+
+    After copy, the copied block's wDescriptorLength (offset 16/17) is patched
+    from `0x1e0366c()` only when `0x58c==0` and `0x588` is even (i.e. the HID
+    default/`0x41c`/`0x420` blocks); `0x588` and `0x58c` keep their static
+    bytes. `0x580` uses its own `0x1e03612` copy path.
+  - Interface-1 block from `0x1e0524a` when composite: file `0x2b041`, len 32
+    (iface 1 alt0 class 3 HID, bcdHID `0x0110`, wLen patched to 214, IN `0x84`
+    64B int1, OUT `0x04` 64B int5); sets `b[0xf980+0]=iface#`,
+    `b[0xf980+0x2c8]=1`, registers `0x1e037ce` and `0x1e03b06`.
+  - Extra blocks from `0x1e050d0` when `b[0xf980+155]` (`0xfa1b`) != 0:
+    `0x58c` → file `0x2b061`, 32 B (iface 1 alt0/alt1 vendor `ff/47/d0`,
+    alt1 bulk OUT `0x03` 228 B, IN `0x83` 64 B = Xbox GIP); default → USB
+    Audio/UAC descriptors around files `0x27c53`/`0x27d13`/`0x27e00`.
+- **HID report descriptor byte ranges (corrected):**
+  - Composite set at file `0x2fdd5` (VA `0x1e2fe95`, 214 B): keyboard RID3
+    starts `0x2fdd5` (67 B, `05 01 09 06 a1 01 85 03`), consumer RID2 starts
+    `0x2fe18` (30 B, `06 0c 00 09 01 a1 01 85 02`), mouse RID9 starts
+    `0x2fe36` (70 B, `05 01 09 02 a1 01 85 09`), vendor `0xFFF0` starts
+    `0x2fe7c` (47 B, `06 f0 ff 09 40 a1 01 ...`).
+  - 177 B gamepad `0x2fc72`; 166 B gamepad `0x2fbcc`; 283 B Xbox-style
+    `0x30450`; 78 B plain `0x2f521`. Additional second-composite/Xbox
+    variants `0x30627..0x315c7` exist in rodata (selection not seen here).
+  - SDP name/record table (not report descriptors): `0x1e3004c`
+    (`HORIPAD STEAM`), `0x1e3013c` (`Xbox Bluetooth Gamepad`), `0x1e3022c`
+    (`Game Pair Mode`), `0x1e3031c` (`GameSir-G7 Pro`) with selection code at
     `0x1e0eb38..0x1e0ec5c` and `0x1e10b0a..0x1e10b42`.
-- Strings `unsupported usb mode %x, fall back to GIP` (`0x1e2d0cc`),
-  `xinputhid app mode` (`0x1e28f50`), `xinput app mode` (`0x1e28701`),
-  `android mode change ` (`0x1e294d3`) mark mode-switch handlers.
+- **Mode-flag ↔ reset function ↔ PID ↔ name mapping (verified):**
+  - Mode flags (`0xf980+`): `0x580`, `0x588`, `0x58c`, `0x590` (companion),
+    `0x41c`, `0x420`, `0x32c` (GIP sub-variant).
+  - Reset/handler functions:
+    - `0x1e016ec` logs `"Enter XBox Usb Reset!\n"` (`0x1e257ad`): clears
+      `0x41c`/`0x588`/`0x420`, sets **`0x58c=1`, `0x590=1`**; calls
+      `0x1e00d4c`, `0x1e00d6a`, `0x1e00dec`, `0x1e012ce(0,14)`,
+      `0x1e01660` (if `b[155]!=0`), `0x1e0167a`, `0x1e016ba(4)`, logs, jumps
+      `0x1e476f8`. Xrefs `0x1e01832, 0x1e025c8, 0x1e033b4, 0x1e184a4,
+      0x1e184f2, 0x1e1854a, 0x1e185d8, 0x1e18e96, 0x1e18e9c`.
+    - `0x1e024e4` logs `"Enter Xinput Usb Reset!\n"` (`0x1e25794`): clears
+      `0x41c`/`0x420`/`0x58c`/`0x590`, sets **`0x588=1`**. Xrefs
+      `0x1e02546, 0x1e14838, 0x1e1837a, 0x1e185a0, 0x1e19592`.
+    - `0x1e024a0` logs `"Enter XinputHid Usb Reset!\n"` (`0x1e257c4`):
+      clears `0x41c`/`0x588`/`0x58c`/`0x590`, sets **`0x420=1`**. Xrefs
+      `0x1e0254c, 0x1e148ae, 0x1e18c48, 0x1e195a4`.
+    - Init `0x1e0c152..0x1e0c170` clears all four and sets `0x58c=1, 0x590=1`
+      (default Xbox USB).
+    - `0x1e0c1d2` (app init, if `b[146]==6` and `b[158]!=1`, after poll loop
+      `([0xf980+1496]&5)==5`) sets **`0x580=1`**, `b[1592]=1`, clears
+      `0x58c`; timeout log at `0x1e0c1b6`.
+    - Mode-switch state machine `0x1e0f876..0x1e0fa66` (switch on `b[149]`):
+      `0x1e0f888`→`0x41c=1` (clears `0x588`/`0x58c`/`0x420`);
+      `0x1e0f93c`→`0x420=1` (clears `0x41c`/`0x588`/`0x58c`, `0x590=0`);
+      `0x1e0f9a4`→`0x588=1, 0x590=1`; `0x1e0fa1e`→`0x58c=1,0x590=1`.
+  - Resulting USB identities (all VID `0x3537`, bcdDevice `0x0255`):
+    `0x580` → PID `0x5437` ("wire dinput test mode" `0x1e0c31a`);
+    `0x588` → PID `0x100a` ("wire xinput" / Xinput Usb Reset);
+    `0x58c`+`0x32c` → PID `0x0158`, `0x58c` alone → PID `0x1003` (XBox USB);
+    `0x420` → PID `0x6700` (XinputHid Usb); `0x41c`/default → PID `0x1022`.
+  - Mode names `b[141]=b[146]` switch `0x1e0c2e0` (`tbb 0x1e0c2e8`, string
+    base `0x1e279d0`): 0 `"wire pc\n"`, 1 `"wire ps4 \n"`, 2
+    `"wireless pc\n"`, 3 `"wireless ps4\n"`, 4/5 no log, 6 checks `0x580` →
+    `"wire dinput test mode\n"` else `0x588` → `"wire xinput\n"`, 7 by
+    `b[118]`: 5 → `"bt xinput mode index=%x\n"` (arg `b[142]`), 3 →
+    `"bt dinput mode index=%x\n"` (arg `b[143]`), 1 → `"wireless 24g Mode\n"`.
+    `b[141]` set to `b[146]` (0..7); modified at `0x1e0dbf6` (7→6) and
+    `0x1e0dc32` (→7, logs `wireless pc/ps4/ps5 status init`).
+  - Strings `unsupported usb mode %x, fall back to GIP` (`0x1e2d0cc`),
+    `xinputhid app mode` (`0x1e28f50`), `xinput app mode` (`0x1e28701`),
+    `android mode change ` (`0x1e294d3`).
 
 ### 4.10 Bluetooth modes, SDP names, GIP / XInput / HID
 
@@ -1676,26 +1803,109 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
 - Compare/update 64 B vs prev at `r5+5180` = `0x10dbc`; if changed send
   64 bytes via `0x1e003c6`.
 
-**Batched-report consumer `0x1e1dd9c` and packet builder `0x1e1e096`**:
+**`b[141]==7` profile/telemetry/feature tail (`0x1e59dd6..0x1e5a316`)**
+(vendor-verified):
+- `0x1e59dd6`: if `b[141]` (`0xfa0d`) != 7 → `0x1e5a316` (`call 0x1e1e096`);
+  when `b[141]==7`, calls `0x1e02168` (profile ptr) and `r5 = b[profile+48]`.
+- `b[118]==1` path: `b[101]` (`0xf9e5`) selects axes source
+  `0x10d01`/`0x1161c/1e` vs hat/telemetry buffer `0x1e1d7a6`/`0x10d3c` (hat
+  `0x10d41` via `tbb 0x1e1d7de`)/axes `0xfb0c/0e`. Builds a 19-byte report at
+  `0x104ad..0x104bf`: src[0..2], BE axes, `b[0x10d1a]`, `b[155]`, `b[0xfd38]`,
+  `b[202]==0`, mode code from `b[200]` (4→16, 5→12, 8→19, else 2),
+  `0x1e0254e(0)|(b[0x1196d]?0x80:0)`, key1 bits (8,9,10,11,21,22), button
+  mask, 2, 85, 0, `r5`. Compare/copy `0x1e1d58c(0x104ad,0x104c0,19)`; changed
+  or `h[320]>=100` → `b[105]=1`, `h[320]=0`.
+- 12-byte block `0x10d09..10d14` rotated 6 bytes → `0x1029e`; compare
+  `0x1e1d58c(0x1029e,0x102aa,12)`; changed → `b[113]=1`.
+- If `b[105]|b[113]` → `b[1248]=1`; `0x1e0952e(dword[0x100b8])` USB-ready
+  predicate failure or `b[1852]` (`0x100bc`) → `b[1248]=1`; `0x1e1d4c2` queue
+  count via `0x1e0fbaa` struct `0x10318`; nonzero and `h[416]>=2` →
+  `b[1248]=1`, always `h[416]=0`.
+- `b[118]!=1` path: 42 B `r14+1` → `0x10f2c`, report struct `0x1129c`;
+  compares 9 B `0x10f2c` vs `0x1028f`, 4 B `0x112c6` vs `0x10150`, 12 B
+  `0x10f38` vs `0x102f2`; any change → `b[1248]=1`/`b[113]=1`.
+- Field semantics: `b[1248]=0xfe60` pending-packet flag; `b[1080]=0xfdb8`
+  force/full feature append flag; `b[105]=0xf9e9` pending 19 B; `b[113]=0xf9f1`
+  pending 12 B; `b[106]=0xf9ea` build state index; `h[320]=0xfc00` read
+  ≥100 threshold (**writer not found in app.dis, open**); `h[416]=0xfcc0`
+  timer tick counter incremented by `0x1e53012`.
+- `b[141]=7` is an extended profile/telemetry/feature protocol variant (mask
+  `0xac` bits 2,3,5,7 in `0x1e1e096`; timer ISR `0x1e53072` special case);
+  values `{0,1,4,6}` select the generic keyboard/consumer/mouse builders at
+  `0x1e594f8` (mask `0x53`); `2,3,5` share the packetizer path without
+  prebuild (inferred).
+- `0x1e59f8c..0x1e59ff0` reachable only from `0x1e59da0` (`[r13+708]==0`):
+  sends cached 20 B report via `0x1e5a4cc` after compare/copy
+  `0x109fc→0x10a3c`.
+
+**Composite packet builder `0x1e1dd9c` and state machine `0x1e1e096`**
+(vendor-verified):
 - `0x1e1dd9c` (called only from `0x1e1e5f4` inside `0x1e1e096`; the latter is
   reached from `0x1e5a316`, i.e. the `b[141] != 7` branch of `0x1e59dd6`)
-  uses `r8=0x136c0`, `r12=0x146a8` (assembly buffer; `r8+4072` region),
-  `r9=0xf980`. It starts with `0x1e0eea8` and builds a composite packet of
-  sub-records (type bytes `19`, `17`, `12`, `8`, `163`, `162`, `161`, etc),
-  calling `0x1e0ef74`, `0x1e0f444`, `0x1e3451c`.
-- Batched mouse consumption at `0x1e1de70`: reads
-  `b[0xf980+1852]` (`0x100bc`); if nonzero it stores length 8 at `r8+4086`,
-  copies 8 bytes from `0x1026f` (ID `9` + buttons + X/Y LE + wheel + pad) to
-  the output, clears `b[0x100bc]=0`, advances output pointers by 8 and jumps
-  `0x1e1df00`. If zero it handles other sub-records/USB fetch.
-- `0x1e1e096` (state machine `0x1e1e096..0x1e1e8b4`, `r5=0xf980`,
-  `r11=0x136c0`) gates on `b[118]` (1/3/5 variants) and `b[1220]` (`0xfe44`);
-  reads state fields `b[106]`, `b[105]`, `b[108]`, `b[109]`, `b[113]`,
-  `b[141]`, `b[1080]`, `b[1084]`, `h[271]`, `h[276]`, `h[322]`, `h[324]`,
-  `h[326]`, `b[1016]`, `b[1248]`, `b[1252]`, `b[1256]`, `b[1264]`,
-  `b[1272]`, etc. When `b[1220]==1` and protocol state permits, it calls
-  `0x1e1dd9c` at `0x1e1e5f4`, increments `b[106]`, clears `b[1248]`,
-  `b[1080]`, `h[326]`.
+  uses `r8=0x136c0`, packet base `H=r12=0x146a8` (`r8+4072`), `r9=0xf980`.
+- Header `H+0..H+17`:
+  - `H+0 = 0x1e0eea8()` low; `H+1 = (tag>>8)+0x20`.
+  - `H+6=b[0x10367]`, `H+7=b[0x10366]`.
+  - `H+8=161 (0xa1)`, `H+9=17 (0x11)`.
+  - `H+10=19` if `b[0xf9e9]`; 19 B copied from `0x104ad` to `H+18`, flag
+    cleared, cursor → `H+37`.
+  - `H+11=12` if `b[0xf9f1]`; 12 B copied from `0x1029e`, flag cleared,
+    cursor `+=12`.
+  - `H+12..13 = count*8`: `0x1e1d4c2` queries descriptor `0x10318`; each
+    `0x1e1d4cc` copies an 8 B entry from ring `0x12158` via `0x1e0fbf2`.
+  - `H+14..15` = dynamic-record length: `8` when `b[0x100bc]` set, or the
+    length from `0x1e12f3c` for handle `dword[0x100b8]` when ready paths yield
+    none. (`19/17/12` in the header are presence bytes, not standalone type
+    bytes; the payloads are appended in order 19 B, 12 B, `count*8`, dynamic
+    stream, final record.)
+- Batched mouse consumption at `0x1e1de70`: if `b[0x100bc]!=0` → `H+14=8`,
+  `H+15=0`, memcpy 8 B from `0x1026f` (ID `9` + buttons + X/Y LE + wheel +
+  pad), clear `b[0x100bc]`, advance cursor/length +=8, jump `0x1e1df00`.
+- USB dynamic stream (`0x1e1deae..`): zero 64 B stack buffer; if
+  `0x1e0952e(dword[0x100b8])==0`, call `0x1e12f3c(handle,sp)`, copy returned
+  bytes to output, store length at `H+14..15`.
+- Tail selection `0x1e1df00`:
+  - `b[0xfdb8]` (`1080`) != 0 → no tail record, `L=0`.
+  - else `b[0xfdbc]` (`1084`) != 0 → cached record: type `b[0xf9d3]`, seq
+    `b[0xf9d2]`, body length `b[0xf9d4]` from `0x10cbc`; `L=len+2`.
+  - else `b[0xfdb4]` (`1076`) != 0 → clear it; increment `b[0xf9d2]`; emit
+    type **163** + seq + **60 B** body (`0x1024f..`, `h[0xb8a6]` LE,
+    `0x1089c`); cache to `0x10cbc`; set `b[0xf9d3]=163, b[0xf9d4]=60,
+    b[0xfdbc]=1`; clear `h[0xfa94]`; `L=62`.
+  - else poll handle `dword[0xfd78]`: if `0x1e0952e()==0` and
+    `0x1e12f3c(handle,out+2)` returns `F>0`, emit type **162** + seq + `F` B
+    payload; cache; set `b[0xf9d3]=162, b[0xf9d4]=F, b[0xfdbc]=1`; clear
+    `h[0xfa94]`; `L=F+2`; clear `b[0xfdbc]` if
+    `payload[0]==16 && payload[3]==60 && payload[4]==224`.
+- Finalize: `H+16..17=L`; CRC16 via `0x1e0f444(r0=H+9,len=N)` appended after
+  payload; `H+2..3=N+9`, `H+4..5=N+5`; `0x1e0ef74(low(H+2),high(H+2))`
+  returns `word(H+2)+4`; `0x1e3451c(H,len)` tail-calls `[0x1fcb4]` with
+  `r0=2, r1=H, r2=len`. `0x1e0eea8` combines `b[0x11688]`/`b[0x11689]` as the
+  transaction tag. *(Open: why `0x1e0ef74` returns `N+13` for a CRC-terminated
+  buffer of `N+11` written bytes — likely 2-byte padding/framing.)*
+- `0x1e1e096` state machine (`r5=0xf980`, `r11=0x136c0`):
+  - `b[0xf9f6]==1`: return if `b[0xf928]` ∈ {3,4,17} (mask `0x20018`);
+    require `b[0xfa0d]` ∈ {2,3,5,7} (mask `0xac`), `b[0xfe44]!=0`,
+    `b[0xf9ea]` (106) `<=4`.
+  - `b[0xfdbc]` (1084)==0: check `h[0xfa94]` (276) `>=100` clears it and
+    enters pending path; else if `b[0xfdb4]!=0` or `0xfd78` handle check
+    returns 0 → `b[0xfe60]=1, b[0xfdb8]=1`.
+  - Gate `b[1256]` / `b[109]`: `b[1256]==0` requires `r0&1`;
+    `b[1256]!=0 && b[109]<6` requires `r0&1`; `b[1256]!=0 && b[109]>=6`
+    uses alternate `0x1e1dca8`, `b[109]-=6`, clears `h[0xfb9e]`, increments
+    `b[106]`.
+  - Main `0x1e1dd9c` path clears `h[0xfb9e]`, calls builder, increments
+    `b[106]`, clears `b[0xfe60]` (1248), `b[0xfdb8]` (1080), `h[0xfac6]`
+    (326).
+  - Non-mode-1 branch: `b[106]!=0 && h[0xfb9e]>=251` increments `h[0xfac2]`
+    (322), clears `b[106]`; at `>=5` logs + `0x1e07918(20)` + `0x1e521ce`;
+    increments `h[0xfac4]` (324), proceeds when it wraps to 0 and
+    `b[0xfe44]==1`, clears it. Modes 3/5 require `b[106]<=1`; compare
+    `b[0x10f32]&1` with `b[0xf9ec]` (108), set `b[0xfe64]` (1252) on change;
+    build 12 B type `161/2` or 26 B `161/1|2`. `0x1e1e412` clears `h[0xfb9e]`
+    and sends 31 B `161/3` when `b[0xfe44]!=0, b[106]==0, b[0xfe60]&1`;
+    USB subtype-7 path `0x1e1e618` sends 20 B `161/7`; fallback `0x1e1e800`
+    sends `161` + payload; both increment `b[106]` and clear `b[0xfe60]`.
 - `0x1e0fefe` (`btstack` entry, `0x1e0fefe..0x1e111c6`) is the host/protocol
   packet dispatcher (jump tables; fields `r5[7]`, `r5[12]`, `r5[13]`, command
   bytes 77/78/79, 155/6/12, etc.).
@@ -1767,37 +1977,49 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
   (`0xf980+0x5e4`) bit map, scan phase helper `0x1e08b92` (5 phases), P33 read
   helper `0x1e08b76`, pin pull-up setup and cleanup; power-on button log/flag
   handler `0x1e0c37a..0x1e0c454`.
-- Explicit pin configuration sequence in §4.1 (register effects) and P33/PR
-  helper semantics (`0x1e07856/0x1e07878/0x1e078aa/0x1e078ce`).
+- Explicit pin configuration sequence in §4.1 (register effects), P33/PR
+  helper semantics (`0x1e07856/0x1e07878/0x1e078aa/0x1e078ce`) and the
+  peripheral ownership map in §4.1.1: motor MCPWM pins/channels (PA0/PB0/PB7/
+  PA9), RGB SPI1 pins (PC5/PC4/PC3, 6.7 MHz), PLED PA5, hjc723 UART2 PA3
+  (470,588 baud, 4-byte CRC8 frames), I²C PB4/PB6 + 24C64 EEPROM + 13-entry
+  IMU probe table, ADC slot pins/PB3/PB10/PC4/PA10/PA12/VBAT, PA6 pedestal,
+  PA8 dock.
 - hjc723 UART open `0x1e074b2` called from `0x1e0be38`; stick processing
   `0x1e0865e`/`ScanStickInit`; ADC read helper `0x1e08158`/ADC IRQ `0x1e53a90`
-  with channels 6/9/0xf/0x50000f; I2C init/logs and qmi8658/lsm6ds error
+  with channel table `0x1e2ee1c`; I2C init/logs and qmi8658/lsm6ds error
   strings; MCPWM driver/logs and motor close `0x1e0ad08`; RGB SPI init/ISR
   `0x1e0be14`/`0x1e11c14`; PWM LED init `0x1e491ca`.
 - VM/syscfg read/write `0x1e4933e`/`0x1e492b0` + boot item IDs; SDFILE paths
   and functions; `board_ac695x_demo.c` path and build date.
 - USB device descriptor selector `0x1e00d6a` and all 6 VID/PID descriptors;
-  HID report descriptor offsets (re-verified by `hid_desc_scan.py`).
+  USB report/HID/config descriptor selection (`0x1e037ce`, `0x1e038a2`,
+  `0x1e03816`, `0x1e052d4`, `0x1e036a8`, `0x1e0524a`, `0x1e050d0`), per-flag
+  interface/endpoint tables, composite 214 B set and `0x588` vendor-class
+  quirk (§4.9).
+- Mode-flag reset functions `0x1e016ec`/`0x1e024e4`/`0x1e024a0`, init
+  `0x1e0c152..0x1e0c170`/`0x1e0c1d2`, mode-switch state machine
+  `0x1e0f876..0x1e0fa66`, and `b[141]=b[146]` mode-name switch
+  `0x1e0c2e0` (§4.9).
 - GIP/XInput/HID log strings and handler regions (`0x1e017a8`, `0x1e02b18`,
   boot-RAM GIP code).
 - Mode enum mapping (`0x1e0212c`) and USB PID↔mode correspondence (mode4
   1003/0158, mode5 1022, mode6 100a, mode8 6700, PID5437); complete report
   layouts for modes 4/5/6/8 and PID 0x5437 including hat tables, button bit
   masks and trigger/axis placement (§4.12.1).
+- `b[141]==7` profile/telemetry/feature tail `0x1e59dd6..0x1e5a316`;
+  composite packet builder `0x1e1dd9c` and state machine `0x1e1e096`
+  (§4.12.3).
 
 **Inferred / hypotheses (do not treat as facts):**
-- PB3/PB10 as G7 Pro hall triggers (matches C2/shared code and analog pin
-  config + ADC channels 6/9, but report-path link not traced).
-- hjc723 UART drives TMR/Hall sticks on G7 Pro (driver open + stick
-  processing present, but actual data source not traced/measured).
-- QMI8658 is the populated IMU (string/driver exists, hardware not checked);
-  I2C pins likely PB4/PB6 from `0x1e07ffa` but not cross-checked against G7
-  Pro PCB.
-- Motor outputs/PWM channels/pins and LED pin mapping not yet resolved.
+- hjc723 UART wire rate ≈500 kbaud (register/baud constant analysis, not
+  measured); LY/RX inversion and stick center/span from code, not hardware.
+- QMI8658 is the populated IMU (driver/probe table exists, hardware not
+  checked).
 - Active polarity of key1 bits 14-17 (PA15/PR0/PB2/PB1 read high, unlike the
   low-active matrix pins) and which physical G7 Pro buttons each key1/key2 bit
   maps to (power-on log names are inherited PS-style labels).
 - 2.4G path active on controller vs shared/dongle code not distinguished.
+- "Pad bytes after CRC" (`0x1e0ef74` returning `N+13`) framing interpretation.
 
 **Open questions (see also prioritized next steps):**
 - Finish mapping key1/key2 bits to physical G7 Pro buttons: decode trigger
@@ -1807,11 +2029,14 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
 - Key scan timing and role of `keyscantask` vs `0x1e08d00` caller; decode the
   combo/feature gate block `0x1e08f90..0x1e09038` (`b[0xf980+0x8d]==6 &&
   b[0xf928]==0x11`).
-- Trigger ADC slot allocation/calibration fields; trigger end-stop/PR pins?
-- IMU chip/address, SCC/auth chip presence, I2C bus pins.
-- Rumble motor pin/channel mapping and duty/level table.
-- RGB LED SPI pin mapping, PWM LED output pins, player LED bit map.
-- Exact HID descriptor selection per USB/BT mode and endpoint layout.
+- Trigger ADC slot calibration fields; end-stop PR pin mapping.
+- Actual populated IMU chip/address and whether SCC/auth chip is present.
+- Which physical LED groups map to SPI1 RGB vs PLED/PA5; player LED bit map.
+- `h[320]` (`0xfc00`) writer (read ≥100 threshold; only unrelated G.726
+  reference in app.dis).
+- `0x1e1d998` 64 B tail offsets in PID5437/mode paths; `0x1e1dc26`/`0x1e1dbd2`
+  filter internals; `0x1e1b7e4` curve/ramp math; `0x1e04a1c`/`0x1e049f0`
+  transport; PID5437 64 B send path (`0x1e5b4de`/`0x1e5b33c`/`0x1e5b348`).
 - Flash layout/partition offsets used by SDFILE/VM on G7 Pro (VM/BTIF/PRCT/
   cfg_tool); compare full-flash backup.
 - Does controller firmware support 24G proprietary carrier or only BT to
@@ -1819,11 +2044,9 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
 
 ## 6. Prioritized next RE steps (pin map / drivers / HID table)
 
-1. **Pin-map automation**: find `gpio2reg` + the six `gpio_set_*` helper
-   addresses in this image (scan for `JL_PORTx` base-computation pattern, or
-   build an SDK `sdk.elf` and run `sdkmatch.py` / compare helper shapes), then
-   adapt `pinscan.py` (`--gpio2reg`, `--helpers`, `--ramblk 0x1e520c4 0xda00`)
-   and record every pin setup with address/confidence.
+1. ~~Pin-map automation~~ — **done manually** (§4.1 register table + §4.1.1
+   peripheral owners). Remaining automation (build `sdk.elf` + `sdkmatch.py`)
+   is optional for naming SDK helpers.
 2. **Key scan -> physical buttons (phases + bits decoded, labels open)**:
    the scan phases, key1/key2 bit map and power-on log handler are decoded in
    §4.2. Remaining: decode consumers `0x1e16d6c`/`0x1e16e18` (trigger virtual
@@ -1831,19 +2054,18 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
    (remap/combo) and the HID/gamepad report builders to tie each bit to physical
    G7 Pro buttons; validate active-high bits 14-17 against hardware (or a
    non-invasive debug log).
-3. **Trace trigger + stick data path**: follow `0x1e53a90` ADC slot store ->
-   `0x1e08d00` trigger/stick fields -> HID report (XInput/HID/gamepad
-   descriptor fields). Confirm whether sticks come from hjc723 UART or ADC and
-   identify their pins/baud/frame format.
-4. **IMU / I2C / SCC**: inspect `0x1e0a046` probe sequence (addresses/IDs),
-   `0x1e07ffa` pin mapping, and SCC functions `0x1e09566/0x1e09678`; read the
-   actual chip IDs from a live unit if possible (debug UART or I2C scan from a
-   non-invasive test).
-5. **HID descriptor/mode table**: for each descriptor VA (file offsets
-   `0x2f521..0x315c7`) find the mode-selection branch that writes its pointer
-   into the USB/BT HID interface struct; trace writers of RAM flags
-   `0xf980+0x580/0x588/0x58c/0x32c/0x41c/0x420`; confirm with live
-   `lsusb`/`hidraw` report descriptors in each mode.
+3. **Trace trigger + stick data path**: ADC IRQ `0x1e53a90` -> slot stores ->
+   `0x1e08d00` trigger/stick fields -> HID report. Sticks are hjc723 UART2 on
+   PA3 (4-byte CRC8 frames); triggers use ADC slots PB3/PB10/PC4/PA10/PA12
+   (confirm mapping on hardware).
+4. **IMU / I2C / SCC**: I²C pins PB4/PB6 and 13-entry probe dispatcher
+   `0x1e0a046` decoded (§4.1.1); read the actual chip ID from a live unit if
+   possible (debug UART or non-invasive I2C scan), and check SCC presence.
+5. ~~HID descriptor/mode table~~ — **done** (§4.9): request handler
+   `0x1e037ce`, report/HID/config selection, interface/endpoint tables and all
+   mode-flag reset/name paths mapped. Remaining: confirm with live
+   `lsusb`/`hidraw` descriptors in each mode and resolve the `0x420` HID-desc
+   selector swap.
 6. **USB/BT report builders and GIP**: decompile `0x1e017a8`, `0x1e02b18`,
    boot-RAM GIP functions (remember RAM relocation) and the `joypadtask`
    switch handlers; locate the vendor config command parser (`0x3c/0x05`,
@@ -1872,18 +2094,24 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
 | key scan helpers | `0x1e08b76`, `0x1e08b92` | P33 PR_IN bit read / 5-phase scan-line config |
 | PR pin helpers | `0x1e07856`, `0x1e07878`, `0x1e078aa`, `0x1e078ce` | R3_PR_DIR / PU / PD-clear / DIE |
 | board pin init | `0x1e0beaa..0x1e0c0b8` | explicit port pin table in §4.1 |
+| peripheral owners | §4.1.1 | MCPWM motors, SPI1 RGB, PLED, UART2 sticks, I²C PB4/PB6, ADC slots, PA6 pedestal, PA8 dock |
 | power-on key log | `0x1e0c37a..0x1e0c454` | `power on <name> press` bits/flags |
-| stick processing | `0x1e0865e` | `ScanStickInit` `0x1e08740` |
-| hjc723 UART open | `0x1e074b2` (call at `0x1e0be80`) | strings `0x1e28c87`/`0x1e2932f` |
-| ADC read / IRQ | `0x1e08158` / boot-RAM `0x1e53a90` (RAM `0x19cc`) | channels 6/9/0xf/0x50000f |
-| I2C init / read | `0x1e07ffa` / `0x1e093ae`.. | `iic_isr_init` `0x1e080e8` |
-| IMU probe/errors | `0x1e0a046`, refs `0x1e0a81e/82e/834` | qmi8658/lsm6ds strings |
-| MCPWM driver | `0x1e07a00`, `0x1e07ad2`, `0x1e07b88` | motor close `0x1e0ad08` |
-| RGB SPI init / ISR | `0x1e0be14` / `0x1e11c14` | SPI1 `0x1e1d00` |
-| PWM LED init | `0x1e491ca` | `JL_PLED 0x1e5200`, PA5 |
+| stick processing | `0x1e0865e` | `ScanStickInit` `0x1e08740`; hjc723 ISR `0x1e56846` |
+| hjc723 UART open | `0x1e074b2` (call at `0x1e0be80`) | UART2 RX PA3, 470,588 baud; strings `0x1e28c87`/`0x1e2932f` |
+| ADC read / IRQ | `0x1e08158` / boot-RAM `0x1e53a90` (RAM `0x19cc`) | channel table `0x1e2ee1c`; slots PB3/PB10/PC4/PA10/PA12 |
+| I2C init / read | `0x1e07ffa` / `0x1e093ae`.. | PB4 SCL/PB6 SDA, 480 kHz; EEPROM 24C64 |
+| IMU probe/errors | `0x1e0a046`, table `0x1e0a06e` | qmi8658/lsm6ds + 13-entry probe table |
+| MCPWM driver | `0x1e07a00` (RGB staging), `0x1e07ad2`, `0x1e07b88`, `0x1e07f16` | motors PA0/PB0/PB7/PA9; close `0x1e0acf0`/`0x1e0ad08` |
+| RGB SPI init / ISR | `0x1e0be14` / `0x1e11c14` | SPI1 `0x1e1d00`; PC5 MOSI/PC4 CLK/PC3 MISO |
+| PWM LED init | `0x1e491ca` | `JL_PLED 0x1e5200`, PA5; `0x1e0ad80` = PMU LDO15 init |
 | VM read / write | `0x1e4933e` / `0x1e492b0` | item IDs, backend tables `0x1e4a5fc..` |
 | SDFILE paths | `0x1e49504`, `0x1e49624`, `0x1e49716` | BTIF / cfg_tool |
 | USB descriptor select | `0x1e00d6a` | 6 device descriptors, PIDs 5437/1022/1003/0158/100a/6700 |
+| USB request/desc handlers | `0x1e037ce`, `0x1e038a2`, `0x1e03816`, `0x1e052d4`, `0x1e036a8`, `0x1e0524a`, `0x1e050d0` | report/HID/config selection, interface blocks (§4.9) |
+| USB mode resets | `0x1e016ec`, `0x1e024e4`, `0x1e024a0`; init `0x1e0c152..0x1e0c1d2`; switch `0x1e0f876..0x1e0fa66` | mode flags ↔ PIDs (§4.9) |
+| mode-name switch | `0x1e0c2e0` (`tbb 0x1e0c2e8`) | `b[141]=b[146]` 0..7 names |
+| report tail (`b[141]==7`) | `0x1e59dd6..0x1e5a316` | 19 B / 12 B pending, pending flags |
+| composite builder/state | `0x1e1dd9c`, `0x1e1e096` | header H=0x146a8, tail types 161/162/163 (§4.12.3) |
 | SDP records | `0x1e3004c`, `0x1e3013c`, `0x1e3022c`, `0x1e3031c` | HORIPAD STEAM / Xbox BT / Game Pair / G7 Pro |
 | GIP/XInput handlers | `0x1e017a8`, `0x1e02b18`; boot-RAM code xrefs `0x1e540fa`.. | strings/logs |
 | 2.4G strings | refs `0x1e0d6ec`, `0x1e1050a`, `0x1e0c48c`, `0x1e17826` | 24g mode/L2CAP/sleep |

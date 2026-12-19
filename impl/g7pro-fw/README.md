@@ -16,9 +16,11 @@ src/startup.S            XIP entry at 0x01E000C0
 src/main.c               bring-up skeleton
 src/hal_stub.c           placeholder target HAL
 src/core/g7_input.c      profile/remap + HID output mapping (host-testable)
+include/g7_board.h       recovered pin/channel map (motors, RGB SPI1, UART2, I2C, ADC)
 include/g7_input.h       logical inputs, bindings, output report struct
 include/g7_hal.h         HAL boundary (time/input/store/log)
 tests/test_input.c       host unit tests (ASan/UBSan)
+tests/test_board.c       board-map constant checks
 ```
 
 ## Host tests (fast, no hardware)
@@ -54,10 +56,12 @@ on PATH after sourcing `scripts/env.sh`.
 
 ## Next milestones
 
-1. Port stock 2.55 board init and pin map from disassembly (`pinscan` /
-   `sfrscan` patterns; see `docs/firmware-design.md` in c2-open-firmware).
-2. Replace `src/hal_stub.c` with SDK-backed drivers: buttons, sticks, Hall
-   triggers, IMU, rumble, LEDs, flash store, USB, Bluetooth Classic HID.
+1. Port stock 2.55 board init from the recovered pin/channel map
+   (`include/g7_board.h`, `notes/07-stock-firmware-re-map.md` §4.1/§4.1.1);
+   validate each line on hardware before enabling a driver.
+2. Replace `src/hal_stub.c` with SDK-backed drivers: buttons, sticks (UART2
+   hjc723), Hall triggers (ADC slots), IMU (I²C), rumble (MCPWM), LEDs (SPI1
+   RGB + PA5 PLED), flash store, USB, Bluetooth Classic HID.
 3. Expand `ld/br23-g7pro.ld` with full SDK sections (BT controller/stack,
    ram_code, VM/BTIF) and integrate the SDK's prebuilt LLVM bitcode archives
    via LTO, as validated by the chitu-pro2-cfw reference on this machine.

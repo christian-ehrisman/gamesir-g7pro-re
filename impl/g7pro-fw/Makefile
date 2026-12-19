@@ -59,6 +59,8 @@ $(TARGET).bin: $(TARGET).elf
 test: | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_input.c src/core/g7_input.c -o $(BUILD_DIR)/test_input
 	./$(BUILD_DIR)/test_input
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_board.c -o $(BUILD_DIR)/test_board
+	./$(BUILD_DIR)/test_board
 
 disasm: $(TARGET).elf
 	$(OBJDUMP) -h -d $(TARGET).elf | head -120
