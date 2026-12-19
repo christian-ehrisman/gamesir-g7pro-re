@@ -12,10 +12,10 @@ source "$HERE/common.sh"
 
 cmd=${1:-}
 shift || true
-JLT="python3 jluboottool.py --chip br23 --device /dev/sg0"
+JLT="doas python3 jluboottool.py --chip br23 --device /dev/sg0"
 # The Alpine virt kernel has usb-storage built in but sg as a module; load it
 # and make /dev/sg* accessible to the dev user before running jl-uboot-tool.
-PREP="doas sh -c 'modprobe sg 2>/dev/null || true; chmod 666 /dev/sg* 2>/dev/null || true'; test -e /dev/sg0"
+PREP="doas sh -c 'modprobe sg 2>/dev/null || true'; for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/sg0 ] && break; sleep 0.2; done; test -e /dev/sg0"
 
 run_in_vm() { "$HERE/vm-run.sh" --usb "$@"; }
 
@@ -26,7 +26,11 @@ case "$cmd" in
         len=${3:-0x100000}
         TMP=$(mktemp -d)
         trap 'rm -rf "$TMP"' EXIT
-        run_in_vm "$PREP; cd ~/jl-uboot-tool && $JLT 'read $addr $len /tmp/flash-dump.bin'"
+        # Keep the VM alive through the scp; stopping it right after the read
+        # closes the connection (and resets the controller).
+        if ! vm_running; then "$HERE/vm-start.sh" --usb; fi
+        trap 'rm -rf "$TMP"; "$HERE/vm-stop.sh" >/dev/null 2>&1 || true' EXIT
+        vm_ssh "$PREP; cd ~/jl-uboot-tool && $JLT 'read $addr $len /tmp/flash-dump.bin'; doas chmod 644 /tmp/flash-dump.bin"
         vm_scp dev@127.0.0.1:/tmp/flash-dump.bin "$TMP/flash-dump.bin"
         cp "$TMP/flash-dump.bin" "$out"
         echo "wrote $out ($(wc -c < "$out") bytes)"

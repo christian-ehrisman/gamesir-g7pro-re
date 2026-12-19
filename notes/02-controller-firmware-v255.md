@@ -73,6 +73,22 @@ collection, plus Xbox BT/GIP. So the hardware/radio/SDK can do the desired
 missing piece is open custom logic (QMK-like layers/macros) rather than radio
 capability.
 
+## Disassembly map update (see `notes/07-stock-firmware-re-map.md`)
+
+First-pass static map and verified Mac tool workflow are in
+`notes/07-stock-firmware-re-map.md`. Key conventions:
+- Descriptor offsets above (e.g. `0x02fdd5`) are `app.bin` **file offsets**;
+  XIP VA = `0x1E000C0 + offset`.
+- Code lives in three regions (`0x0:0x25800`, `0x32c00:0xac00`,
+  `0x3dc00:0x1f800`); entry `0x1e000c0` copies the last `0xda00` bytes
+  (file `0x52004..0x5fa04`, VA `0x1e520c4..0x1e5fac4`) to RAM 0, so that
+  block runs relocated (`ram = VA - 0x1e520c4`, alias `0x02000000+ram`).
+- `main` is `0x1e486ee`; it creates the `app_core` task (`0x1e48ba2`) via
+  `task_create` wrapper `0x1e47f4e`; task config table `0x1e26534`.
+  GameSir pad init/JOYPADTASK creation is in the `dongle` application state
+  machine `0x1e0baa4` (ops table `0x1e26524`), and `joypadtask` entry is
+  `0x1e17360` (message dispatch at `0x1e19756`).
+
 ## Next analysis steps
 
 - Obtain/install JieLi pi32v2 toolchain and create ELF from `app.bin` at
