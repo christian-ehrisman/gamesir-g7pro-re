@@ -85,8 +85,8 @@ controller and marks DONE/FAILED afterwards.
 | Stock full controller backup (`controller-v255-full-flash.bin`) | 1,048,576 B | `e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16` |
 | `br23loader.bin` | 11,264 B | `7384429e33ee1f340fbffe46aa928a0099c163e1374a40f6f9f27468a6f16ddf` |
 | Fresh `81cc1c6` `g7pro-slot.bin` | 427,959 B | `01f18db57d201be640529c831aeeaa9de7130c77baa484d55a332011fd113eaf` |
-| `g7p_br23_flasher.uf2` (local build) | 178,176 B | `59ca226befe0b083750d88f8495f1d905a7554b1cecbfc7057f0e038c6d91bb0` |
-| `g7p_br23_flasher_hostonly.uf2` (local build) | 171,008 B | `dadb94884d759732de5605dd739b4fa32f9b7f18f8ac584ef6a6347ce252da93` |
+| `g7p_br23_flasher.uf2` (local build) | 178,176 B | `c17e4886f42abe22bc47aa9ab8366dd972ca1e4b3b986484d2624005fba7a629` |
+| `g7p_br23_flasher_hostonly.uf2` (local build) | 171,008 B | `5ac75500ea9500d52022e2f36327750f0bc349d70ce646087dcf436d44fbd86d` |
 
 The UF2 hashes correspond to the local toolchain build recorded here; rebuild
 hashes may change with compiler/SDK updates.  The backup, loader, and slot

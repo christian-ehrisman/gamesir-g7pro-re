@@ -178,6 +178,34 @@ class TestProtocolFormattingAndParsing(unittest.TestCase):
         with self.assertRaises(g7p.ToolError):
             g7p.parse_status("OK state=EMPTY")
 
+class TestSflashHandling(unittest.TestCase):
+    class FakeLink:
+        def __init__(self, behavior):
+            self.behavior = behavior
+
+        def command(self, line, timeout=5.0):
+            if line != "sflash":
+                raise AssertionError(f"unexpected command {line!r}")
+            if isinstance(self.behavior, Exception):
+                raise self.behavior
+            return self.behavior
+
+    def test_sflash_reboot_and_busy(self):
+        self.assertEqual(
+            g7p.send_sflash(self.FakeLink("OK rekey")), "reboot"
+        )
+        self.assertEqual(
+            g7p.send_sflash(self.FakeLink("ERR busy-flash")), "active"
+        )
+        self.assertEqual(
+            g7p.send_sflash(self.FakeLink(TimeoutError("gone"))), "reboot"
+        )
+        self.assertEqual(
+            g7p.send_sflash(self.FakeLink(g7p.LinkError("port vanished"))), "reboot"
+        )
+        with self.assertRaises(g7p.ToolError):
+            g7p.send_sflash(self.FakeLink("ERR not-committed"))
+
     def test_expect_ok(self):
         self.assertEqual(g7p.expect_ok("OK", "clear"), "OK")
         self.assertEqual(g7p.expect_ok("OK rekey", "sflash"), "OK rekey")

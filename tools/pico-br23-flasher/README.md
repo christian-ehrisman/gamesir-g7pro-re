@@ -60,8 +60,8 @@ Outputs (local build artifacts, gitignored):
 
 | UF2 | Size | SHA-256 (this build) |
 |---|---:|---|
-| `build/g7p_br23_flasher.uf2` | 178,176 B | `59ca226befe0b083750d88f8495f1d905a7554b1cecbfc7057f0e038c6d91bb0` |
-| `build/g7p_br23_flasher_hostonly.uf2` | 171,008 B | `dadb94884d759732de5605dd739b4fa32f9b7f18f8ac584ef6a6347ce252da93` |
+| `build/g7p_br23_flasher.uf2` | 178,176 B | `c17e4886f42abe22bc47aa9ab8366dd972ca1e4b3b986484d2624005fba7a629` |
+| `build/g7p_br23_flasher_hostonly.uf2` | 171,008 B | `5ac75500ea9500d52022e2f36327750f0bc349d70ce646087dcf436d44fbd86d` |
 
 `g7p_br23_flasher.uf2` is the normal standalone/inline build.
 `g7p_br23_flasher_hostonly.uf2` skips `USB_KEY` recovery and expects a BR23

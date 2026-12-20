@@ -188,14 +188,17 @@ This also **confirms the controller live firmware is 2.55**.
   offsets below `0x100000`, core1 parks after auto-flash result so a
   re-enumerating controller cannot trigger a watchdog rekey race while core0
   marks DONE/FAILED, and storage/header-changing commands are rejected during
-  auto-flash (`ERR busy-flash`).
+  auto-flash (`ERR busy-flash`). Follow-up hardening: both Pico flash RAM
+  buffers are 256-byte aligned for `flash_range_program`, and `g7p.py`
+  treats `sflash` connection drop (`TimeoutError`/`LinkError`/`OSError`) as
+  the expected immediate reboot.
 - Build: `sh tools/pico-br23-flasher/build.sh` clean (local pico-sdk 2.3.1,
   ARM GCC 16.1.0, Pico-PIO-USB 0.7.3 + bulk multi-xact patch, newlib lock
   shim `src/newlib_lock.c` + `pico_sync`). UF2s (local/gitignored):
   - `build/g7p_br23_flasher.uf2` 178,176 B sha256
-    `59ca226befe0b083750d88f8495f1d905a7554b1cecbfc7057f0e038c6d91bb0`
+    `c17e4886f42abe22bc47aa9ab8366dd972ca1e4b3b986484d2624005fba7a629`
   - `build/g7p_br23_flasher_hostonly.uf2` 171,008 B sha256
-    `dadb94884d759732de5605dd739b4fa32f9b7f18f8ac584ef6a6347ce252da93`
+    `5ac75500ea9500d52022e2f36327750f0bc349d70ce646087dcf436d44fbd86d`
 - Host tool `tools/pico-br23-flasher/tools/g7p.py` (pyserial via
   `uv run --with pyserial`): ping/PONG port discovery, default backup SHA-256
   check `e158b1b4...bc16`, loader size/hash check, image bounds, 4096-byte

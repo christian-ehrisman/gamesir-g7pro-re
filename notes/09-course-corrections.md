@@ -133,7 +133,7 @@ Checklist:
   loader/image store + LoaderV2 auto-flash) with host tool `tools/g7p.py`
   (backup/loader hash guards, padded sector staging, progress polling) and
   `docs/`. Builds clean and 14 host protocol/header/CRC tests pass
-  (`59ca226b…91bb0` UF2); hardware validation pending. Details in
+  (`c17e4886…7a629` UF2); hardware validation pending. Details in
   `notes/05-hardware-update-path-and-backup.md`.
 
 ## 3. Stop `pi32emu` peripheral expansion; thin hardware vertical slice

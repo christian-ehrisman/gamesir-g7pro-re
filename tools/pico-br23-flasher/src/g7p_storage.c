@@ -15,9 +15,10 @@
 
 #include "log.h"
 
-/* Static RAM buffers: flash callbacks must not run from or read XIP. */
+/* Static RAM buffers: flash callbacks must not run from or read XIP.  Both are
+ * 256-byte aligned for the RP2040 flash programming path. */
 static uint8_t __attribute__((aligned(256))) sector_buf[PICO_STORAGE_SECTOR_SIZE];
-static uint8_t header_sector[PICO_STORAGE_SECTOR_SIZE];
+static uint8_t __attribute__((aligned(256))) header_sector[PICO_STORAGE_SECTOR_SIZE];
 
 uint32_t g7p_crc32(uint32_t crc, const uint8_t *p, uint32_t len) {
     crc = ~crc;

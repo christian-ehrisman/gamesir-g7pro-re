@@ -629,8 +629,8 @@ def send_sflash(link: Link) -> str:
     """Send sflash. Returns 'reboot' or 'active'."""
     try:
         reply = link.command("sflash", timeout=3.0)
-    except TimeoutError:
-        print("sflash: no reply (Pico likely rebooted immediately)")
+    except (TimeoutError, LinkError, OSError):
+        print("sflash: link dropped (Pico rebooted immediately)")
         return "reboot"
     text = reply.strip()
     if text.startswith("OK"):
