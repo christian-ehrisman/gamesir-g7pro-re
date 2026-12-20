@@ -10,6 +10,7 @@ target/
 /third_party/*
 /cache/
 /impl/g7pro-fw/build/
+/tools/usbkey-pico/build/
 /impl/flash-vm/alpine-*.qcow2
 /impl/flash-vm/vars.fd
 /impl/flash-vm/*.iso

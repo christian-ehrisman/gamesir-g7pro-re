@@ -140,6 +140,17 @@ This also **confirms the controller live firmware is 2.55**.
   `third_party/c2-open-firmware/tools/usbkey-mega2560/README.md`; no
   controller opening/soldering needed, but requires an Arduino Mega/RP2040/
   ESP32 and a USB cable tap.
+- Prepared RP2040/Pico injector: `tools/usbkey-pico/` (firmware + no-solder
+  wiring + CPC procedure). It drives D+/D- open-drain with switchable 1 kOhm
+  pull-ups, confirms both lines low for 400 us (real ACK is 1-2 ms; host port
+  reset is >=10 ms), removes its pull-ups immediately, and only reports
+  success when the chip's own D+ pull-up rises for the ROM's SOF check. The
+  PC stays wired as USB host through a tapped cable; after ACK it should
+  enumerate `4c4a:2342`. Prebuilt UF2:
+  `tools/usbkey-pico/build/usbkey-pico.ino.uf2` (build/ is gitignored).
+  A single-board direct plug-in updater (board as USB_KEY sender + USB host +
+  UBOOT/MSC flasher) is possible with ESP32-S3 OTG or RP2040 PIO-USB but is a
+  much larger firmware project and is not the fastest recovery route.
 
 ## Next steps
 
