@@ -1,29 +1,74 @@
 # Stage-2 Classic BT composite HID — target integration plan
 
-Status: Slices A, B and C done. Slice A: preinclude, Makefile preinclude
-wiring, linker `.sys_event.*.handler` KEEP, `sdk_glue.c` `sys_event` stack 512
-+ `update` task. Slice B: `src/sdk_bt/*` (HID user transport, EDR glue,
-SDP/pool config, `g7_bt.c`), `include/g7_bt.h`, `src/target/g7_bt_emu.c`,
-Makefile `SDK_BT_OBJS` wiring. Slice C: `app_main.c` engine/unified-HID report
-send wiring + `hidtest`, `g7_log.c` `bt`/`hidtest` console forwarding. Host
-core committed at `58a25cc` (`g7_hid` unified Report IDs + `g7_engine`
-QMK-style engine). This note is the durable handoff for the target-side work so
-it does not need to live in chat context.
+Status: Slices A, B and C done, plus post-Slice-C bring-up fixes verified
+in the emulator (live flash pending hardware availability). Slice A:
+preinclude, Makefile preinclude wiring, linker `.sys_event.*.handler` KEEP,
+`sdk_glue.c` `sys_event` stack 512 + `update` task. Slice B: `src/sdk_bt/*`
+(HID user transport, EDR glue, SDP/pool config, `g7_bt.c`), `include/g7_bt.h`,
+`src/target/g7_bt_emu.c`, Makefile `SDK_BT_OBJS` wiring. Slice C:
+`app_main.c` engine/unified-HID report send wiring + `hidtest`, `g7_log.c`
+`bt`/`hidtest` console forwarding. Host core committed at `58a25cc`
+(`g7_hid` unified Report IDs + `g7_engine` QMK-style engine). This note is the
+durable handoff for the target-side work so it does not need to live in chat
+context.
 
 Slice B notes: `hid_diy_set_sendbuf_size(u16)` returns `int` (nonzero ok, 0
 refused); `syscfg_read()` returns bytes read (6 = ok).
 
-Slice C verification: `make test` 8 suites pass; `make fw` / `bt-link-check`
-link full stack (text 152,156 / data 2,728 / bss 48,016); `emu-test` PASS
-normal (`bt: start rc=0` in ring, no drops) + early-ISP; `pack` /
-`image-check` VERIFY OK (write at SPI 0x86000). Artifacts:
-`build/g7pro.bin` 154,884 B sha256
-`6c98edba3d94080c927e4d65ebf3b055b30618c18abeef57b133203b1407bb1d`;
+### Post-Slice-C bring-up fixes
+
+- **SDK log mutex:** first live Stage-2 boot hung at `g7_bt_step=0x102` inside
+  `sdfile_init()` (and earlier at `0x201` in `syscfg_tools_init()`) because
+  the SDK initcall's first `log_print()` blocked forever on the zeroed
+  `os_mutex_pend(&log_mutex, 0)`. Stock startup calls `log_early_init()` before
+  any SDK logging; `g7_setup_arch()` now calls `log_early_init(1024)` right
+  after `memory_init()`.
+- **Early sys clock / USB coexistence:** `clk_early_init()` now boots at
+  **24 MHz** (`PLL_BT_OSC`, 24 MHz in/out) instead of 96 MHz, matching stock
+  BR23 SDK `setup.c` (`TCFG_CLOCK_SYS_HZ=24000000`) and standard HID boards.
+  FreeRTOS programs `TTMR_PRD = clk_get("sys")/100 - 1` once at scheduler start
+  and BR23 USB/BT 48 MHz comes from the independent PLL48M, so there is no
+  runtime 96→24 MHz `clk_set()` switch that would slow the 10 ms tick 4x or
+  kill an active USB CDC link. `g7_bt_start()` compares `clk_get("sys")` to
+  `BT_NORMAL_HZ` and only calls `clk_set()` if different (also avoids
+  `clk_set`'s unseeded `last_clk` cache doing a pointless switch).
+- **Early IRQ stack collision:** the real BR23 ROM/UBOOT enters the app in
+  user mode (`_user_mode` at `0x110ff4` via `rti`; `Run_App` at `0x111c1e`
+  clears `icfg` bit 8 and `cli`), so `sp` (USP) and `ssp` are distinct stack
+  roles. Stock `_start` points both at `0xe210` and leaves interrupts closed
+  until FreeRTOS's first task launch (`pvPortSwitch` assigns `usp=task stack`,
+  `sp=ssp`, `sti`, `rti`). Our early `g7_irq_global_enable()` at the end of
+  `g7_setup_arch()` opened tick IRQs before that switch, so IRQ entry saved
+  USP and switched `sp=ssp` onto the same stack, overwriting active boot
+  frames. Fixed in firmware without moving the enable: linker defines
+  `_cpu0_boot_stack_end = _cpu0_sstack_end - 0x400`; `startup.S` sets
+  `ssp = _cpu0_sstack_end` and `sp = _cpu0_boot_stack_end`. Boot/user stack
+  occupies the lower 0x400 bytes pre-scheduler; after first task launch the
+  boot stack is dead and supervisor can use the full 0x800-byte region.
+- **pi32emu word-immediate-store fix:** local `cache/pi32emu-src` commit
+  `39564e0` decodes the `0xea40..0xea7f` word immediate-store family and fixes
+  the raw `imm1625` write (`40 ea 50 c1` etc.), unblocking `switch_to_hrc`.
+  101 `pi32v2-emu --lib` tests pass; patched patch file
+  `probes/pi32emu-br23-irq.patch` regenerated (1967 lines).
+- **Emulator step budget:** at 24 MHz + `TICK_DIV=100`, ticks fire 4x as often
+  per emulated instruction as at 96 MHz; `tools/emu_smoke.py` default is now
+  **7,500,000 steps** (normal run `ticks=3097 irqs=9242 scans=374
+  log_head=546 log_task_ticks=3067`, 0 drops; early-ISP check 100k steps).
+
+Slice C verification (updated): host `make test` all 8 suites pass (12, 43,
+126, 64, 55, 421, 95, 73 checks); `make fw` text 153,148 / data 2,728 /
+bss 48,048; `emu-fw` text 43,108 / data 716 / bss 31,536; `emu-test` PASS
+normal (`scans=374`, required log lines, no drops) + early-ISP PASS;
+`bt-link-check` clean; `pack` / `image-check` VERIFY OK (write at SPI
+0x86000). Artifacts:
+`build/g7pro.bin` 155,876 B sha256
+`b95e2d09359354945d343df1225db796196e24664e6bfb7477722396f91c2c68`;
 `build/g7pro-slot.bin` 427,959 B sha256
-`96b995d4f7c980d8cab1f0089b48df6fa66c42cc131e0028d6111c203022082d`;
+`022f8dd6413a7ca5a64725cb20c32c9711655cca9a4c7cc515e42ddec55e5283`;
 `build/g7pro-flash.bin` sha256
-`84a4e226836407de9a3b8164113022d8b4ad0a7f1f4875ea9a8d82103a23ebc4`.
-Live hardware wire-up verification is next.
+`a64483d6fa048073a106334542ce389478739aed33f312dc90b3a9134b7af713`.
+Live hardware wire-up verification is next (controller currently absent from
+USB; replug/power-cycle required before flashing).
 
 ## Goal
 
@@ -134,7 +179,9 @@ driven by `g7_engine`, alongside existing USB debug CDC.
     platform (`syscfg_tools_init`), init, module, late (`check_otp_data`,
     `sdk_meky_check`) arrays; **not** SDK `board_init()` or `app_core_init()`.
     Must run before `syscfg_read(CFG_BT_MAC_ADDR)`.
-  - Init sequence: `clk_set("sys", BT_NORMAL_HZ)`; `sys_clk = clk_get("sys")`;
+  - Init sequence: run initcall arrays (now with `g7_bt_step` progress markers
+    `0x101..0x600`); `clk_set("sys", BT_NORMAL_HZ)` only if `clk_get("sys")`
+    differs (boot already at 24 MHz); `sys_clk = clk_get("sys")`;
     `bt_pll_para(TCFG_CLOCK_OSC_HZ, sys_clk, 0, 0)`;
     `g7_sdp_set_identity(0x3537,0x1022,0x0255,"GameSir G7 Pro")`;
     `btstack_edr_start_before_init(&cfg,0)`;

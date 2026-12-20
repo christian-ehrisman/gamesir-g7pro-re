@@ -1006,7 +1006,7 @@ index 57691ed..e7c26f2 100644
          assert_eq!(find("mult_addr"), MULT_ADDR);
          assert_eq!(find("cres"), CRES);
 diff --git a/crates/pi32v2-emu/src/semext.rs b/crates/pi32v2-emu/src/semext.rs
-index 6c7f6d0..08f84a1 100644
+index 6c7f6d0..8264f09 100644
 --- a/crates/pi32v2-emu/src/semext.rs
 +++ b/crates/pi32v2-emu/src/semext.rs
 @@ -90,6 +90,7 @@
@@ -1080,7 +1080,29 @@ index 6c7f6d0..08f84a1 100644
      // The eight single-register shifts. The count field is biased -- it
      // carries 1..=31 and spends its zero on 32, the one count it could not
      // otherwise reach -- and all eight forms read it raw, so a full-width
-@@ -452,15 +509,18 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
+@@ -434,6 +491,21 @@ pub static DEFECTS: &[Defect] = &[
+                `((a * c) << 4) >> 5` to exactly this instruction, so the \
+                compiler's own lowering says it sign-extends. Finding 15",
+     },
++    Defect {
++        spec_src: "pi32v2_ins_loadstore.sinc:537",
++        witness: "40 ea 50 c1",
++        spec_says: "sw 0x150, [r12 + 0x0]",
++        vendor_says: "[r12+0] = 0x500050",
++        kind: "the first of the four word immediate-store rows \
++               (`imm2627=0`) writes `imm1625 = hw1 & 0x3ff` raw instead of \
++               the packedimm12 value. Selector `imm2427` 1..3 (bits 8..=9) \
++               leaks into the immediate: this witness writes 0x150 instead \
++               of the two-byte 0x500050. The sibling rows at lines 547, 557 \
++               and 567 do unpack their shifted forms. The family \
++               `0xea40..=0xea7f` also has signed base offsets selected by hw0 \
++               bits 4..=5 whose derived rows have no p-code at all, including \
++               `7f ea 00 00` = `[r0+-0x4] = 0x0` in `switch_to_hrc`",
++    },
+ ];
+ 
+ /// Whether the semantics below should run in place of a specification form's
+@@ -452,15 +524,18 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
      // group 0; each handler tests the group it wants, so dispatch cheaply on
      // the two that exist here rather than filtering once for all of them.
      match hw[0] >> 13 {
@@ -1101,7 +1123,7 @@ index 6c7f6d0..08f84a1 100644
          .or_else(|| rotate(hw, m))
          .or_else(|| stack_half_signed(hw, m))
          .or_else(|| movz_is_signed(hw, m))
-@@ -473,6 +533,12 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
+@@ -473,6 +548,12 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
          .or_else(|| bit_test_branch(hw, next, m))
          .or_else(|| compare_branch(hw, next, m))
          .or_else(|| move_bitmask(hw, m))
@@ -1114,7 +1136,7 @@ index 6c7f6d0..08f84a1 100644
  }
  
  /// `mov eregA, #<replicated byte>` at `ins0011=96`, selector 1.
-@@ -505,6 +571,392 @@ fn move_bitmask(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
+@@ -505,6 +586,401 @@ fn move_bitmask(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
      Some(Flow::Next)
  }
  
@@ -1341,11 +1363,25 @@ index 6c7f6d0..08f84a1 100644
 +    Some(Flow::Next)
 +}
 +
-+/// Derived 32-bit memory read-modify-write with a base+immediate operand:
-+/// `[rA+imm] op= imm12` (forms 3903..3909) for `+=`, `|=`, `^=`, `&=`.
-+/// The un-scoped `[reg+off]` form is a 4-byte access.
++/// Derived 32-bit memory immediate writes with a base+immediate operand:
++/// `[rA+imm] = imm12` (`0xea40..=0xea7f`, forms with no p-code) and the
++/// read-modify-write family `[rA+imm] op= imm12` (forms 3903..3909) for
++/// `+=`, `|=`, `^=`, `&=`. The un-scoped `[reg+off]` form is a 4-byte access.
 +fn derived_mem_imm_op(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
 +    let (hw0, hw1) = (hw[0], hw[1]);
++    let reg = (hw1 >> 12) & 0xf;
++    let off = (hw0 & 0x000f) as i32 * 4
++        + (((hw0 >> 4) & 1) as i32) * 64
++        - (((hw0 >> 5) & 1) as i32) * 128;
++    let addr = (gpr_read(m, reg) as u32).wrapping_add(off as u32);
++    if hw0 & 0xffc0 == 0xea40 {
++        let imm = m.packed_imm(
++            packedimm12_value(hw) as u64,
++            packedimm12_vendor_value(hw) as u64,
++        ) as u32;
++        m.mem_write(addr, 4, imm as u64);
++        return Some(Flow::Next);
++    }
 +    let (op, imm): (&str, u32) = match hw0 & 0xffe0 {
 +        0xeba0 => (
 +            "+=",
@@ -1397,11 +1433,6 @@ index 6c7f6d0..08f84a1 100644
 +            _ => return None,
 +        },
 +    };
-+    let reg = (hw1 >> 12) & 0xf;
-+    let off = (hw0 & 0x000f) as i32 * 4
-+        + (((hw0 >> 4) & 1) as i32) * 64
-+        - (((hw0 >> 5) & 1) as i32) * 128;
-+    let addr = (gpr_read(m, reg) as u32).wrapping_add(off as u32);
 +    let old = m.mem_read(addr, 4) as u32;
 +    let new = match op {
 +        "+=" => old.wrapping_add(imm),
@@ -1507,7 +1538,7 @@ index 6c7f6d0..08f84a1 100644
  /// `pushreg` on `mult_addr`: pre-decrement, then store.
  fn push_word(m: &mut dyn Machine, v: u64) {
      let addr = (m.reg_read(regs::MULT_ADDR, 4) as u32).wrapping_sub(4);
-@@ -520,6 +972,70 @@ fn pop_word(m: &mut dyn Machine) -> u64 {
+@@ -520,6 +996,70 @@ fn pop_word(m: &mut dyn Machine) -> u64 {
      v
  }
  
@@ -1578,7 +1609,7 @@ index 6c7f6d0..08f84a1 100644
  /// The register-list rows the specification left half-written.
  ///
  /// Each row of the table needs two productions, because the list shape is
-@@ -1036,6 +1552,33 @@ fn indexed_halfword(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
+@@ -1036,6 +1576,33 @@ fn indexed_halfword(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
      Some(Flow::Next)
  }
  
@@ -1612,7 +1643,7 @@ index 6c7f6d0..08f84a1 100644
  /// One of the ten comparisons the two conditional families share.
  ///
  /// They share more than the list: they share its *order*. The long-jump
-@@ -2412,6 +2955,174 @@ mod tests {
+@@ -2412,6 +2979,206 @@ mod tests {
          }
      }
  
@@ -1782,6 +1813,38 @@ index 6c7f6d0..08f84a1 100644
 +        let mut m = Bare::default();
 +        assert!(derived_byte_base_imm(&[0xee56, 0x0fee, 0], &mut m).is_none());
 +        assert!(derived_byte_base_imm(&[0xee57, 0x0fee, 0], &mut m).is_none());
++    }
++
++    /// Word immediate store family (`hw0 & 0xffc0 == 0xea40`), including
++    /// the witness `7f ea 00 00` = `[r0+-4] = 0x0` from `switch_to_hrc`.
++    #[test]
++    fn the_word_immediate_store_family_writes_packed_constants() {
++        // Witness: r0=0x1e000c, `[r0-4] = 0` must clear the word at 0x1e0008.
++        let mut m = Bare::default();
++        m.regs.set_gpr(0, 0x1e000c);
++        m.mem_write(0x1e0008, 4, 0xffff_ffff);
++        assert_eq!(exec(&[0xea7f, 0x0000, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0x1e0008, 4), 0);
++        assert_eq!(m.regs.gpr(0), 0x1e000c, "store must not modify base");
++
++        // Positive offset 60: `[r0+60] = 0`.
++        let mut m = Bare::default();
++        m.regs.set_gpr(0, 0x1000);
++        m.mem_write(0x103c, 4, 0xffff_ffff);
++        assert_eq!(exec(&[0xea4f, 0x0000, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0x103c, 4), 0);
++
++        // Packed immediate: `[r12+0] = 0x3400` (hw1=0xcd50).
++        let mut m = Bare::default();
++        m.regs.set_gpr(12, 0x2000);
++        assert_eq!(exec(&[0xea40, 0xcd50, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0x2000, 4), 0x3400);
++
++        // Offset +8 with a plain immediate: `[r0+8] = 0xc5`.
++        let mut m = Bare::default();
++        m.regs.set_gpr(0, 0x2000);
++        assert_eq!(exec(&[0xea42, 0x00c5, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0x2008, 4), 0xc5);
 +    }
 +
      /// The inline `bitmask` constant, against the vendor's own splice.

@@ -294,6 +294,9 @@ SECTIONS {
     . = MAX(., _cpu0_sstack_begin + 0x800);
     _cpu0_sstack_end = .; PROVIDE(cpu0_sstack_end = .);
     _stack = .; _stack_end = .;
+    /* Boot/user stack pointer below the supervisor stack; gives the
+     * supervisor stack the top 0x400 bytes while pre-scheduler code runs. */
+    _cpu0_boot_stack_end = _cpu0_sstack_end - 0x400;
     KEEP(*(.stack_magic0))
     . = ALIGN(4);
     KEEP(*(.boot_info))

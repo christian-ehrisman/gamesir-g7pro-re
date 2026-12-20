@@ -19,6 +19,7 @@ volatile uint32_t g7_bt_retry;
 volatile uint32_t g7_bt_drop;
 volatile uint32_t g7_bt_unstick;
 volatile uint32_t g7_bt_test_req;
+volatile uint32_t g7_bt_step;
 
 uint8_t g7_bt_mac[6] = {0x02, 'G', '7', 'P', 'R', 'O'};
 char g7_bt_name[33] = "GameSir G7 Pro";

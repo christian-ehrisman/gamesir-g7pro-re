@@ -57,6 +57,7 @@ volatile uint32_t g7_bt_retry;
 volatile uint32_t g7_bt_drop;
 volatile uint32_t g7_bt_unstick;
 volatile uint32_t g7_bt_test_req;
+volatile uint32_t g7_bt_step;
 uint8_t g7_bt_mac[6];
 char g7_bt_name[33];
 
@@ -149,6 +150,7 @@ static edr_init_cfg_t g7_edr_config = {
 static void g7_run_initcall_list(initcall_t *begin, initcall_t *end)
 {
     for (initcall_t *p = begin; p < end; p++) {
+        g7_bt_step++;
         if (*p) {
             (void)(*p)();
         }
@@ -163,11 +165,17 @@ static void g7_run_initcalls(void)
     extern initcall_t module_initcall_begin[], module_initcall_end[];
     extern initcall_t late_initcall_begin[], late_initcall_end[];
 
+    g7_bt_step = 0x100;
     g7_run_initcall_list(early_initcall_begin, early_initcall_end);
+    g7_bt_step = 0x200;
     g7_run_initcall_list(platform_initcall_begin, platform_initcall_end);
+    g7_bt_step = 0x300;
     g7_run_initcall_list(initcall_begin, initcall_end);
+    g7_bt_step = 0x400;
     g7_run_initcall_list(module_initcall_begin, module_initcall_end);
+    g7_bt_step = 0x500;
     g7_run_initcall_list(late_initcall_begin, late_initcall_end);
+    g7_bt_step = 0x600;
 }
 
 /* ---- Send completion / in-flight tracking -------------------------------- */
@@ -234,9 +242,12 @@ int g7_bt_start(void)
     u8 mac[6];
     int ret;
 
+    g7_bt_step = 1;
     g7_run_initcalls();
 
+    g7_bt_step = 2;
     ret = syscfg_read(CFG_BT_MAC_ADDR, mac, sizeof(mac));
+    g7_bt_step = 3;
     if (ret != (int)sizeof(mac) || !g7_mac_valid(mac)) {
         static const u8 fallback[6] = {0x02, 'G', '7', 'P', 'R', 'O'};
         memcpy(mac, fallback, 6);
@@ -251,21 +262,36 @@ int g7_bt_start(void)
     memcpy(g7_bt_name, name, (size_t)nlen);
     g7_bt_name[nlen] = 0;
 
-    (void)clk_set("sys", BT_NORMAL_HZ);
+    g7_bt_step = 4;
+    /* Boot clock is already BT_NORMAL_HZ (24 MHz) before tick_timer_init();
+     * only switch if it differs, since a runtime clk_set would re-clock the
+     * already-programmed FreeRTOS tick timer and USB PLL domain. */
+    if ((u32)clk_get("sys") != (u32)BT_NORMAL_HZ) {
+        (void)clk_set("sys", BT_NORMAL_HZ);
+    }
     u32 sys_clk = (u32)clk_get("sys");
+    g7_bt_step = 5;
     bt_pll_para(TCFG_CLOCK_OSC_HZ, sys_clk, 0, 0);
+    g7_bt_step = 6;
 
     g7_sdp_set_identity(0x3537, 0x1022, 0x0255, name);
+    g7_bt_step = 7;
     btstack_edr_start_before_init(&g7_edr_config, 0);
+    g7_bt_step = 8;
     user_hid_init(g7_bt_hid_output);
+    g7_bt_step = 9;
     bt_set_local_name((char *)name, (u8)nlen);
+    g7_bt_step = 10;
     btstack_init();
+    g7_bt_step = 11;
 
     user_hid_regiser_wakeup_send(g7_tx_done);
     if (!hid_diy_set_sendbuf_size(2 + 80)) {
         g7_bt_last_err = -1;
+        g7_bt_step = 0xdead;
         return -1;
     }
+    g7_bt_step = 12;
     return 0;
 }
 
@@ -495,9 +521,9 @@ void g7_bt_console_cmd(const char *cmd)
         g7_log("bt: sent=%u errs=%u last=%d events=%u",
                (unsigned)g7_bt_sent, (unsigned)g7_bt_errs,
                (int)g7_bt_last_err, (unsigned)g7_bt_events);
-        g7_log("bt: retry=%u drop=%u unstick=%u",
+        g7_log("bt: retry=%u drop=%u unstick=%u step=0x%x",
                (unsigned)g7_bt_retry, (unsigned)g7_bt_drop,
-               (unsigned)g7_bt_unstick);
+               (unsigned)g7_bt_unstick, (unsigned)g7_bt_step);
         g7_log("bt: mac=%02x:%02x:%02x:%02x:%02x:%02x name=%s",
                g7_bt_mac[0], g7_bt_mac[1], g7_bt_mac[2], g7_bt_mac[3],
                g7_bt_mac[4], g7_bt_mac[5], g7_bt_name);

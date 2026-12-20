@@ -24,6 +24,7 @@ extern volatile uint32_t g7_bt_retry;     /* ACL-without-HID retries sent */
 extern volatile uint32_t g7_bt_drop;      /* links dropped by safety nets */
 extern volatile uint32_t g7_bt_unstick;   /* busy flags cleared */
 extern volatile uint32_t g7_bt_test_req;  /* `hidtest <rid>` request (0: none) */
+extern volatile uint32_t g7_bt_step;      /* bring-up progress marker */
 extern uint8_t g7_bt_mac[6];
 extern char g7_bt_name[33];
 

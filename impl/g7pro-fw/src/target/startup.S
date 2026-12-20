@@ -13,8 +13,15 @@
 _start:
     cli
     r4 = r0
-    sp = _cpu0_sstack_end
+    /* Real BR23 startup gives user and supervisor distinct stack pointers.
+     * UBOOT enters the app in user mode, so `sp` is the user/boot stack
+     * while IRQ/exception entry switches to `ssp` (supervisor stack).  Keep
+     * the boot user stack below the supervisor stack inside .irq_stack so
+     * an early tick IRQ does not overwrite active boot frames.  The boot
+     * stack is unused once FreeRTOS launches the first task, so the
+     * supervisor stack can later use the whole 0x800-byte region. */
     ssp = _cpu0_sstack_end
+    sp = _cpu0_boot_stack_end
     r2 = icfg
     r2 = r2 & 0xFFFFFCFF
     icfg = r2

@@ -24,6 +24,7 @@ typedef uint32_t u32;
 
 /* SDK runtime (fw-AC63_BT_SDK, Apache-2.0). */
 extern void memory_init(void);
+extern void log_early_init(int size);
 extern void os_init(void);
 extern void os_start(void);
 extern void os_time_dly(int ticks);
@@ -236,6 +237,10 @@ static void __attribute__((noinline)) g7_setup_arch(void)
     g7_guard_boot();
 
     memory_init();
+    /* Stock startup initialises the SDK log mutex/pool before any SDK
+     * log_print (sdfile/syscfg init emit log lines); without this the first
+     * log_print in sdfile_init blocks forever on the zeroed mutex. */
+    log_early_init(1024);
     g7_stack_magic_fill();
     wdt_close();
     port_init();
@@ -252,7 +257,13 @@ static void __attribute__((noinline)) g7_setup_arch(void)
     clk_init_osc_cap(0x0au, 0x0au);
     clk_voltage_init(G7_CLOCK_MODE_ADAPTIVE, G7_SYSVDD_VOL_SEL_126V,
                      G7_PWR_LDO15, G7_VDC13_VOL_SEL_140V);
-    clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000u, 96000000u);
+    /* FreeRTOS programs TTMR_PRD from clk_get("sys") once at scheduler start
+     * and USB/BR23 BT share the 48 MHz PLL independent of the sys clock.
+     * Standard HID boards boot at 24 MHz and never switch sys clock once the
+     * tick timer and USB are live; do the same so BT runs at BT_NORMAL_HZ
+     * from power-up without a runtime PLL switch (which would also slow the
+     * 10 ms OS tick 4x and could kill the active USB CDC link). */
+    clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000u, 24000000u);
     g7_crumb(2);
 
     /* Match stock setup_arch order: tick/sys timers (sys_timer_init sets up

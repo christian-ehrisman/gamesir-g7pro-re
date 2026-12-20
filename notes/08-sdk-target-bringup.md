@@ -20,10 +20,10 @@ entry), read-only 24C64 I²C EEPROM probe/sensor read/full dump, CDC ACM USB
 debug log (VID `0x3537`, PID `0x01AB`) and a 4 KiB ring/command console.
 `g7_app_core_task` scans keys once per OS tick, debounces them, logs key
 changes and toggles the PLED heartbeat every 100 scans; the `g7_log` task
-flushes queued lines once the host opens CDC. All of this is emulator-tested
-at 4M steps (`ticks=409, irqs=1616, scans=399`, guard cleared, EEPROM ABSENT,
-log ring intact); live hardware verification is the only remaining Stage-1
-step.
+flushes queued lines once the host opens CDC. Stage-2 Classic BT composite HID
+integration is now built and emulator-tested at 7.5M steps (`ticks=3097,
+irqs=9242, scans=374`, guard cleared, EEPROM ABSENT, log ring intact, 0 drops);
+live hardware verification is the only remaining step.
 
 ## Build
 
@@ -75,7 +75,7 @@ Current ELF layout (`pi32v2-size`: text 55,684 / data 836 / bss 44,592;
 | `.text` | `0x9aa4` | `0x01e000c0` | XIP app slot, stock entry |
 | `.ram_code` | `0x3810` | `0x02000000` alias | copied to physical SRAM `0x0`; includes `g7_enter_isp` at `0x020013e6` |
 | `.data` | `0x344` | `0x3810` | initialized data |
-| `.irq_stack` | `0x848` | `0x3b54` | `stack_magic`, 0x800 supervisor stack, `stack_magic0`, `boot_info` |
+| `.irq_stack` | `0x848` | `0x4440` | `stack_magic`, 0x800 supervisor/IRQ stack with boot/USP pointer at `_cpu0_sstack_end-0x400`, `stack_magic0`, `boot_info` |
 | `.bss` | `0x9fe8` | `0x43a8..0xe390` | zeroed by CRT; includes `g7_eeprom_dump_buf` `0x4aa8` (8 KiB), `g7_log_ring` `0x6ac0` (4 KiB), `stack_mem` `0xcf50` |
 | `.g7_noinit` | `0x28` | `0xd780..0xd7a8` | NOLOAD `.g7_noinit` outside `_bss_start.._bss_end`; `g7_nv` guard state, followed immediately by `HEAP_BEGIN=0xd7a8` |
 | `.mmu_tlb` | `0x1200` | `0x2c000` | `ram1`, NOLOAD |
@@ -124,8 +124,23 @@ bring-up:
 Stock v2.55 startup (`0x1e000c0`) was used as the boot contract:
 
 1. `_start` (`src/target/startup.S`): `cli`, preserve UBOOT `boot_info` in `r0`,
-   set `sp=ssp=_cpu0_sstack_end`, clear `icfg[9:8]` (`& 0xfffffcff`), call
-   `g7_crt_entry`.
+   set `ssp = _cpu0_sstack_end` and `sp = _cpu0_boot_stack_end`, clear
+   `icfg[9:8]` (`& 0xfffffcff`), call `g7_crt_entry`.
+   - Real BR23 ROM/UBOOT enters the app in user mode (`rom.lst`: `_user_mode`
+     at `0x110ff4` via `rti`; `Run_App` at `0x111c1e` clears `icfg` bit 8 and
+     executes `cli` before calling the app). The operating contract is
+     therefore user stack in `sp` (USP) and supervisor/IRQ stack in `ssp`.
+     Stock v2.55 `_start` points both at `0xe210` and leaves interrupts off
+     until FreeRTOS first task launch, where `pvPortSwitch` sets
+     `usp = task stack`, `sp = ssp`, `sti`, `rti`.
+   - Our `g7_setup_arch()` enables IRQs before that first switch, so the two
+     roles must be separate from `_start` onward: the linker defines
+     `_cpu0_boot_stack_end = _cpu0_sstack_end - 0x400`; the boot/user stack
+     uses the lower 0x400 bytes pre-scheduler while IRQ entry switches to
+     `ssp` at the top 0x400 bytes. The boot stack is dead after first task
+     launch, so supervisor can use the full 0x800-byte region. Without this
+     split a tick IRQ saved USP and switched `sp=ssp` onto the same stack,
+     overwriting active boot frames.
 2. `g7_crt_entry` (`src/target/crt_init.c`) copies `.ram_code` to physical
    SRAM `0x0`, copies `.data`, zeroes `.bss`/`.bss1`, stores the UBOOT arg in
    `g7_uboot_arg`, calls SDK `boot_info_init(boot_arg)` if non-zero, then
@@ -136,10 +151,22 @@ Stock v2.55 startup (`0x1e000c0`) was used as the boot contract:
 
 `g7_setup_arch` order matches stock:
 
-1. `memory_init`; fill `stack_magic`/`stack_magic0`; `wdt_close`; `port_init`.
+1. `memory_init`; `log_early_init(1024)` (stock startup initialises the SDK
+   log mutex/pool before any `log_print`; without it the first log line from
+   SDK initcalls blocks forever in `os_mutex_pend(&log_mutex, 0)`); fill
+   `stack_magic`/`stack_magic0`; `wdt_close`; `port_init`.
 2. Clock: `clk_init_osc_ldos(3)`, `clk_init_osc_cap(0x0a,0x0a)`,
    `clk_voltage_init(ADAPTIVE, SYSDVDD_126V, LDO15, VDC13_140V)`,
-   `clk_early_init(PLL_BT_OSC, 24 MHz, 96 MHz)`.
+   `clk_early_init(PLL_BT_OSC, 24 MHz, 24 MHz)`.
+   - Boot at 24 MHz from power-up (matching SDK `cpu/br23/setup.c`,
+     `TCFG_CLOCK_SYS_HZ=24000000`, and standard HID boards) so the FreeRTOS
+     tick timer (`TTMR_PRD = clk_get("sys")/100 - 1`) and `g7_bt_start()`'s
+     BT clock agree without a runtime 96→24 MHz switch. BR23 USB/BT 48 MHz
+     comes from the independent PLL48M whenever active. `g7_bt_start()` only
+     calls `clk_set("sys", BT_NORMAL_HZ)` if `clk_get("sys")` differs;
+     `clk_set`'s unseeded `last_clk` cache would otherwise perform a real
+     clock switch even at the same frequency, slowing the 10 ms tick 4x and
+     potentially dropping USB.
 3. `tick_timer_init`; `request_irq(0, prio 2, exception_irq_handler, 0)` and
    `request_irq(1, prio 2, exception_irq_handler, 0)`; `sys_timer_init`;
    `__crc16_mutex_init`.
@@ -148,10 +175,12 @@ Stock v2.55 startup (`0x1e000c0`) was used as the boot contract:
    initializes `usr_timer_head` before `power_init` adds timers.
 5. `g7_irq_global_enable()`: `cli`, `q32DSP(0)->IPMASK [0x10f1a8] = 0`, read
    `icfg`, OR `0x300` (open the bit-9 `sti` gate and bit-8 second gate), write
-   `icfg`, `csync`, `sti`. Stock `_start` clears `icfg[9:8]` and never writes
-   it again in the app, yet stock runs IRQs; the exact stock/hardware reason
-   for that discrepancy is still open. Opening both gates explicitly is the
-   measured-correct requirement from hwtest app2/app3.
+   `icfg`, `csync`, `sti`. Stock `_start` clears `icfg[9:8]`; stock's first
+   task launch (`sti` in `xPortStartScheduler`) starts taking interrupts only
+   after FreeRTOS has installed task stacks. Opening both gates explicitly is
+   the measured-correct requirement from hwtest app2/app3; the exact stock
+   path that restores bit 8 remains open, but our early enable is now safe
+   because boot/USP and supervisor/IRQ stacks are disjoint from `_start`.
 
 ## SDK LTO glue (`src/target/sdk_glue.c`)
 
@@ -272,7 +301,7 @@ hardware behavior). Encodings actually present in our ELF: `e1 04`
 Upstream baseline: `f672701` ("Restructure the README, and pin the sweep counts
 it had wrong"). Local patch saved at `probes/pi32emu-br23-irq.patch` (modified
 files: `crates/pi32v2-emu/src/{lib.rs,regs.rs,semext.rs,elf.rs,tests.rs}` and
-`crates/pi32v2-emu-cli/src/main.rs`; 6 files, +1401/-4 lines).
+`crates/pi32v2-emu-cli/src/main.rs`; 6 files, +1696/-4 lines).
 
 Apply/build:
 
@@ -284,7 +313,7 @@ cd cache/pi32emu-src
 RUSTC=/opt/homebrew/Cellar/rust/1.100.1/bin/rustc \
   /opt/homebrew/Cellar/rust/1.100.1/bin/cargo build --release -p pi32v2-emu-cli
 RUSTC=/opt/homebrew/Cellar/rust/1.100.1/bin/rustc \
-  /opt/homebrew/Cellar/rust/1.100.1/bin/cargo test -p pi32v2-emu --lib   # 98 passed
+  /opt/homebrew/Cellar/rust/1.100.1/bin/cargo test -p pi32v2-emu --lib   # 101 passed
 ```
 
 What the patch adds:
@@ -302,10 +331,12 @@ What the patch adds:
   every context switch and the tick ISR woke the higher-priority `g7_log`
   task (priority 5) before lower-priority `app_core` (priority 1) executed a
   single instruction (`g7_log_head` grew to 0x208 while `g7_key_scan_count`
-  stayed 0). At `TICK_DIV=100` a tick is ~9,600 instructions — still ~7 M
-  emulated instructions/s, 300 scans reachable in ~4M steps — and both tasks
-  make steady progress. This is an emulator time-scale fix only; firmware
-  priorities are unchanged and the real 10 ms tick is untouched.
+  stayed 0). At `TICK_DIV=100` a tick is ~9,600 instructions at the old
+  96 MHz clock; at the current 24 MHz boot clock it is ~2,400 instructions —
+  ticks fire 4x as often per emulated instruction — and both tasks still make
+  steady progress. The crash-loop guard needs ~6M steps for 300 scans, so the
+  smoke budget is 7.5M steps. This is an emulator time-scale fix only;
+  firmware priorities are unchanged and the real 10 ms tick is untouched.
 - Special-register offsets `RETE=0x104`, `RETX=0x108`, `SR4=0x110` alongside
   `RETI`, `RETS`, `PSR`, `ICFG`, `USP`, `SSP` (`regs.rs`).
 - `special_stack_list()` for the short special-register stack-list encodings,
@@ -330,6 +361,14 @@ What the patch adds:
   assertion/scheduling failure that blocked `g7_app_core_task`.
 - ELF LMA loading (`elf.rs`) and `--regs` diagnostics extended with
   `usp/ssp/icfg/ipmask/ilat/pending/irqs/tick` (CLI `--regs`).
+- **Word immediate-store family fix (`39564e0`):** the spec p-code for
+  `pi32v2_ins_loadstore.sinc:537` (`0xea40..0xea5f`) wrote a raw field as the
+  store value instead of the immediate; witness `40 ea 50 c1` spec
+  `sw 0x150, [r12+0x0]` vs vendor `[r12+0] = 0x500050`. The fix decodes the
+  whole derived `0xea40..0xea7f` word immediate-store grid (siblings
+  `:547/:557/:567` already unpacked shifted values; signed offsets select via
+  `hw0[4:5]`) and fixes the raw `imm1625` write. This unblocked
+  `switch_to_hrc` and the Stage-2 BT init path.
 - Local BR23 P33 SPI-bridge and GPIO input model (`lib.rs`): 3-byte P33
   frames on `SPI_DAT`/`SPI_CON` (`0x1e3e0c`/`0x1e3e08`; read `0x80`, write
   `0x00`, OR `0x20`, AND `0x40`, XOR `0x60`; CON bit4 self-clearing trigger,
@@ -340,7 +379,7 @@ What the patch adds:
 - CLI `--key1 <hex>` / `--key2 <hex>` inject raw stock key1/key2 scan words
   (bit=1 pressed) into the pin model; `--regs` prints P33 `pr_in/pr_dir/.../clk`.
 - 5 new lib unit tests for the GPIO/P33 model plus the finding-16 regression
-  (98 total with the IRQ/tick and special-stack tests).
+  (101 total with the IRQ/tick, special-stack and load/store fixes).
 - Earlier local-only fixes also carried in the same patch: derived immediate
   precedence, derived stack ops, indexed-word shift-add, memory
   `bitset`/`bitclr`, SPI0 fake flash shim, Timer0 pending shim, `0x101000`
@@ -554,8 +593,8 @@ requires stock backup sha256 `e158b1b4…bc16` and only rewrites slot B.
   <len>` (bounded 256 B, 16 B/line). Startup logs boot/guard/EEPROM/USB
   lines; key changes log two lines per event (raw/changed and
   accepted/logical) to stay under 96 B; guard stable clear logs once.
-- Emulator result at 4M steps: `g7_log_task_created=1`, `task_rc=0`,
-  `task_ticks=flush_calls=403`, ring `head=0x208 tail=0 dropped=0`; ring
+- Emulator result at 7.5M steps: `g7_log_task_created=1`, `task_rc=0`,
+  `task_ticks=flush_calls=3067`, ring `head=546 tail=0 dropped=0`; ring
   bytes contain the expected startup, key and `guard: stable after 300
   scans` lines; `g7_usb_started=1`, `g7_usb_rc=0`, `g7_usb_open_seen=0`
   (no host DTR in emulator). Target-side USB enumeration, descriptors and
@@ -575,7 +614,7 @@ scripts/g7.sh emu-test     # or: make -C impl/g7pro-fw emu-test
 
 `tools/emu_smoke.py` resolves symbol addresses from the ELF with
 `pi32v2-nm`, runs the patched `cache/pi32emu-src/target/release/pi32emu` for
-**4,000,000 steps** by default with `--key1 0x717fcfff --key2 0x3`, and
+**7,500,000 steps** by default with `--key1 0x717fcfff --key2 0x3`, and
 asserts:
 
 - exit 0 / no trap, `irqs > 0`, `xTickCount >= 300`, raw key words match
@@ -602,16 +641,16 @@ asserts:
   `keys: accepted=716bcfff logical=c00fafff`,
   `guard: stable after 300 scans`.
 
-Latest normal run at 4M steps: `ticks=409, irqs=1616, scans=399`,
-`key1_changed=0`, `boot_rst=0x0`, `log_head=520`, `log_task_ticks=403`,
-`flush_calls=403`, `dropped=0`. Combo run passes with `reason=1`.
+Latest normal run at 7.5M steps: `ticks=3097, irqs=9242, scans=374`,
+`key1_changed=0`, `boot_rst=0x0`, `log_head=546`, `log_task_ticks=3067`,
+`flush_calls=3067`, `dropped=0`. Combo run passes with `reason=1`.
 
 Manual run (addresses are resolved from the current ELF, see fields above):
 
 ```sh
 T=toolchains/jl-toolchain/pi32v2/bin
 ./cache/pi32emu-src/target/release/pi32emu impl/g7pro-fw/build/g7pro-emu.elf \
-    --steps 4000000 --grow --regs --key1 0x717FCFFF --key2 0x3 \
+    --steps 7500000 --grow --regs --key1 0x717FCFFF --key2 0x3 \
     --mem 0x3ae0:0x18 --mem 0x4a78:0x1c --mem 0x5ab0:0x18 \
     --mem 0x5cc0:0x18 --mem 0x5d98:0x40 --mem 0x1e5000:0x20 \
     --mem 0x1e5200:0x10 --mem 0x1e3e00:0x10
@@ -625,7 +664,7 @@ Trace format: `<8hex addr>  <len>  <text>`; `.ram_code` executes at physical
 `TICK_DIV=100` fix and `g7_log` task validated the tick IRQ 3 / `swi 0` soft
 IRQ 60 delivery path, 20 context switches over 1M steps, and `app_core`
 wakeups roughly 100 ticks apart; those traces are superseded by the current
-4M-step smoke output above.
+7.5M-step smoke output above.
 
 ## Live Stage-1 verification (first flash, 2026-12-19)
 

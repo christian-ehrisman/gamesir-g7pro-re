@@ -46,9 +46,10 @@ def main() -> int:
     ap.add_argument("elf")
     ap.add_argument("emulator")
     ap.add_argument("--nm", required=True)
-    # At TICK_DIV=100 the crash-loop guard needs >= 300 scans (~4M steps) to
-    # clear, and the log task needs the same run to emit the stable line.
-    ap.add_argument("--steps", type=int, default=4_000_000)
+    # At 24 MHz with TICK_DIV=100 the tick fires 4x as often per emulated
+    # instruction as at the old 96 MHz clock; the crash-loop guard needs
+    # ~6M steps for 300 scans and the log task's stable line.
+    ap.add_argument("--steps", type=int, default=7_500_000)
     # Home (bit18) + Options (bit20) clear: the early UBOOT combo check would
     # otherwise enter the bootloader before the scheduler starts.
     ap.add_argument("--key1", type=lambda s: int(s, 0), default=0x716BCFFF)
