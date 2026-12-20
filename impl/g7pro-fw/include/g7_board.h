@@ -107,4 +107,9 @@
 #define G7_PEDESTAL_PWR_PIN   G7_PIN(G7_PORT_A, 6u)   /* PA6, active high */
 #define G7_DOCK_DETECT_PIN    G7_PIN(G7_PORT_A, 8u)   /* PA8, input */
 
+/* Target board bring-up implemented in src/target/board.c. */
+void g7_board_init(void);
+void g7_board_pled_init(void);
+void g7_board_pled_set(int on);
+
 #endif /* G7_BOARD_H */

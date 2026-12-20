@@ -8,7 +8,9 @@ CRT → `main`/`os_init`/`g7_setup_arch` → `task_create(app_core)` → `os_sta
 into the full interrupt-driven FreeRTOS scheduler: tick IRQ 3, deferred
 `swi 0` soft IRQ 60, `vPortMMUSWHandler`/`pvPortSwitch` context switches,
 `sys_timer_task`, `g7_app_core_task` and IDLE0 all execute cleanly over 2M
-emulated steps with no traps.
+emulated steps with no traps. Board bring-up now also initializes the
+stock-matched PA5 PLED path and drives a 1 Hz heartbeat from `g7_app_core_task`
+(verified in the same emulator runs).
 
 ## Build
 
@@ -20,7 +22,7 @@ cd impl/g7pro-fw && make emu-fw   # build/g7pro-emu.elf for pi32emu
 
 `fw` links:
 
-- clean-room objects: `src/target/{startup.S,crt_init.c,sdk_glue.c,sdk_wraps.c,app_main.c}`
+- clean-room objects: `src/target/{startup.S,crt_init.c,sdk_glue.c,sdk_wraps.c,app_main.c,board.c}`
   and the host-tested core modules `src/core/g7_*.c`
 - `cpu/br23/liba/system.a`, `cpu/br23/liba/cpu.a`, and
   `toolchains/jl-toolchain/pi32v2/lib/clang/23/lib/pi32v2/libclang_rt.builtins.a`
@@ -31,20 +33,24 @@ Current ELF layout:
 
 | section | size | VMA | LMA / notes |
 |---|---:|---|---|
-| `.text` | `0x5104` | `0x01e000c0` | XIP app slot, stock entry |
-| `.ram_code` | `0x36fc` | `0x02000000` alias | loaded from `0x01e051c4`; copied to physical SRAM `0x0` |
-| `.data` | `0x2e4` | `0x36fc` | loaded from `0x01e088c0` |
-| `.irq_stack` | `0x848` | `0x39e0` | `stack_magic`, 0x800 supervisor stack `0x39f0..0x41f0` (`_cpu0_sstack_end`), `stack_magic0`, `boot_info` |
-| `.bss` | `0x4780` | `0x4240..0x89c0` | zeroed by CRT; `irq_lock_cnt` at `0x4280` |
+| `.text` | `0x51b4` | `0x01e000c0` | XIP app slot, stock entry |
+| `.ram_code` | `0x36dc` | `0x02000000` alias | loaded from `0x01e05274`; copied to physical SRAM `0x0` |
+| `.data` | `0x2e4` | `0x36dc` | loaded from `0x01e08950` |
+| `.irq_stack` | `0x848` | `0x39c0` | `stack_magic`, 0x800 supervisor stack `0x39d0..0x41d0` (`_cpu0_sstack_end`), `stack_magic0`, `boot_info` `0x41e0` |
+| `.bss` | `0x4780` | `0x4220..0x89a0` | zeroed by CRT; `irq_lock_cnt` at `0x4220`, `sys_timer_sem` `0x4294` |
 | `.mmu_tlb` | `0x1200` | `0x2c000` | `ram1`, NOLOAD |
-| heap | `0x89c0..0x2bdc0` | ~143 KiB | ends before IRQ/MaskROM area |
+| heap | `0x89a0..0x2bdc0` | ~143 KiB | ends before IRQ/MaskROM area |
 
-`pi32v2-size` reports text 34816, data 740, bss 25032; `build/g7pro.bin` is
-35556 bytes, sha256
-`118cffa8e45fabb0cac25e3c143faa060784bfc7571a4aec1da202804d9d0a5d`.
+`pi32v2-size` reports text 34960, data 740, bss 25032; `build/g7pro.bin` is
+35700 bytes, sha256
+`31a0616547f2aae24acfece00b0bca85d2633ebb0e51874fb5aa23a3baa4ffcb`.
 
-(`build/g7pro-emu.elf` adds `libc_shim.c` and is a few sections larger; its
-stack is `0x3a30..0x4230` and its `sys_timer_sem` is at `0x42f4`.)
+(`build/g7pro-emu.elf` adds `libc_shim.c` and is a few sections larger:
+text 35136, data 740, bss 25032; `.irq_stack` `0x3a00..0x4248` with
+supervisor stack `0x3a10..0x4210`, `boot_info` `0x4220`, `sys_timer_sem`
+`0x42d4`. Its `.bss` starts at `0x4260`, so variables move relative to the
+flashable ELF: `xTickCount` is `0x3950`, `highCurrentTCB` `0x3958`,
+`CurrentTCB` `0x395c`, `irq_lock_cnt` `0x4260`.)
 
 ## Startup / CRT / IRQ contract
 
@@ -158,7 +164,7 @@ and `docs/ISA.md`; working reference in `cache/fm1-emu`.
   FreeRTOS first-task launch.
 - `cli` clears `icfg` bit 9; `sti` sets bit 9; `cli.r` returns old `icfg`;
   `sti.r` takes bit 9 from operand preserving other bits.
-- `local_irq_disable` (`0x02001430`): `cli; [0x10f1a8]=6; lockcnt[0x4280]++; csync; sti`.
+- `local_irq_disable` (`0x02001430`): `cli; [0x10f1a8]=6; lockcnt[irq_lock_cnt]++; csync; sti`.
   `local_irq_enable` (`0x0200144c`): decrement lockcnt; if zero `[0x10f1a8]=0`
   (no `sti`).
 - `vPortSetupTimerInterrupt` (`0x01e01e28`): `request_irq(3, 1, handler=0x01e01ea0, 0)`;
@@ -166,8 +172,8 @@ and `docs/ISA.md`; working reference in `cache/fm1-emu`.
 - `xPortSysTickHandler` (`0x01e01ea0`): save `{psr, reti}` and
   `{rets, r3-r0}`; increment tick counters; ack `TTMR_CON |= 0x40`;
   `xTaskIncrementTick`; if switch needed `local_irq_disable; csync;
-  xTaskSwitchContext`; compare `highCurrentTCB [0x3978]` vs
-  `CurrentTCB [0x397c]`, if differ `swi 0`; `local_irq_enable`; restore; `rti`.
+  xTaskSwitchContext`; compare `highCurrentTCB` vs `CurrentTCB` (addresses are
+  link-dependent), if differ `swi 0`; `local_irq_enable`; restore; `rti`.
   Tick priority 1 vs soft IRQ priority 0: the `swi 0` issued inside the tick
   handler is deferred until tick's `rti` restores the gates, then IRQ 60 runs
   immediately before the interrupted task instruction.
@@ -230,6 +236,48 @@ What the patch adds:
 The stock binaries in `toolchains/pi32v2/` lack these fixes; use
 `cache/pi32emu-src/target/release/pi32emu` for firmware verification.
 
+## Board bring-up: PA5 PLED (`src/target/board.c`)
+
+The first stock-matched board peripheral is the PA5 PLED (status LED). With
+LTO the three helpers are inlined into `g7_app_core_task`.
+
+- `g7_board_pled_init()` follows stock `pwm_led_init()` for a single-IO LED
+  (`0x1e491ca..0x1e49242`):
+  1. `JL_PLED` (`0x1e5200`): `CON0 &= ~0x3` (disable PWM/breathe), then
+     `CON0..CON3 = 0`; `CON3 |= 0x10` (output logic), `CON3 |= 0x40`
+     (clear pending) → `CON3 = 0x50`.
+  2. `P33_CON_SET(P3_CLK_CON0=0xa6, start=0, len=2, data=2)` selects
+     BTOSC 24 MHz (SDK `p33_tx_1byte`/SPI helper path, already used by clock
+     init).
+  3. PA5 via SDK `gpio_set_pull_up/down/die` = 1, `gpio_set_output_value` = 1,
+     `gpio_set_direction` = 0 (output), matching stock `led_pin_set_enable`.
+- `g7_board_pled_set(on)` calls SDK `gpio_write(PA5, on)`.
+- `g7_app_core_task` calls `g7_board_init()`, drives PA5 high, then loops
+  `os_time_dly(100); pled(0); os_time_dly(100); pled(1);` (100-tick on/off
+  phases at the 100 Hz SDK tick, i.e. 1 Hz square wave).
+- `CON0..CON3` are **word indices** (`0..3`) on a `volatile uint32_t *`. An
+  initial build used byte offsets (`4/8/12`) and wrote `0x1e5210/20/30`;
+  emulator memory readback caught it. Corrected code zeroes
+  `0x1e5200..0x1e520c` and ORs `0x1e520c` with `0x10` then `0x40`.
+
+Verified in patched `pi32emu` (`build/g7pro-emu.elf`, `--grow`):
+
+- PLED `0x1e5200`: `CON0..CON2 = 0`, `CON3 = 0x50`.
+- PORTA `0x1e5000`: `DIE/PU/PD = 0x20` (PA5), `DIR = 0`, `IN = 0`; `OUT`
+  bit5 toggles on schedule:
+  - 220k steps, `xTickCount=0x9f` (159): `OUT=0x00` (low)
+  - 320k steps, `xTickCount=0x104` (260): `OUT=0x20` (high)
+  - 420k steps, `xTickCount=0x169` (361): `OUT=0x00` (low)
+  - 520k steps, `xTickCount=0x1cf` (463): `OUT=0x20` (high)
+  - 1M steps, `xTickCount=0x3b4` (948): `OUT=0x00` (low)
+  - 2M steps, `xTickCount=0x7a9` (1961): `OUT=0x00` (low)
+- Toggle phase matches `g7_app_core_task`'s `os_time_dly(100)` pairs (low
+  during ticks ~106..205, 306..405, ..., high during 206..305, 406..505, ...).
+- No traps at 220k/300k/320k/420k/520k/1M/2M steps. `0x1e5200` is plain
+  memory in the emulator (no PLED/P33 hardware model), so readback verifies
+  store order/values only; physical LED brightness/waveform and live pin
+  confirmation remain untested on hardware.
+
 ### Emulator smoke test (current)
 
 `src/target/libc_shim.c` (providing memory/string helpers plus no-op
@@ -239,29 +287,35 @@ keeps the MaskROM stubs via `PROVIDE()` in the linker script.
 ```sh
 ./cache/pi32emu-src/target/release/pi32emu impl/g7pro-fw/build/g7pro-emu.elf \
     --steps 300000 --grow --regs \
-    --mem 0x3970:0x20 --mem 0x42f4:0x30 --mem 0x20f000:0x1c0
+    --mem 0x3950:0x20 --mem 0x42d4:0x30 --mem 0x4260:0x10 \
+    --mem 0x20f000:0x1c0 --mem 0x1e5000:0x20 --mem 0x1e5200:0x10
 ```
 
-Observed clean runs (no traps):
+The `--mem` addresses above are for `build/g7pro-emu.elf`; the flashable ELF
+moves `xTickCount`/TCB pointers to `0x3910..0x391c`.
 
-- **300k steps**: 249 IRQs, `icfg=0x01090700`, `ipmask=0`, `ilat=0`,
-  `pending=0`, `tick=0x1 pending=false`, `xTickCount=0x1f0` (496), running in
-  user mode on the idle task stack (`sp=0x201580`, `usp=0x201590`,
-  `CurrentTCB == highCurrentTCB`).
-- **1M steps**: 952 `xPortSysTickHandler` entries; 20 `vPortMMUSWHandler`
+Observed clean runs after board bring-up (no traps):
+
+- **300k steps**: 248 IRQs, `icfg=0x01090500` (sampled inside
+  `local_irq_disable` at `pc=0x1438`), `ipmask=0`, `ilat=0`, `pending=0`,
+  `tick=0x1 pending=false`, `xTickCount=0xef` (239), user idle stack
+  (`sp=0x20158c`, `usp=0x201590`,
+  `CurrentTCB == highCurrentTCB == 0x20f1b0`), PLED `CON3=0x50`, PA5 high
+  (`PORTA.OUT=0x20`).
+- **1M steps**: 951 `xPortSysTickHandler` entries; 20 `vPortMMUSWHandler`
   (`0x1468`) + 20 `pvPortSwitch` entries (`0x149e`) = 20 context switches;
-  `sys_timer_task` first entered at trace line 60934; first
-  `g7_app_core_task` at line 62785; `g7_app_core_task` loop (`0x1e0476c`)
-  executed 10 times at lines 62786, 162307, 262068, 361780, 461548, 561260,
-  661028, 760733, 860501, 960213 (~100 ticks / ~99.8k steps apart), confirming
-  `os_time_dly(100)` delayed wakeups through the tick/switch path.
-- **2M steps**: 2005 IRQs, `xTickCount=0x7aa` (1962), stopped mid
-  `local_irq_disable` (`pc=0x143c`, `ipmask=6`, `icfg=0x01090500`) with no
-  trap.
-- First tick sequence verified in trace: tick entered around step 57214 from
-  user `main` stack (`usp=0x41d4`, `ssp=0x4230`), restored `{rets,r3-r0}` and
-  `{psr,reti}`, `rti`; first deferred soft IRQ 60 delivered at line 61725
-  after return to user, entering `vPortMMUSWHandler`.
+  first `g7_app_core_task` at trace line 62767; its alternating
+  `os_time_dly(100)` calls occur at lines 62934, 163247, 263005, 362721,
+  462490, 562204, 661975, 761662, 861453, 961143 (~100 ticks / ~99.8k steps
+  apart), confirming delayed wakeups through the tick/switch path; 971 IRQs,
+  `xTickCount=0x3b4` (948), PLED `CON3=0x50`, PA5 low, sampled in
+  `local_irq_disable` (`pc=0x2d96`, `ipmask=6`).
+- **2M steps**: 2004 IRQs, `xTickCount=0x7a9` (1961), no trap, `pc=0x23b6`,
+  `ipmask=0`, PLED `CON3=0x50`, PA5 low (`PORTA.OUT=0x00`).
+- First tick sequence verified in trace: first `xPortSysTickHandler` entry at
+  trace line 57196; first deferred soft IRQ 60 delivered at line 61707 after
+  the tick `rti` returned to user (`vPortMMUSWHandler` `0x1468`, `pvPortSwitch`
+  `0x149e` at line 61717, 20 each across 1M steps).
 
 Trace format: `<8hex addr>  <len>  <text>`; `.ram_code` executes at physical
 `0x0000xxxx`, XIP at `0x01e0xxxx`. Trace a run with:
@@ -269,11 +323,10 @@ Trace format: `<8hex addr>  <len>  <text>`; `.ram_code` executes at physical
 
 ## Next steps
 
-1. Add a minimal safe board bring-up: PA5 PLED heartbeat via SDK GPIO only
-   after confirming pins/API against stock, then an optional debug UART/log
-   ring; keep host tests green.
-2. Confirm board map on the live unit non-invasively when hardware work is
-   requested.
+1. Add an optional debug UART/log ring after confirming SDK UART/overlay pins;
+   keep host tests green.
+2. Confirm board map (including PA5 PLED) on the live unit non-invasively when
+   hardware work is requested.
 3. Port drivers incrementally: buttons, triggers (ADC), sticks (UART2 hjc723),
    IMU (I²C), rumble (MCPWM), SPI1 RGB, flash store, USB composite HID,
    Bluetooth Classic HID composite.

@@ -7,6 +7,7 @@
  */
 #include <stdint.h>
 #include <stddef.h>
+#include "g7_board.h"
 #include "g7_input.h"
 
 typedef uint8_t u8;
@@ -145,9 +146,14 @@ static g7_profile_t g_profile;
 static void g7_app_core_task(void *arg)
 {
     (void)arg;
+    g7_board_init();
     g7_profile_default(&g_profile);
+    g7_board_pled_set(1);
     for (;;) {
         os_time_dly(100);
+        g7_board_pled_set(0);
+        os_time_dly(100);
+        g7_board_pled_set(1);
     }
 }
 

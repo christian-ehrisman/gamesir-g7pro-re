@@ -22,8 +22,8 @@ HOST_CC  ?= cc
 BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/g7pro
 
-CROSS_SRCS := src/target/app_main.c src/target/crt_init.c src/target/sdk_glue.c \
-              src/target/sdk_wraps.c \
+CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
+              src/target/sdk_glue.c src/target/sdk_wraps.c \
               src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c \
               src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c
 CROSS_ASM  := src/target/startup.S
