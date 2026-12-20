@@ -72,18 +72,74 @@ This also **confirms the controller live firmware is 2.55**.
   not reset or power-cycle the MCU** while the controller is on. The stock
   button-combo UBOOT path only runs once during boot; replugging USB while the
   app is already running will not re-run it.
-- To force a real power-off: slide the rear mode switch to its **off/middle**
-  position (GameSir FAQ: middle position turns the controller off), or press
-  the **rear reset pinhole** with a paperclip (~4 s) to force power off. Verify
-  the logo LED is off before retrying.
-- Then hold **Xbox/Logo + Menu (three-line Options)** firmly and plug USB-C
-  into the host (or power the controller on) while still holding both for
-  ~5 s. Stock app checks the combo in its boot init loop (<=50 key scans);
-  custom firmware checks early `g7_board_isp_combo()` and, since this fix,
-  also at runtime in the main scan loop (30 consecutive combo scans).
+- Official G7 Pro manual power behavior: **short-press the logo/Home button
+  to power on**; while on, **hold the logo button ~5 s to power off**; the
+  rear **reset pinhole forces a power-off**. The mode switch has only
+  **Bluetooth / Wired / 2.4 GHz** positions — there is **no Off/middle
+  position** (an earlier GameSir FAQ claim quoted here was wrong). Verify the
+  logo LED is off before retrying, and after a pinhole/logo power-off,
+  **short-press logo to wake the controller** while USB is connected.
+- To re-enter stock UBOOT: power off, hold **Xbox/Logo + Menu (three-line
+  Options)** firmly, and plug USB-C into the host (or power the controller
+  on) while holding both for ~5 s. Stock app checks the combo in its boot
+  init loop (<=50 key scans). Our custom firmware checks early
+  `g7_board_isp_combo()` (full stock board pin state since commit `81cc1c6`)
+  and, in `81cc1c6`+, also at runtime in the main scan loop (30 consecutive
+  combo scans). The stale Stage-2 image previously on the controller predates
+  both the full pin init and the runtime check.
+- Recovery aid on macOS: `probes/g7_recover_watch.py` polls for
+  `/dev/cu.usbmodem*` and immediately sends the CDC `boot` console command if
+  the stale image exposes CDC, while reporting any USB identity including
+  UBOOT `4c4a:2342`.
 - A custom image with broken USB can still cause a Code 43 "Device Descriptor
   Request Failed" entry on Windows (`VID_0000&PID_0002`) because the app
   enables the USB pull-up before a later clock/BT fault; this is not UBOOT.
+  The stale Stage-2 image on the controller (96 MHz early clock, unguarded
+  `clk_set("sys", 24 MHz)` at BT init, shared boot/IRQ stack, old early combo)
+  is consistent with that failure mode.
+
+### Stale Stage-2 recovery status (2026-12-20)
+
+- The controller currently holds an intermediate Stage-2 image (pre-`ae8a675`
+  clock/stack fixes, pre-`81cc1c6` combo hardening). It previously appeared on
+  `cpc` as Code 43 `VID_0000&PID_0002`; after user power-cycle + Home+Menu
+  attempts (~6 tries on native USB and on the `VID_2109&PID_2822` hub port 3
+  that previously hosted UBOOT) a fresh read-only `cpc` scan (2026-12-20
+  11:35–11:37) found it **still present and failing enumeration** on a
+  different hub:
+  - `USB\VID_0000&PID_0002\9&23284E49&0&4`, Status Error,
+    `CM_PROB_FAILED_POST_START` (Code 43 "Device Descriptor Request Failed"),
+    location `Port_#0004.Hub_#0005`, parent `USB\VID_05E3&PID_0608\
+    8&2EFE0359&0&3` (05E3:0608 USB 2.0 hub on root port 3 / Hub_#0001).
+  - Kernel-PnP warning Id 1011: "Device USB\VID_0000&PID_0002\9&23284e49&0&4
+    has been surprise removed as it was reported to be failing" repeated
+    ~0.5–5 min (11:19:26, 11:20:04, 11:22:22, 11:23:01, 11:24:03, 11:25:07,
+    11:26:06, 11:29:05, 11:29:52, 11:34:47, 11:35:51); device was present
+    again at 11:37:10. FirstInstallDate 11:19:26, LastArrivalDate 11:34:47.
+  - Previous Code 43 instance on the old port:
+    `USB\VID_0000&PID_0002\9&2E5F6FA0&0&3` (hub 7 port 3) arrived 11:07:40,
+    removed 11:12:16. The old UBOOT instance was
+    `USB\VID_4C4A&PID_2342\9&2E5F6FA0&0&3` (hub 7 port 3) on 12/19 14:03–14:05.
+  - The only other GameSir device is the dongle
+    `USB\VID_3537&PID_109C\000008A6AD1475BD` on the `2109:2822` hub port 4
+    (`Port_#0004.Hub_#0007`, arrived 11:00:41, Status OK, `dc1-controller`).
+    Hub port 3 is empty; no `4C4A:2342`, no BR23 disk, no COM port.
+- This proves the controller **is powered** and the stale image reaches
+  `g7_usb_start()` (USB pull-up enabled), but every descriptor request fails
+  — consistent with the bad 96→24 MHz clock switch/shared-stack defect, not a
+  wake/power-off problem. The Mac CDC watcher only helps if a different host
+  gets the CDC descriptor; on CPC it never gets past `0000:0002`.
+- Software recovery paths: (1) wake the controller with a short logo press on
+  Mac while `probes/g7_recover_watch.py` watches for CDC `3537:01ab` and
+  auto-sends `boot`; (2) try short pinhole taps to accumulate
+  `g7_guard_boot()`'s `.g7_noinit` run counter if they are warm resets rather
+  than full power-offs (unverified). `boot` console exists in the stale image,
+  but only works if USB CDC enumerates before the bad clock/BT step.
+- Hardware fallback if no USB appears: BR23 boot-ROM `USB_KEY` recovery
+  (`0x16EF` bit-serial key on D+/D- via an external MCU) as documented in
+  `third_party/c2-open-firmware/tools/usbkey-mega2560/README.md`; no
+  controller opening/soldering needed, but requires an Arduino Mega/RP2040/
+  ESP32 and a USB cable tap.
 
 ## Next steps
 
