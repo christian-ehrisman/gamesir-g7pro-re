@@ -12,16 +12,22 @@
  * (pull-up matrix); bits 14..17 are set when PA15/PR0/PB2/PB1 are high and
  * bit18 when PB11 is low.
  *
- * Confirmed physical labels from the stock power-on log handler (PS-style
- * names used by GameSir's shared firmware):
+ * Confirmed physical labels from the stock power-on log handler and report
+ * builders (PS-style names used by GameSir's shared firmware with Xbox
+ * equivalents):
  *   bit4  = L1 (LB)          bit5  = R1 (RB)
- *   bit14 = Cross            bit15 = Circle
- *   bit16 = Square           bit17 = Triangle
- *   bit18 = Home/PS          bit19 = Share (View)
- *   bit20 = Options (Menu)
+ *   bit6  = L3 (left stick click, ID7)
+ *   bit7  = R3 (right stick click, ID8)
+ *   bit14 = Cross / A        bit15 = Circle / B
+ *   bit16 = Square / X       bit17 = Triangle / Y
+ *   bit18 = Home / PS        bit19 = Share / View / Back (ID14)
+ *   bit20 = Options / Start / Menu (ID15)
+ *   bit22 = M / function key (not a logical ID; M+d-pad combos in boot-RAM)
  *   bits 0..3 map to the D-pad via the stock hat table (up/down/left/right).
- * Heights 6,7,21,8,9,10,11 and key2 bits are extra button / paddle inputs;
- * their exact physical labels are still being confirmed. */
+ *   bits 8,9,10,11,21 = extra remappable IDs 17,31,18,32 (profile slots
+ *   k=16..19 assigned in that order) and ID16 (physical label open).
+ *   key2 bits 0/1 (PA11/PA2 high) are not logical IDs; only exported as report
+ *   flag bits 0x20/0x40 in the b[141]==7 telemetry tail. */
 
 #define G7_KEY1_BIT(n) (1u << (n))
 
@@ -31,6 +37,8 @@
 #define G7_KEY1_DPAD_RIGHT  G7_KEY1_BIT(3)
 #define G7_KEY1_L1          G7_KEY1_BIT(4)
 #define G7_KEY1_R1          G7_KEY1_BIT(5)
+#define G7_KEY1_L3          G7_KEY1_BIT(6)
+#define G7_KEY1_R3          G7_KEY1_BIT(7)
 #define G7_KEY1_TRIGGER1    G7_KEY1_BIT(12)   /* virtual analog full-press */
 #define G7_KEY1_TRIGGER2    G7_KEY1_BIT(13)
 #define G7_KEY1_CROSS       G7_KEY1_BIT(14)
@@ -40,6 +48,12 @@
 #define G7_KEY1_HOME        G7_KEY1_BIT(18)
 #define G7_KEY1_SHARE       G7_KEY1_BIT(19)
 #define G7_KEY1_OPTIONS     G7_KEY1_BIT(20)
+#define G7_KEY1_EXTRA16     G7_KEY1_BIT(21)
+#define G7_KEY1_M           G7_KEY1_BIT(22)   /* M/function key, not a logical ID */
+#define G7_KEY1_EXTRA17     G7_KEY1_BIT(8)
+#define G7_KEY1_EXTRA18     G7_KEY1_BIT(10)
+#define G7_KEY1_EXTRA31     G7_KEY1_BIT(9)
+#define G7_KEY1_EXTRA32     G7_KEY1_BIT(11)
 #define G7_KEY1_ENDSTOP1    G7_KEY1_BIT(29)   /* PR1 low, phase 1 */
 #define G7_KEY1_ENDSTOP2    G7_KEY1_BIT(30)   /* PB9 low, phase 1 */
 
@@ -74,6 +88,33 @@ enum {
 };
 
 #define G7_ID_BIT(id) (1u << ((id) - 1u))
+
+/* Physical / Xbox-style aliases for the stock PS-style IDs. */
+#define G7_ID_L3      G7_ID_7
+#define G7_ID_R3      G7_ID_8
+#define G7_ID_A       G7_ID_CROSS
+#define G7_ID_B       G7_ID_CIRCLE
+#define G7_ID_X       G7_ID_SQUARE
+#define G7_ID_Y       G7_ID_TRIANGLE
+#define G7_ID_VIEW    G7_ID_SHARE     /* ID14 = Back/View/Share */
+#define G7_ID_MENU    G7_ID_OPTIONS   /* ID15 = Start/Menu/Options */
+#define G7_ID_EXTRA16 G7_ID_16
+#define G7_ID_EXTRA17 G7_ID_17
+#define G7_ID_EXTRA18 G7_ID_18
+#define G7_ID_EXTRA31 G7_ID_31
+#define G7_ID_EXTRA32 G7_ID_32
+
+/* Key2 bits (not logical IDs; report-flag exports only). */
+
+/* Profile hotkey combos (boot-RAM 0x1e589ac..0x1e58af2): M + face button
+ * selects profile 1..4; first match in this order. */
+#define G7_KEY1_HOTKEY_PROFILE1 (G7_KEY1_M | G7_KEY1_TRIANGLE)
+#define G7_KEY1_HOTKEY_PROFILE2 (G7_KEY1_M | G7_KEY1_CIRCLE)
+#define G7_KEY1_HOTKEY_PROFILE3 (G7_KEY1_M | G7_KEY1_CROSS)
+#define G7_KEY1_HOTKEY_PROFILE4 (G7_KEY1_M | G7_KEY1_SQUARE)
+
+/* Returns 1..4 when accepted key1 holds a profile hotkey combo, else 0. */
+uint8_t g7_keys_profile_hotkey(uint32_t key1);
 
 /* Raw (level) logical state: IDs 1..32 from key1 (stock table 1, 0x1e1b82c). */
 uint32_t g7_keys_logical_mask(uint32_t key1);

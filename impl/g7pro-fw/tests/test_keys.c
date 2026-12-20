@@ -127,6 +127,21 @@ int main(void)
     CHECK(edge2 == G7_KEY1_BIT(19)); /* only bit19 changed */
     CHECK(db.combo_flag == 1);
 
+    /* Profile hotkey combos: M + face button -> profile 1..4, first match
+     * order Triangle(1), Circle(2), Cross(3), Square(4). */
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_HOTKEY_PROFILE1) == 1);
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_HOTKEY_PROFILE2) == 2);
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_HOTKEY_PROFILE3) == 3);
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_HOTKEY_PROFILE4) == 4);
+    CHECK(g7_keys_profile_hotkey(0u) == 0);
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_M) == 0);
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_TRIANGLE) == 0);
+    CHECK(g7_keys_profile_hotkey(G7_KEY1_M | G7_KEY1_TRIANGLE | G7_KEY1_SQUARE) == 1);
+    /* Physical label aliases compile and have the expected bits. */
+    CHECK(G7_KEY1_L3 == G7_KEY1_BIT(6) && G7_ID_L3 == 7);
+    CHECK(G7_KEY1_R3 == G7_KEY1_BIT(7) && G7_ID_R3 == 8);
+    CHECK(G7_KEY1_M == G7_KEY1_BIT(22));
+
     printf("test_keys: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

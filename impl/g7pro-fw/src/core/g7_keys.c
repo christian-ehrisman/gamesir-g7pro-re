@@ -29,6 +29,23 @@ static uint32_t id_source_bit(uint8_t id)
     }
 }
 
+uint8_t g7_keys_profile_hotkey(uint32_t key1)
+{
+    if ((key1 & G7_KEY1_HOTKEY_PROFILE1) == G7_KEY1_HOTKEY_PROFILE1) {
+        return 1;
+    }
+    if ((key1 & G7_KEY1_HOTKEY_PROFILE2) == G7_KEY1_HOTKEY_PROFILE2) {
+        return 2;
+    }
+    if ((key1 & G7_KEY1_HOTKEY_PROFILE3) == G7_KEY1_HOTKEY_PROFILE3) {
+        return 3;
+    }
+    if ((key1 & G7_KEY1_HOTKEY_PROFILE4) == G7_KEY1_HOTKEY_PROFILE4) {
+        return 4;
+    }
+    return 0;
+}
+
 uint32_t g7_keys_logical_mask(uint32_t key1)
 {
     uint32_t out = 0;

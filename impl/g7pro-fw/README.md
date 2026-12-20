@@ -18,15 +18,18 @@ src/hal_stub.c           placeholder target HAL
 src/core/g7_input.c      profile/remap + HID output mapping (host-testable)
 src/core/g7_keys.c       key scan mapping, hat table, debounce tracker
 src/core/g7_hid.c        stock HID descriptors + gamepad/keyboard/consumer/mouse reports
+src/core/g7_trigger.c    hall-trigger transform, 8-sample filter, curve/remap pipeline
 include/g7_board.h       recovered pin/channel map (motors, RGB SPI1, UART2, I2C, ADC)
 include/g7_input.h       logical inputs, bindings, output report struct
 include/g7_keys.h        key1/key2 electrical map, logical IDs, debounce state
 include/g7_hid.h         HID descriptor/report sizes and encoders
+include/g7_trigger.h     trigger config offsets, filter state, curve API
 include/g7_hal.h         HAL boundary (time/input/store/log)
 tests/test_input.c       host unit tests (ASan/UBSan)
 tests/test_board.c       board-map constant checks
 tests/test_keys.c        key mapping / debounce tests
 tests/test_hid.c         HID descriptor/report tests
+tests/test_trigger.c     trigger transform/filter/curve tests
 ```
 
 ## Host tests (fast, no hardware)

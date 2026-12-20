@@ -461,12 +461,29 @@ PMU LDO15 init (not PLED).
     (`PORTB.PU|=0x200`, `0x1e08f66`), PC7 (`PORTC.PU|=0x80`, `0x1e08f6a`)
   - `PORTB.IN & 0x800 == 0` (PB11 **low**) -> key1 **bit18** (`0x40000`)
     (`50 e8 63 5a` jumps over it when PB11 is high)
-  - Then a combo/feature gate: if `b[0xf980+0x8d] == 6` (vendor offset 141,
-    not 0x80d) and `b[0xf928] == 0x11`, code at `0x1e08f90..0x1e09038` runs
-    (gated further by `b[0xf980+0x58c]` etc.; not yet decoded). Otherwise it
-    continues at `0x1e09050` (normal phase scan). The feature block itself
-    either jumps to `0x1e0920a` (when `b[0xf980+0x58c]==0`) or starts at
-    `0x1e0903a`; both paths reach the phase scan.
+  - Then a combo/feature gate (`0x1e08f6c..0x1e09258`, resolved):
+    - PB11 high (`0x1e0903a`): clears `b[S+80]=0`, `b[S+0x428]=0`,
+      `b[S+0x368]=0`; continues to normal phase scan at `0x1e09050`.
+    - PB11 low (`0x1e08f74`): sets key1 bit18; proceeds only if `b[141]==6`
+      and `b[0xf928]==0x11`, else normal scan.
+    - `b[S+0x58c]!=0` path (`0x1e08f90`): if `b[S+0x428]!=0` normal;
+      increments `b[S+80]`; `<70` normal; at `>=70`: if `b[S+0x35c]!=0`
+      resets gate state (`0x1e08fc2..0x1e09012`, logs `SystemStatus=%d`,
+      sets `b[S+0x16]=2`, `b[S+0x18]=0`, `b[S+0x1d]=2`, `b[S+0x1e]=25`,
+      clears several flags, `b[S+0x368]=1`); if `b[S+91]==1` calls
+      `0x1e054b2`, clears `b[S+91]`/`b[S+150]`, sets `b[S+0x368]=1`; latches
+      `b[S+0x428]=1` (`0x1e0924c`), then normal scan.
+    - `b[S+0x58c]==0` path (`0x1e0920a`): requires
+      `(b[0x588]|b[0x41c]|b[0x420]) & 1 != 0` and `b[0x428]==0`; increments
+      `b[S+80]`; `<70` normal; if `b[S+150]==1` clears `b[S+150]`/`b[S+91]`;
+      latches `b[S+0x428]=1`.
+    - `b[S+0x368]` reader `0x1e5a938` (GIP PID `0x0158` report): nonzero
+      suppresses dirty update; if 0 and `b[S+0x36c]!=b[S+0x23]` and
+      `b[S+0x18]==0`, sets `b[S+0x16]=7`, `b[S+0x23]=b[S+0x36c]`.
+    - `b[S+0x35c]=1` is set at `0x1e54828` on boot-RAM GIP command 4
+      (`"host set sys off"`, `0x1e2893e`), calling `0x1e0621e`,
+      `0x1e0b5c8(14)`, `0x1e09566`. Role inferred: host GIP sys-off /
+      report-state reset gate during Xbox start.
 
 - **Scan-line setup helper `0x1e08b92(phase)`** — `tbb r1` table at
   `0x1e08ba2` bytes `03 16 31 54 81` -> cases:
@@ -524,13 +541,50 @@ PMU LDO15 init (not PLED).
   bit0), PB9 (PORTB.PU bit9), PC7 (PORTC.PU bit7); configures PA13 as output
   low (`PU/PD` clear, `DIR=0`, `DIE=1`, `OUT &= ~0x2000`).
 
-- **Polarity caveat**: bits 0-11, 19-24 and 28-30 are set when the scanned pin
-  is **low** (pull-up matrix), while bits 14-17 are set when PA15/PR0/PB2/PB1
-  are **high** and bit15 is PR0 high while PR1 is read active-low. Do not
-  assume active-low for bits 14-17 without hardware confirmation; consumers
-  treat key1 bit=1 as pressed, so those pins are either externally inverted or
-  wired active-high. (Power-on debug names below are PS-style shared labels
-  and should not be taken as physical G7 Pro button labels.)
+- **Polarity (confirmed from scan code `0x1e08d00` / init `0x1e0beaa..0x1e0bef8`)**:
+  bits 0-11, 19-24 and 28-30 are set when the scanned pin is **low**
+  (pull-up matrix); bits 14-17 are set when PA15/PR0/PB2/PB1 read **high**
+  (`PORTA.IN & 0x8000`, `0x1e08b76(0)!=0`, `PORTB.IN & 0x4`, `PORTB.IN & 0x2`);
+  bit 18 is set when PB11 reads **low** (`PORTB.IN & 0x800 == 0`). All five
+  are configured as digital inputs with pull-up (`DIR=in, PU=1, PD=0, DIE=1`).
+  Consumers treat key1 bit=1 as pressed; the external wiring polarity is not
+  yet hardware-measured. Key2 bits are active-high. (Power-on debug names
+  below are PS-style shared labels; physical G7 Pro mapping is in the table
+  below.)
+
+- **Physical/labeled key mapping (decoded/cross-checked):**
+  | item | key1/key2 | meaning |
+  |---|---|---|
+  | ID7 | key1 bit6 (PC1 low phase5) | **L3 / left-stick click** (XInput mode6 byte2 bit `0x40`) |
+  | ID8 | key1 bit7 (PC2 low phase5) | **R3 / right-stick click** (XInput mode6 byte2 bit `0x80`) |
+  | ID14 | key1 bit19 (PB9 low phase3) | **Back / View / Share** (mode6 byte2 bit `0x20`) |
+  | ID15 | key1 bit20 (PC7 low phase3) | **Start / Menu / Options** (mode6 byte2 bit `0x10`) |
+  | ID16 | key1 bit21 (PC7 low phase1) | extra button, no standard XInput slot — physical label open |
+  | ID17 | key1 bit8 (PC0 low phase5) | extra remappable slot k=16 in `0x1e0aaaa` |
+  | ID18 | key1 bit10 (PR1 low phase5) | extra remappable slot k=18 |
+  | ID31 | key1 bit9 (PB9 low phase5) | extra remappable slot k=17 |
+  | ID32 | key1 bit11 (PC7 low phase5) | extra remappable slot k=19 |
+  | M key | key1 bit22 (`0x400000`, PC7 low phase4) | **M / function key**, not a logical ID |
+  - Extra remappable profile slots `P_k = profile+0x40+7k` (k=16..19,
+    `0x1e0aaaa`) are assigned IDs **17, 31, 18, 32** in that order (skipped
+    when `b[S+0x1a7c] != 0`); no L4/R4/L5/R5/paddle strings exist in the
+    image. ID14=Share/Back and ID15=Options/Start are inferred with high
+    confidence from the mode6 report bit positions.
+  - **M key combos** (boot-RAM `0x1e57d90..0x1e57fc0`): tests
+    `key1 & changed` masks `0x400001/2/4/8` (M + d-pad up/down/left/right)
+    and logs `"M Up Press!"` (`0x1e28068`), `"M Down Press!"` (`0x1e282ad`),
+    `"M Left Press!"` (`0x1e282bc`), `"M Right Press!"` (`0x1e28466`),
+    adjusting `XboxOneSpeakerVol`, `Speaker_Volume`, `ChatBackGroudPercent`.
+    `"FunkeyIn++++=0x%x"` (`0x1e28c28`) logs the key1 dword at `0x1e0c214`;
+    `"set l2 quick!"`/`"set r2 quick!"` (`0x1e28361`/`0x1e28370`, refs
+    `0x1e57be6/0x1e57c12`) are quick-trigger toggles (likely M combos).
+  - **Key2 `[S+0x5e4]`** (cleared each scan at `0x1e08d14`; written at
+    `0x1e091cc..0x1e091e4` from PA11 high = bit0, PA2 high = bit1) is **not**
+    in logical ID tables or remap descriptors. Its only readers are
+    `0x1e59f4e` and `0x1e5a0cc` in the `b[141]==7` report/telemetry tail:
+    `(key2<<5)` sets report flag bits `0x20`/`0x40` in `b[S+6494]` and
+    `b[S+2875]`. Physical roles of PA11/PA2 are inferred/open (two direct
+    GPIO switches exported only as report flags).
 
 - **Power-on button log/flag handler `0x1e0c37a..0x1e0c454`** (inside
   `0x1e0baa4`; `r11=0xf980`, `r4=0x176`, reads `dword[0xf980+0x5d8]`; all
@@ -600,12 +654,67 @@ PMU LDO15 init (not PLED).
     `b[0xf980+0x6a0] != 0` execution continues into the remap/action part
     at `0x1e1bc4c..` (not yet decoded; see §6).
 
-- **Keyscan task**: entry `0x1e1e846`; loop at `0x1e1e868` waits on
-  `0x0200b132`, handles messages `0x4000c8`/`0x4000ca`, allocates 0x800/0x200
-  buffers via `0x1e0932a`/`0x1e12f16`. Its exact relation to `0x1e08d00`
-  (whether it owns a timer/queue that drives the scan or is auxiliary) is
-  still open; `0x1e191f8` (inside `joypadtask`) is a confirmed caller of
-  `0x1e08d00`.
+- **Keyscan task `0x1e1e846` / `keyschk` `0x1e1e8d6` (resolved)**:
+  - Message loop `0x1e1e868` waits on `0x0200b132` (`r0==13`), dispatches
+    `0x4000c8` (init `0x1e1e87c`) and `0x4000ca` (tick `0x1e1e8a6`).
+  - Init: `0x1e0ba40(0xf980+0x998, 30, 8)`, `0x1e0ba40(0xf980+0x98c, 4, 8)`
+    (timed sampler structs), `0x1e0932a(base 0x15710, 2048)` -> handle at
+    `[S+462*4]` (1848); lazy `0x200` buffer via `0x1e12f16`.
+  - Tick `0x4000ca`: decrements `b[S+0xa1]` if nonzero, then calls
+    **`0x1e57208`** (per-tick input/profile/report processor), which calls
+    the hardware scan `0x1e08d00` at `0x1e5729a` (per-tick order:
+    `0x1e08d00`, `0x1e16d6c`, `0x1e16e18`, `0x1e131e4`, `0x1e13462`,
+    `0x1e16ebc`, `0x1e142c4`; matches `0x1e191de` in joypadtask).
+  - `keyschk` `0x1e1e8d6` (called from boot-RAM IRQ `0x1e53c2c..c3a` when
+    `b[S+188]==1`): returns if `b[S+0x584]==0` or `b[S+0x56c]!=0` or
+    `b[S+0xa1]!=0`; posts `0x4000ca` to `keyscantask` (`0x1e27f5c`) via
+    `0x1e5c9ec`; on success increments `b[S+0xa1]` and calls
+    `0x1e0fc5c(S+0x98c, S+0xcec, S+0xab8)` (periodic ring sampler pushing
+    ADC slot0 into `S+0xcec`; consumer inferred telemetry/charging).
+  - `b[S+0x584]` set at `0x1e0e01c`; `b[S+0x56c]` toggled in event handler
+    `0x1e0e7ce` (`0x1e0e7de`/`0x1e0e8f0`).
+- **Profile hotkey combos** (boot-RAM `0x1e589ac..0x1e58af2`, on accepted
+  key1 `[S+0x5e0]`): bit22 (M key) + face button:
+  | mask | combo | profile |
+  |---|---|---|
+  | `0x420000` | M + Triangle (bit22+bit17) | 1 |
+  | `0x408000` | M + Circle (bit22+bit15) | 2 |
+  | `0x404000` | M + Cross (bit22+bit14) | 3 |
+  | `0x410000` | M + Square (bit22+bit16) | 4 |
+  On change (`b[S+0xfa22] != N`): `b[S+0x678]=1`,
+  `b[S+0xfa22]=b[S+0xfa23]=N`; if `b[S+0x1fed]==0 && b[S+0x85]!=0 &&
+  b[S+0x90]!=2` calls `0x1e0254e(1)`; `[S+0x11a00] |= 0x20000`; tail
+  `0x1e58af2`: `b[S+0xf9fb]=N`, call `0x1e19f4c`, action save via
+  `0x1e0041c(1,0x1600,&b[S+0xfa22],1,0)`, zero 132 B remap array `S+0x11604`.
+  `0x1e0254e(1)` logs `"Exit App Enter Xinput"` (`0x1e257e0`) and resets
+  USB modes per flags (see §4.9).
+- **Other joypadtask long-press combos** (run when `b[141]==6`; timers
+  `h[S+374]`/`h[S+376]` tick counts; thresholds 3001/4001 ~ not wall-clock
+  calibrated; log base `r14=0x1e279d0`):
+  | mask | held buttons (key1 bits) | action/log |
+  |---|---|---|
+  | `0x640000` | 22,21,18 (M + ID16 + Home) | `0x1e016ec`/`0x1e024e4(1)` mode reset (`0x1e1834c`) |
+  | `0x540000` | 22,20,18 (M + Options + Home) | `"Set Auto Check Usb Mode!"` `0x1e2a178`; mode switch/save (`0x1e183a8`/`0x1e18d0c`) |
+  | `0x340000` | 21,20,18 (ID16 + Options + Home) | `"Xinput Xbox Mode Change!"` `0x1e2a15e` / `"xinputhid Xbox Mode Change!"` `0x1e2ab99` / `"wire change xinputhid mode!"` `0x1e2ab7c`; action struct `S+0x898` |
+  | `0x1C0000` | 20,19,18 (Options+Share+Home) | housekeeping (`0x1e184fc`) |
+  | `0x580000` | 22,19,18 (M + Share + Home) | housekeeping (`0x1e1860e`) |
+  | `0x300000` | 21,20 (ID16 + Options) | `"android Xbox Mode Change!"` `0x1e2a619` (`0x1e18510`) |
+  | `0x90000` | 19,16 (Share + Square) | `"xinputhid Xinput Mode Change!"` `0x1e2afaa` (`0x1e1857c`/`0x1e18c22`) |
+- **Boot combos** (`0x1e0c190..0x1e0c1ee`, `b[0x146]==6 && b[0x158]!=1`,
+  loop <=50): `(key1 & 0x140000)==0x140000` (bits 20+18, Options+PS) and
+  `0x1e05fe0()!=0` -> after 50 loops log `"user enter usb updata mode\n"`
+  (`0x1e2a763`), `0x1e09286`, `0x1e52b20`, hang. Else
+  `(key1 & 5)==5` (bits 0+2, d-pad up+left) -> `b[0x580]=1`, `b[0x638]=1`,
+  `b[0x58c]=0`, call `0x1e0488c` (dinput test PID5437).
+- **Power-on 24G combo** (`0x1e0c46e..0x1e0c498`): flags `b[S+0x5a4]` (PS),
+  `b[S+0x59c]` (Circle), `b[S+0x598]` (Square), `b[S+0x5a0]` (Triangle) all
+  set -> logs `"Enter 24G Carrier Output Mode\n"` (`0x1e2aef0`), sets
+  `b[S+0x2e4]=1`. Timer `0x1e481fe(callback 0x020036e8/VA 0x1e557ac,
+  period=2)` increments 24 dwords `S+6876..+96`. `b[0x2e4]` drives 24G
+  carrier state machine `0x1e16006` (`tbb`, `h[S+352]>=200` advances
+  `h[S+354]` 0..3) and 24G sleep path `0x1e177fe`/`0x1e17a80` (key1 bit7
+  or `dword[S+0x4bc] >= 30001/120001` -> `0x1e0b5c8(14)`, logs
+  `"24G Carrier Mode enter sleep\n"` `0x1e2ae3c`).
 - Also `[JOYPADTASK]` logs at `0x1e2cc67` (`wire pc set:USB_PC`) and
   `0x1e2d437` (`wire xbox set:USB_XBOX`).
 
@@ -679,31 +788,70 @@ PMU LDO15 init (not PLED).
     `0x11460, 0x11464, 0x11468, 0x1146c, 0x11470, 0x11474, 0x11478,
     0x11494, 0x11498, 0x1149c, 0x114a4, 0x114ac` (default index 16 ->
     `0x11498`).
-  - raw1 = `h[0xf980+0xab8]`, raw2 = `h[0xf980+0xaba]`; each is transformed
-    as `((raw << 2) ^ 0xffc) & 0xffff` (12-bit inverted hall value).
-  - **Filter `0x1e167b4(state, value)`**: called with state base
-    `0xf980+0xffe` (slot 0) and `0xf980+0xfc0` (slot 1, adjacent 62-byte
-    state structs). Shifts an 8-halfword history at `state+46..state+60`,
-    inserts the new sample at `state+46`, averages via `sum >> 3`
-    (`state+44` holds previous filtered value), and runs extra slew/hold
-    state logic fields (`state+0/+2/+4/+6/+8/+12..`, flags `+42/+43`).
+  - raw1 = `h[0xf980+0xab8]`, raw2 = `h[0xf980+0xaba]` (ADC slots 0/1 = ch6
+    PB3 / ch9 PB10); each is transformed as
+    `((raw << 2) ^ 0xffc) & 0xffff` (12-bit inverted hall value).
+  - **Filter `0x1e167b4(state, value)`**: states `0xf980+0xffe` (trig1) and
+    `0xf980+0xfc0` (trig2), 62-byte structs (memset to 0 then
+    `h[state+28]=16`, `h[state+30]=512`, config words at `state+32..`).
+    Core path confirmed: shifts 8-halfword history down (`state+46..60`,
+    newest at `+46`), `sum >> 3` average, warm-up counter
+    `b[state+43]`/ready flag `b[state+42]` (returns 0 for the first 8 calls),
+    updates stored filtered value `h[state+44]` only when
+    `abs(new_avg - stored) > 3` (`0x1e198a2` = abs difference). Remaining
+    adaptive slew/hold math uses soft-float helpers and fields
+    `state+0/+2/+4/+6/+8/+12..+30` (`h[+28]=16`, `h[+30]=512`) — not fully
+    decoded; clean-room firmware initially uses warm-up + 8-sample average.
   - Stores filtered raw: trigger 1 at `h[0xf980+0x1a2]`, trigger 2 at
     `h[0xf980+0x1a4]`.
-  - **Curve/calibration `0x1e16b6e(cfg_ptr, val)`**: called with
-    `cfg+0xcc` (trigger 1) and `cfg+0xe8` (trigger 2). Enable
-    `b[cfg+2]==1`; start/end percentages `b[cfg+3]`/`b[cfg+4]` scale raw
-    value to 0..1023; optional multi-segment output curve when
-    `b[cfg+15]==1` using byte node pairs at `cfg+18..27` (each byte
-    `*1023/255`), plus signed `b[cfg+12]` linear modes using `b[cfg+5]` /
-    `b[cfg+6]`. Returns 0..1023 (0 if disabled).
+  - **Curve/calibration `0x1e16b6e(cfg_ptr, val)`** — called with
+    `cfg+0xcc` (trigger 1) and `cfg+0xe8` (trigger 2), 28-byte descriptor:
+    - `+2` enable; if `==1` and `b[+4] > b[+3]`: `start=b[3]*1023/100`,
+      `end=b[4]*1023/100`; `val<=start` -> 0; else `q=(val-start)*1023/
+      (end-start)` (stock keeps q when `q & 0xfc00 <= 0x3ff`, otherwise
+      falls through to the `end==start` test; clean-room clamps 0..1023).
+      If `end==start`: `val!=0` -> 1023 else 0; if `end<start` value
+      unchanged.
+    - If signed `b[+12] >= 0 && b[+15] == 1` and scaled value != 0: 5-node
+      piecewise curve using byte pairs `b[+18..+27]` (node i:
+      `X[i]=x_i*1023/255`, `Y[i]=y_i*1023/255`);
+      `val<Y[0]`: `X0!=0 ? val*Y0/X0 : val`; for segments
+      `(Y0,X1)`, `(X1,X2)`, `(X2,X3)`, `(X3,X4)`: linear interpolation with
+      signed quotient `Y_i + (val-X_i)*(Y_{i+1}-Y_i)/(X_{i+1}-X_i)` when
+      `X_{i+1}>X_i` and `Y_{i+1}>Y_i`, else input value; beyond `X4`:
+      `Y4==255`-node -> 1023, `X4==1023` -> Y4, else extrapolate linearly
+      from `(X4,Y4)` to `(1023,1023)`.
+    - If `b[+2]==1`: percent remap `lo=b[+5]`, `hi=b[+6]`:
+      `hi>lo`: `loS=lo*1023/100`, `hiS=hi*1023/100`,
+      `out=loS+(hiS-loS)*v/1023` (0 if v==0; clamp to hiS);
+      `hi==lo && v!=0` -> `hiS`; `hi<lo` unchanged.
+    - Returns r4 (0..1023).
   - Curve output stored at `h[0xf980+0x18c]` (trigger 1) and
     `h[0xf980+0x18e]` (trigger 2). If output != 0, ORs key1 virtual bit
     **12** (`0x1000`) / **13** (`0x2000`) into `dword[0xf980+0x5d8]`
-    (`0x1e16dba` / `0x1e16de4`). (The filtered raw is first written to
-    `0x18c/0x18e` then overwritten by curve output; finals are as above.)
+    (`0x1e16dba` / `0x1e16de4`). `0x1e16d6c` never clears bits 12/13; the
+    scan prologue `0x1e08d00` clears key1/key2 each call (`0x1e08d02..d14`),
+    so bits 12/13 are **level-per-scan** and flow into the normal debounce
+    tracker (`changed`/logical IDs 19/20).
   - Range/end-stop tracking: if filtered raw1 >= 13 clears
     `b[0xf980+0x5e8]`; if filtered raw2 >= 13 clears `b[0xf980+0x5ec]`;
-    increments `b[0xf980+0x9a]`.
+    increments `b[0xf980+0x9a]`. Scanner initializes both flags to 1
+    (`0x1e08d18/d22`); hardware end-stop bits 29/30 also clear them.
+  - **Boot-RAM end-stop override** (`0x1e57d3a..0x1e57d78`): key1 bit29 ->
+    `key1 |= 0x1000`, `h[S+0x18c]=1023`, `b[S+0x5f8]=1`; bit30 ->
+    `key1 |= 0x2000`, `h[S+0x18e]=1023`, `b[S+0x5fc]=1`. Calibration monitor
+    `0x1e57710..0x1e577e4`: value `<=19` sets `b[S+0x2137/2138]=1`,
+    `>=1001` sets `=3`.
+  - **Consumers of `h[S+0x18c]/[0x18e]`**: report builder `0x1e1d7a6`
+    (`0x1e1d85c`/`0x1e1d884`): bit12 -> `b[S+5060]=h[0x18c]*255/1023`,
+    `b[S+5058] |= 4`; bit13 -> `b[S+5061]`, flags `|= 8`. PID5437 path
+    `0x1e5afae/0x1e5afd6` (flags `b[S+4994]`); telemetry
+    `0x1e59e00/0x1e59e04`; boot-RAM `0x1e587e6/f6` copies to
+    `h[S+0x1bb4]/[0x1bb6]` on changed bits 12/13.
+  - **Correction:** `0x1e17810`/`0x1e17a92` are **not** trigger calibration.
+    They test key1 bit7 (ID8) and compare `dword[S+0x4bc]` (index 303) vs
+    30001/120001, logging `"24G Carrier Mode enter sleep"` (`0x1e2ae3c`) —
+    part of the 24G state machine, not triggers.
 - **Trigger zero/calibration state machine `0x1e16ebc`** (called at
   `0x1e1920c`; wrappers `0x1e1720c`/`0x1e1726e`/`0x1e172cc`): first calls
   `0x1e133dc`, `0x1e1343c`, `0x1e1349c`, `0x1e134e6`; has 4 sub-states keyed
@@ -2015,20 +2163,21 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
   measured); LY/RX inversion and stick center/span from code, not hardware.
 - QMI8658 is the populated IMU (driver/probe table exists, hardware not
   checked).
-- Active polarity of key1 bits 14-17 (PA15/PR0/PB2/PB1 read high, unlike the
-  low-active matrix pins) and which physical G7 Pro buttons each key1/key2 bit
-  maps to (power-on log names are inherited PS-style labels).
+- Key1/key2 polarity (scan code `0x1e08d00`), physical IDs 7/8=L3/R3,
+  14/15=View/Menu, extra slots 16..19=IDs 17/31/18/32, M key bit22 combos
+  and key2 report-flag consumers are decoded (§4.2). Physical labels of
+  IDs 16/17/18/31/32 and key2 PA11/PA2 switches remain inferred/open.
 - 2.4G path active on controller vs shared/dongle code not distinguished.
 - "Pad bytes after CRC" (`0x1e0ef74` returning `N+13`) framing interpretation.
 
 **Open questions (see also prioritized next steps):**
-- Finish mapping key1/key2 bits to physical G7 Pro buttons: decode trigger
-  virtual bits 12/13 (`0x1e16d6c`/`0x1e16e18`), stick/trigger calibration
-  consumers `0x1e17810`/`0x1e17a92`, and the remap/combo function
-  `0x1e1b7e4..0x1e1d170`; validate bits 14-17 polarity on hardware.
-- Key scan timing and role of `keyscantask` vs `0x1e08d00` caller; decode the
-  combo/feature gate block `0x1e08f90..0x1e09038` (`b[0xf980+0x8d]==6 &&
-  b[0xf928]==0x11`).
+- Power-on flag consumers (`b[S+0x5a8]` Share / `b[S+0x5a4]` PS) and boot
+  combo windows (24G carrier, GIP sys-off gate, USB update/dinput boot
+  combos, long-press mode-change combos) are decoded in §4.2; timer
+  thresholds 3001/4001 tick wall-clock period unverified.
+- Trigger filter adaptive slew/hold math in `0x1e167b4` (core 8-sample
+  average + deadband decoded); exact stock out-of-range start/end scaling
+  quirk; physical mapping of extra IDs 16/17/18/31/32 and key2 switches.
 - Trigger ADC slot calibration fields; end-stop PR pin mapping.
 - Actual populated IMU chip/address and whether SCC/auth chip is present.
 - Which physical LED groups map to SPI1 RGB vs PLED/PA5; player LED bit map.
@@ -2047,13 +2196,14 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
 1. ~~Pin-map automation~~ — **done manually** (§4.1 register table + §4.1.1
    peripheral owners). Remaining automation (build `sdk.elf` + `sdkmatch.py`)
    is optional for naming SDK helpers.
-2. **Key scan -> physical buttons (phases + bits decoded, labels open)**:
-   the scan phases, key1/key2 bit map and power-on log handler are decoded in
-   §4.2. Remaining: decode consumers `0x1e16d6c`/`0x1e16e18` (trigger virtual
-   bits 12/13), `0x1e17810`/`0x1e17a92` (calibration), `0x1e1b7e4..0x1e1d170`
-   (remap/combo) and the HID/gamepad report builders to tie each bit to physical
-   G7 Pro buttons; validate active-high bits 14-17 against hardware (or a
-   non-invasive debug log).
+2. **Key scan -> physical buttons (phases + bits decoded, labels mostly
+   decoded)**: scan phases, key1/key2 map, power-on names, trigger virtual
+   bits 12/13 (`0x1e16d6c`), trigger curve `0x1e16b6e`, key2 report-flag
+   consumers, M key combos and the logical/remap mapping `0x1e1b7e4..` are
+   decoded in §4.2/§4.4. Remaining: physical labels of extra IDs
+   16/17/18/31/32 and key2 PA11/PA2 switches; validate active-high bits
+   14-17 against hardware (or non-invasive debug log); finish trigger filter
+   slew/hold math.
 3. **Trace trigger + stick data path**: ADC IRQ `0x1e53a90` -> slot stores ->
    `0x1e08d00` trigger/stick fields -> HID report. Sticks are hjc723 UART2 on
    PA3 (4-byte CRC8 frames); triggers use ADC slots PB3/PB10/PC4/PA10/PA12
