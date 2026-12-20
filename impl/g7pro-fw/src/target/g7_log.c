@@ -18,12 +18,15 @@
  *   pins                      -> raw PORTA..D and P33 PR register dump
  *   keys                      -> last raw scan snapshot/decoded masks
  *   pa1 <0|1> / pa13 <0|1>    -> drive PORTA bit 1/13 and report inputs
+ *   bt                        -> Bluetooth Classic transport status
+ *   hidtest <rid>             -> ~200 ms test input on report ID 1/2/3/9
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include "g7_log.h"
 #include "g7_boot.h"
+#include "g7_bt.h"
 #include "g7_eeprom.h"
 #include "g7_usb.h"
 
@@ -377,6 +380,7 @@ static void g7_log_command(char *cmd)
     if (g7_strcmp(c, "help") == 0) {
         g7_log("cmds: help boot reset pins keys eeprom eedump dump");
         g7_log("cmds: reprobe iicdiag pa1 <0|1> pa13 <0|1>");
+        g7_log("cmds: bt | hidtest <rid>");
     } else if (g7_strcmp(c, "boot") == 0) {
         g7_log("cmd: entering UBOOT");
         g7_request_isp(G7_ISP_REASON_BOOT_CMD);
@@ -415,6 +419,11 @@ static void g7_log_command(char *cmd)
     } else if (g7_strncmp(c, "dump", 4) == 0 &&
                (c[4] == ' ' || c[4] == '\t' || c[4] == '\0')) {
         g7_log_dump_ram(c + 4);
+    } else if ((g7_strncmp(c, "bt", 2) == 0 &&
+                (c[2] == ' ' || c[2] == '\t' || c[2] == '\0')) ||
+               (g7_strncmp(c, "hidtest", 7) == 0 &&
+                (c[7] == ' ' || c[7] == '\t' || c[7] == '\0'))) {
+        g7_bt_console_cmd(c);
     } else {
         g7_log("cmd: unknown \"%s\" (try help)", c);
     }

@@ -9,7 +9,10 @@
 #include <stddef.h>
 #include "g7_board.h"
 #include "g7_boot.h"
+#include "g7_bt.h"
 #include "g7_eeprom.h"
+#include "g7_engine.h"
+#include "g7_hid.h"
 #include "g7_input.h"
 #include "g7_keys.h"
 #include "g7_log.h"
@@ -24,6 +27,7 @@ extern void memory_init(void);
 extern void os_init(void);
 extern void os_start(void);
 extern void os_time_dly(int ticks);
+extern unsigned long jiffies_msec(void);
 /* Prebuilt system.a task_create takes (task, p, name) and looks up the
  * priority/stack/qsize in task_info_table by name (task.h prototype). */
 extern int task_create(void (*task)(void *p), void *p, const char *name);
@@ -265,6 +269,142 @@ static void __attribute__((noinline)) g7_setup_arch(void)
 
 static g7_profile_t g_profile;
 
+/* ---- Stage-2 engine + unified HID report state --------------------------- */
+typedef struct {
+    uint8_t id;   /* g7_keys.h logical ID 1..32 */
+    uint8_t btn;  /* g7_input.h G7_BTN_* index */
+} g7_id_btn_t;
+
+static const g7_id_btn_t g7_id_btn_map[] = {
+    { G7_ID_DPAD_UP,    G7_BTN_DPAD_UP },
+    { G7_ID_DPAD_DOWN,  G7_BTN_DPAD_DOWN },
+    { G7_ID_DPAD_LEFT,  G7_BTN_DPAD_LEFT },
+    { G7_ID_DPAD_RIGHT, G7_BTN_DPAD_RIGHT },
+    { G7_ID_L1,         G7_BTN_LB },
+    { G7_ID_R1,         G7_BTN_RB },
+    { G7_ID_L3,         G7_BTN_LS },
+    { G7_ID_R3,         G7_BTN_RS },
+    { G7_ID_A,          G7_BTN_A },
+    { G7_ID_B,          G7_BTN_B },
+    { G7_ID_X,          G7_BTN_X },
+    { G7_ID_Y,          G7_BTN_Y },
+    { G7_ID_HOME,       G7_BTN_HOME },
+    { G7_ID_VIEW,       G7_BTN_VIEW },
+    { G7_ID_MENU,       G7_BTN_MENU },
+    { G7_ID_16,         G7_BTN_SHARE },
+    { G7_ID_17,         G7_BTN_L4 },
+    { G7_ID_18,         G7_BTN_R4 },
+    { G7_ID_31,         G7_BTN_L5 },
+    { G7_ID_32,         G7_BTN_R5 },
+};
+
+#define G7_RPT_COUNT     4u
+#define G7_RPT_BUF_MAX   G7_HID_KEYBOARD_RPT_LEN /* 13: largest unified report */
+#define G7_BT_TEST_MS    200u
+
+static g7_engine_t g_engine;
+static g7_input_t g_engine_in;
+static g7_output_t g_engine_out;
+static uint8_t g_rpt_buf[G7_RPT_COUNT][G7_RPT_BUF_MAX];
+static uint8_t g_rpt_last[G7_RPT_COUNT][G7_RPT_BUF_MAX];
+static uint8_t g_rpt_sent[G7_RPT_COUNT];
+static uint32_t g_test_start_ms;
+static uint32_t g_test_rid;
+static uint8_t g_test_active;
+
+static const uint8_t g_rpt_rid[G7_RPT_COUNT] = {
+    G7_HID_RID_GAMEPAD, G7_HID_RID_CONSUMER,
+    G7_HID_RID_KEYBOARD, G7_HID_RID_MOUSE
+};
+static const uint8_t g_rpt_len[G7_RPT_COUNT] = {
+    G7_HID_GAMEPAD_RPT_LEN, G7_HID_CONSUMER_RPT_LEN,
+    G7_HID_KEYBOARD_RPT_LEN, G7_HID_MOUSE_RPT_LEN
+};
+
+static void g7_logical_to_input(uint32_t logical, g7_input_t *in)
+{
+    uint32_t buttons = 0u;
+    for (unsigned i = 0; i < sizeof(g7_id_btn_map) / sizeof(g7_id_btn_map[0]); i++) {
+        if ((logical & G7_ID_BIT(g7_id_btn_map[i].id)) != 0u) {
+            buttons |= G7_BIT(g7_id_btn_map[i].btn);
+        }
+    }
+    in->buttons = buttons;
+    in->lx = 0;
+    in->ly = 0;
+    in->rx = 0;
+    in->ry = 0;
+    in->lt = ((logical & G7_ID_BIT(G7_ID_TRIGGER1)) != 0u) ? 255u : 0u;
+    in->rt = ((logical & G7_ID_BIT(G7_ID_TRIGGER2)) != 0u) ? 255u : 0u;
+}
+
+static void g7_encode_report(uint32_t idx, const g7_output_t *out, uint8_t *buf)
+{
+    if (idx == 0u) {
+        g7_hid_gamepad_report(out, buf);
+    } else if (idx == 1u) {
+        g7_hid_consumer_report(out, buf);
+    } else if (idx == 2u) {
+        g7_hid_keyboard_report(out, buf);
+    } else {
+        g7_hid_mouse_report(out, buf);
+    }
+}
+
+static int g7_buf_equal(const uint8_t *a, const uint8_t *b, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void g7_buf_copy(uint8_t *dst, const uint8_t *src, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        dst[i] = src[i];
+    }
+}
+
+/* `hidtest <rid>` console hook: ~200 ms synthetic input for one report. */
+static void g7_apply_test_override(uint32_t now_ms)
+{
+    if (g7_bt_test_req != 0u && g7_bt_connected()) {
+        g_test_rid = g7_bt_test_req;
+        g7_bt_test_req = 0u;
+        g_test_start_ms = now_ms;
+        g_test_active = 1u;
+    }
+    if (!g_test_active) {
+        return;
+    }
+    if ((uint32_t)(now_ms - g_test_start_ms) >= G7_BT_TEST_MS) {
+        g_test_active = 0u;
+        return;
+    }
+    switch (g_test_rid) {
+    case G7_HID_RID_GAMEPAD:
+        g_engine_out.gamepad_buttons |= G7_BIT(G7_BTN_A);
+        break;
+    case G7_HID_RID_CONSUMER:
+        g_engine_out.consumer[0] = 0x00CDu;
+        g_engine_out.consumer[1] = 0u;
+        g_engine_out.consumer_count = 1u;
+        break;
+    case G7_HID_RID_KEYBOARD:
+        g_engine_out.kbd_keys[0] = 0x04u;
+        g_engine_out.kbd_key_count = 1u;
+        break;
+    case G7_HID_RID_MOUSE:
+        g_engine_out.mouse_dx = 20;
+        break;
+    default:
+        break;
+    }
+}
+
 /* Key-scan state exported for emulator memory dumps / diagnostics. */
 volatile uint32_t g7_key1_raw;
 volatile uint32_t g7_key2_raw;
@@ -281,6 +421,8 @@ static void g7_app_core_task(void *arg)
     g7_board_init();
     g7_crumb(3);
     g7_profile_default(&g_profile);
+    g7_engine_init(&g_engine, G7_ENGINE_TAPPING_MS);
+    g7_engine_load_profile(&g_engine, 0, &g_profile);
     g7_key_debounce_init(&key_db);
     g7_board_pled_set(1);
     g7_pled_state = 1u;
@@ -306,6 +448,10 @@ static void g7_app_core_task(void *arg)
            (unsigned)g7_eeprom_sensor_sentinel);
     g7_log("usb: started=%u rc=%d open=%d",
            (unsigned)g7_usb_started, (int)g7_usb_rc, g7_usb_port_open());
+    {
+        int bt_rc = g7_bt_start();
+        g7_log("bt: start rc=%d", bt_rc);
+    }
     static uint32_t prev_k1 = 0xFFFFFFFFu;
     uint32_t prev_k2 = 0xFFFFFFFFu;
     for (;;) {
@@ -331,6 +477,39 @@ static void g7_app_core_task(void *arg)
         if (!g7_guard_cleared && g7_key_scan_count >= G7_STABLE_SCANS) {
             g7_guard_mark_stable();
             g7_log("guard: stable after %u scans", (unsigned)g7_key_scan_count);
+        }
+
+        /* Stage-2: map accepted logical keys through the stateful engine and
+         * emit changed unified HID reports over Classic BT. */
+        uint32_t now_ms = (uint32_t)jiffies_msec();
+        g7_logical_to_input(g7_key1_logical, &g_engine_in);
+        g7_engine_tick(&g_engine, now_ms, &g_engine_in, &g_engine_out);
+        g7_apply_test_override(now_ms);
+        g7_bt_poll(now_ms);
+        if (!g7_bt_connected()) {
+            for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
+                g_rpt_sent[i] = 0u;
+            }
+        } else if (!g7_bt_busy()) {
+            for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
+                if (g7_bt_busy()) {
+                    break;
+                }
+                uint32_t len = g_rpt_len[i];
+                g7_encode_report(i, &g_engine_out, g_rpt_buf[i]);
+                if (g_rpt_sent[i] &&
+                    g7_buf_equal(g_rpt_buf[i], g_rpt_last[i], len)) {
+                    continue;
+                }
+                int rc = g7_bt_send(g_rpt_rid[i], &g_rpt_buf[i][1],
+                                    (uint16_t)(len - 1u));
+                if (rc == 0) {
+                    g7_buf_copy(g_rpt_last[i], g_rpt_buf[i], len);
+                    g_rpt_sent[i] = 1u;
+                } else {
+                    break;
+                }
+            }
         }
 
         /* ~1 Hz PLED heartbeat: scan runs once per 10 ms OS tick. */

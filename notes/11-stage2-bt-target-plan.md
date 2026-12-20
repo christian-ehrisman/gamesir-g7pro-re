@@ -1,20 +1,29 @@
 # Stage-2 Classic BT composite HID — target integration plan
 
-Status: Slices A and B done. Slice A: preinclude, Makefile preinclude
+Status: Slices A, B and C done. Slice A: preinclude, Makefile preinclude
 wiring, linker `.sys_event.*.handler` KEEP, `sdk_glue.c` `sys_event` stack 512
 + `update` task. Slice B: `src/sdk_bt/*` (HID user transport, EDR glue,
 SDP/pool config, `g7_bt.c`), `include/g7_bt.h`, `src/target/g7_bt_emu.c`,
-Makefile `SDK_BT_OBJS` wiring; `build`, `bt-link-check` (143,296 text), and
-`emu-test` green. Slice C (app_main engine/report send wiring + console) not
-yet implemented. Host core committed at `58a25cc` (`g7_hid` unified Report IDs
-+ `g7_engine` QMK-style engine). This note is the durable handoff for the
-target-side work so it does not need to live in chat context.
+Makefile `SDK_BT_OBJS` wiring. Slice C: `app_main.c` engine/unified-HID report
+send wiring + `hidtest`, `g7_log.c` `bt`/`hidtest` console forwarding. Host
+core committed at `58a25cc` (`g7_hid` unified Report IDs + `g7_engine`
+QMK-style engine). This note is the durable handoff for the target-side work so
+it does not need to live in chat context.
 
 Slice B notes: `hid_diy_set_sendbuf_size(u16)` returns `int` (nonzero ok, 0
-refused); `syscfg_read()` returns bytes read (6 = ok). Until Slice C calls
-`g7_bt_start`/`g7_bt_send`, `make fw`'s link keeps only the `SYS_EVENT_HANDLER`
-and dead-code-eliminates most of `g7_bt.c` + the BT stack; `bt-link-check`
-(`-u btstack_init`) is the full-stack size check.
+refused); `syscfg_read()` returns bytes read (6 = ok).
+
+Slice C verification: `make test` 8 suites pass; `make fw` / `bt-link-check`
+link full stack (text 152,156 / data 2,728 / bss 48,016); `emu-test` PASS
+normal (`bt: start rc=0` in ring, no drops) + early-ISP; `pack` /
+`image-check` VERIFY OK (write at SPI 0x86000). Artifacts:
+`build/g7pro.bin` 154,884 B sha256
+`6c98edba3d94080c927e4d65ebf3b055b30618c18abeef57b133203b1407bb1d`;
+`build/g7pro-slot.bin` 427,959 B sha256
+`96b995d4f7c980d8cab1f0089b48df6fa66c42cc131e0028d6111c203022082d`;
+`build/g7pro-flash.bin` sha256
+`84a4e226836407de9a3b8164113022d8b4ad0a7f1f4875ea9a8d82103a23ebc4`.
+Live hardware wire-up verification is next.
 
 ## Goal
 
