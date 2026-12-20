@@ -42,7 +42,8 @@ typedef enum {
     G7_TARGET_KEYBOARD,   /* code = HID keyboard usage */
     G7_TARGET_MOUSE,      /* code = 1 << button index */
     G7_TARGET_LAYER,      /* code = layer number (reserved for engine) */
-    G7_TARGET_CONSUMER    /* code = HID consumer usage (0x0C page) */
+    G7_TARGET_CONSUMER,   /* code = HID consumer usage (0x0C page) */
+    G7_TARGET_MOUSE_WHEEL /* code = 1 (up) or 0xFFFF (down) */
 } g7_target_kind_t;
 
 typedef struct {
@@ -57,7 +58,7 @@ typedef struct {
 typedef struct {
     uint32_t gamepad_buttons; /* logical gamepad button bits */
     uint8_t  kbd_modifiers;   /* HID modifier byte */
-    uint8_t  kbd_keys[6];     /* HID keyboard usage IDs, 0 = empty */
+    uint8_t  kbd_keys[10];    /* HID keyboard usage IDs, 0 = empty (10 slots) */
     uint8_t  kbd_key_count;
     uint8_t  mouse_buttons;   /* 5-button mask */
     int16_t  mouse_dx, mouse_dy;

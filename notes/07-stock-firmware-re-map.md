@@ -971,6 +971,53 @@ PMU LDO15 init (not PLED).
   / BT stack.
 - `cfg_tool.bin` is a separate 900-byte blob in the extracted dir; path string
   `mnt/sdfile/app/cfg_tool.bin` is referenced in the SDFILE reader.
+- **VM/syscfg dispatch details (vendor-verified)**:
+  - `0x1e4933e` (read) / `0x1e492b0` (write) share predicate/read/write
+    helpers `0x1e49314`: entry `[+4]` predicate, `[+8]` read, `[+12]` write;
+    special item `0x66` validates a 6-byte MAC against RAM `0xe220+0x20`
+    (nonzero, stored checksum `h[0xe246]`, CRC `0x1e018ee`).
+  - Dispatch entries `0x1e4a5fc..0x1e4a640` stride `0x18`:
+    `0x1e4a5fc` SDFILE cfg_tool (`{0x66,6},{0x6e,6}` list at `0x1e27f20`,
+    init/pred/read/write `0x1e49504/0x1e495bc/0x1e495d4/0x1e49624`);
+    `0x1e4a614` VM (IDs **1..127**, init/pred/read/write
+    `0x1e1ff1c/0x1e20198/0x1e201ec/0x1e20520`, fast path `1..99`);
+    `0x1e4a62c` read-only SDFILE `btif`/`cfg_tool` descriptor reader
+    (`0x1e49716/0x1e497e0/0x1e49912`, descriptor table `0x1e2711c`,
+    always-true predicate). IDs `512..700` route to the descriptor backend;
+    writes `0x5c` (8 B) and `0x5d` (20 B) go to VM.
+  - **VM partition record format (verified against backup)**: flash
+    `0xfc000..0xfdfff` (8 KiB), magic `55 aa aa 55` at `0xfc000`, records
+    from `+4`; each = 4-byte header `{crc8, v[3]}` + payload:
+    `crc8 = crc16_ccitt(payload, poly 0x1021) & 0xff`,
+    `v = b1|b2<<8|b3<<16`, `id = v & 0xfff`, `len = (v>>12)&0xfff`.
+    All 11 records (101 bytes) CRC-verify; latest per ID: `6 =
+    55 aa 00 56 00`, `7 = 55 aa 78`, `8 = 55 aa 78`, `9 = 00`,
+    `0x5c = 30 fc 2e fc c0 0a 01 00`,
+    `0x5d = 76 fa fa ff fc ff 78 00 78 00 fc ff 02 00 29 00 7e 00 fd ff`;
+    earlier records include `7 = 55 aa 56`, `8 = 55 aa 57`, `9 = 5b`.
+    IDs 6/7/8/9 are joystick/calibration state (inferred).
+- **1 MiB NOR flash layout (verified against full backup + JLFS header)**:
+  - JLFS running header at `0x10000` (`EOFFSET=16`, `"2.55"`, PID
+    `JS_3103_DV`, 2 app slots); `0x0..0xfff`, `0x1000..0x1fff`,
+    `0x10000..0x10fff` hold byte-identical triple UBOOT headers;
+    `uboot.boot` at `0x100c0` (3748 B), `isd_config.ini` at `0x10f64`
+    (113 B).
+  - `0x11000..0x77b5b`: inactive slot A (directory head zeroed).
+  - Active **slot B**: directory head `0x86020` (`off=0x1e000c0`,
+    `size=0x5fe48`, `flags=0x83`, `idx=0`), subentry headers
+    `0x86040..0x860df` (`app.bin`, `cfg_tool.bin`, `VM`, `PRCT`, `BTIF`);
+    `app.bin` `0x860e0..0xe5ae3` (SFC-encrypted, size `0x5fa04`, dcrc
+    `0xe60c`); `cfg_tool.bin` `0xe5ae4..0xe5e67` (900 B, dcrc `0x823a`);
+    chained `tone` header `0xe5e68`, data `0xe5e88` size `0x8770`
+    (ends `0xee7b7`).
+  - `0xfc000..0xfdfff` VM (8 KiB, first 101 B used);
+    `0xfe000..0xfefff` BTIF (4 KiB, 20 B non-FF);
+    `0xff000..0xfffff` `key_mac` reservation (all `0xff`); gaps
+    `0x77b5c..0x85fff`, `0xee7b8..0xfbfff` are `0xff`.
+  - Preserve during custom-flash writes: triple UBOOT headers, active
+    header/uboot/config, slot B directory headers, VM/BTIF/key_mac.
+    Packaged `00_flash.bin` (432,128 B, `EOFFSET=1`) is a compact factory
+    image, not the live 1 MiB layout.
 
 ### 4.9 USB modes and descriptor selection
 
@@ -1194,6 +1241,27 @@ confirmed with Ghidra: `0x1e1ab2c`, `0x1e1ac2e`, `0x1e1ac50`, `0x1e1b452`,
     entries are not profile structs; gating/usage for non-1..5 modes is still
     open.
   - `0x1e19f66` is a duplicate lookup using `b[0xfa23]` (`+0xa3`).
+  - **Profile init/defaults** (`0x1e0a93c..0x1e0ab8c`, called after dongle
+    init zeroes 2911 B at `0x136c0`): `0x1e0a93c` copies four 124-byte
+    chunks into `0x17070..0x17260`, sets `+0x3ba1=0`, `+0x3ba2=1`,
+    `+0x3ba3..+0x3ba5=0xff`; `0x1e0a9a8` sets per-profile fields
+    `+0x20..+0x23=75`, `+0x24=0`, `+0x25=0`, `+0x26=1`, `+0x27=50`,
+    `+0x28=50`, `+0x29=0`, `+0x2a=2`, `+0x30=1`; `0x1e0a9e8` initializes
+    16 button descriptors (`P_k[1]=10`); `0x1e0aa42` two trigger
+    descriptors at `+0xcc/+0xe8`; `0x1e0aaaa` slots 16..19
+    (`P[1]=10,P[2]=1,P[3]=IDs 17,31,18,32`); `0x1e0aaf4` two axis
+    descriptors; `0x1e0ab40` two action descriptors; `0x1e0ab8c` tail
+    bytes at `0x17266`. Profiles are RAM-resident defaults; the action-save
+    helper `0x1e0041c` queues a 16-byte runtime message at `S+0xaa8`
+    via `0x1e003c6` on `[S+0x540]`, not flash. No persistent profile blob
+    found in VM or backup (profiles appear runtime-only; any hidden
+    persistence path remains open).
+  - **Profile switch** `0x1e0254e(force)`: returns 0 if `b[S+0x360]!=0` or
+    `b[S+0x424]&1`; resolves profile and profile 5 (`0x16e90`) via
+    `0x1e021c4` validity check; `force!=0` logs `"Exit App Enter Xinput"`
+    (`0x1e257e0`), calls `0x1e0253a` when `b[S+0x58c]!=0`, and when
+    profile invalid and `(b[0x420]|b[0x588])&1` with `b[0xc8]==4` calls
+    `0x1e016ec` (Xbox USB reset).
 - **Profile struct layout** (offsets from `r9`; `r6 = r9+0x24`):
   - `r6+0`/`r6+1` (`r9+0x24`/`+0x25`): axis mode selector bytes (compared to
     1 / 2 in the snapshot block at `0x1e58be2`).
@@ -2088,6 +2156,41 @@ vs `prev`, copies `cur`→`prev`, returns 1 if any byte differed (else 0).
     `0x1e1e096`/`0x1e1dd9c` forwards the batched 8-byte mouse record. This
     is a reachable host-triggered "app/extended report" mode, not dead
     code.
+
+#### 4.12.4 Host app configuration protocol (BT/vendor HID class)
+
+Vendor-verified from `btstack` loop `0x1e0fefe` (event `0x400002` ->
+`0x1e0ffb2`, packet pointer `[event+4]`):
+- **Packet gate**: `tag = ((b[1]&0xf)<<8)|b[0]` must equal 16-bit
+  `b[0x11688..89]` (`0x1e0eea8()`); `((b[7]&0xf)<<8)|b[6] == 1`; subtype =
+  `b[8]-2`; dispatch `tbh 0x1e0ffec` for subtypes 2..10 (tbb
+  `0x1e0ff38` over `0x400001..0x400006`).
+- **Subtypes/opcodes**:
+  - 2 (`0x1e10000`): `b[12]=19` -> `0x1e10714`; `17` -> `0x1e107c8`;
+    `1` -> state setup/copy `b[14]/b[15]`.
+  - 4 (`0x1e102e6`): stores `b[9]` at `b[S+2536]`; opcode `b[12]`:
+    `0x4f` (79) -> ack `0x1e10838`, sets `b[S+1220]` (`0xfe44`)=1 and
+    clears `0xfe3c/0xfe48/0xfe50`; `0x4e` (78) -> `0x1e10908` (checks
+    `b[pkt+18]==155`, `+3==6`, `b[pkt+4]==12`, sets `b[S+1240]=1`);
+    `0x4d` (77) -> `0x1e10304`.
+  - 6 (`0x1e103b4`): `b[12]==78 && b[13]==0` clears `b[0xfe44]`.
+  - 5 (`0x1e1037a`) and 10 (`0x1e103ec`): state/config/describe commands.
+  - 7/8/9 (`0x1e109c2`) secondary classes: `b[6]==77 && b[7]==0 &&
+    (b[1]&0x20)` -> `tbh 0x1e109ee` on `b[8]-2`; `b[6]==78` -> `tbh
+    0x1e10d90` on `b[8]>>4` (opcodes `0x03/0x11/0x21/0x94/0x95/0xa0`);
+    `b[6]==79` with `b[8]&0xf0==0xa0` and `b[9]` in
+    `{160,17,33,148,149,3,...}` -> `tbb 0x1e1106a` on `b[8]-2`.
+- **Response framing**: `0x1e0eec6(cmd,len)` copies a template from
+  `0x1e27d76` into `0x136c0`, writes tag low to `b[0]` and `(tag>>8)+0x20`
+  to `b[1]`, optionally `b[9]=b[S+2536]`; length helper `0x1e0ef74`
+  (payload+4); reflected CRC-32 with table `0x1e26658`, init/final
+  complement (`0x1e0f444`), appended LE by `0x1e0f466`; `0x1e0ef80`
+  builds a 19-byte tag-bearing report template; send `0x1e3451c(2, packet,
+  len)` via `[0x1fcb4]`. No encryption/obfuscation; payloads travel in
+  opaque 64-byte vendor reports (composite HID vendor page `0xFFF0` at
+  `0x1e2fe7c`, IN `0x84`/OUT `0x04`; interrupt vs feature OUT unverified).
+- Handlers perform no flash writes; only VM keys `0x5c`/`0x5d` are written
+  elsewhere (`0x1e03f52`/`0x1e3404c`).
 
 ### 4.11 2.4 GHz dongle link
 

@@ -37,7 +37,7 @@ static int kbd_has_key(const g7_output_t *out, uint8_t usage)
 
 static void kbd_add_key(g7_output_t *out, uint8_t usage)
 {
-    if (usage == 0 || kbd_has_key(out, usage) || out->kbd_key_count >= 6) {
+    if (usage == 0 || kbd_has_key(out, usage) || out->kbd_key_count >= 10) {
         return;
     }
     out->kbd_keys[out->kbd_key_count++] = usage;
@@ -86,6 +86,13 @@ void g7_map_input(const g7_profile_t *profile, const g7_input_t *in, g7_output_t
                 if (!dup) {
                     out->consumer[out->consumer_count++] = (uint16_t)b->code;
                 }
+            }
+            break;
+        case G7_TARGET_MOUSE_WHEEL:
+            if (b->code == 0xFFFFu) {
+                out->wheel--;
+            } else {
+                out->wheel = (int8_t)(out->wheel + (int8_t)b->code);
             }
             break;
         default:

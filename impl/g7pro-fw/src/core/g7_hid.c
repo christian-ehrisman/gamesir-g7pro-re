@@ -153,7 +153,7 @@ void g7_hid_keyboard_report(const g7_output_t *out, uint8_t buf[G7_HID_KEYBOARD_
     }
     buf[0] = G7_HID_RID_KEYBOARD;
     buf[1] = out->kbd_modifiers;
-    /* 10 key slots at buf[3..12]; g7_output_t currently carries up to 6. */
+    /* 10 key slots at buf[3..12]; g7_output_t carries up to 10. */
     unsigned n = out->kbd_key_count;
     if (n > 10) {
         n = 10;

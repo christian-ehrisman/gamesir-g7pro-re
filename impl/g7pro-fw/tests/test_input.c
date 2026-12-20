@@ -43,15 +43,16 @@ int main(void)
     CHECK(out.kbd_modifiers == 0x02);
     CHECK(out.mouse_buttons == 0x01);
 
-    /* Simultaneous key rollover: only 6 distinct keys, duplicates collapsed. */
+    /* Simultaneous key rollover: 10 distinct keys, duplicates collapsed. */
     for (unsigned i = 0; i < G7_BTN_COUNT; i++) {
         p.bindings[i].kind = G7_TARGET_KEYBOARD;
         p.bindings[i].code = (uint16_t)(0x04 + (i <= 6 ? (i == 6 ? 0 : i) : i));
     }
     in.buttons = 0xFFFFFFFFu;
     g7_map_input(&p, &in, &out);
-    CHECK(out.kbd_key_count == 6);
+    CHECK(out.kbd_key_count == 10);
     CHECK(out.kbd_keys[0] == 0x04 && out.kbd_keys[1] == 0x05);
+    CHECK(out.kbd_keys[9] == 0x0E); /* 4..9 then 11..14 -> last is 0x0E */
 
     printf("test_input: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
