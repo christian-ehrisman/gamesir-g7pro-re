@@ -464,6 +464,7 @@ static void g7_app_core_task(void *arg)
         g7_log("bt: start rc=%d", bt_rc);
     }
     static uint32_t prev_k1 = 0xFFFFFFFFu;
+    static uint32_t combo_scans;
     uint32_t prev_k2 = 0xFFFFFFFFu;
     for (;;) {
         uint32_t k1 = 0u;
@@ -477,6 +478,19 @@ static void g7_app_core_task(void *arg)
         g7_key1_changed = changed;
         g7_key1_logical = g7_keys_logical_mask(key_db.accepted);
         g7_key_scan_count++;
+        /* Runtime UBOOT safety net: holding Home+Options (the stock update
+         * combo) for ~300 ms enters the bootloader even if it was missed at
+         * power-on.  Normal boot still passes the early g7_board_isp_combo(). */
+        if ((k1 & 0x140000u) == 0x140000u) {
+            if (++combo_scans >= 30u) {
+                g7_nv.run = 0;
+                g7_boot_run = 0;
+                g7_crumb(0xB0);
+                g7_request_isp(G7_ISP_REASON_COMBO);
+            }
+        } else {
+            combo_scans = 0u;
+        }
         if (changed != 0u || k1 != prev_k1 || k2 != prev_k2) {
             g7_log("keys: raw1=%08x raw2=%x changed=%08x",
                    (unsigned)k1, (unsigned)k2, (unsigned)changed);

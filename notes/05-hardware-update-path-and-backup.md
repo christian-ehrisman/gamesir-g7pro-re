@@ -66,6 +66,25 @@ This also **confirms the controller live firmware is 2.55**.
   replace only the app area; keep the 2.4 GHz link protocol compatible with the
   stock dongle so the dongle does not need to be modified.
 
+## Power state / recovery notes (G7 Pro has a battery)
+
+- The G7 Pro is battery-powered (1200 mAh pack), so **unplugging USB-C does
+  not reset or power-cycle the MCU** while the controller is on. The stock
+  button-combo UBOOT path only runs once during boot; replugging USB while the
+  app is already running will not re-run it.
+- To force a real power-off: slide the rear mode switch to its **off/middle**
+  position (GameSir FAQ: middle position turns the controller off), or press
+  the **rear reset pinhole** with a paperclip (~4 s) to force power off. Verify
+  the logo LED is off before retrying.
+- Then hold **Xbox/Logo + Menu (three-line Options)** firmly and plug USB-C
+  into the host (or power the controller on) while still holding both for
+  ~5 s. Stock app checks the combo in its boot init loop (<=50 key scans);
+  custom firmware checks early `g7_board_isp_combo()` and, since this fix,
+  also at runtime in the main scan loop (30 consecutive combo scans).
+- A custom image with broken USB can still cause a Code 43 "Device Descriptor
+  Request Failed" entry on Windows (`VID_0000&PID_0002`) because the app
+  enables the USB pull-up before a later clock/BT fault; this is not UBOOT.
+
 ## Next steps
 
 1. Set up JieLi BR23 toolchain + `fw-AC63_BT_SDK` and disassemble `app.bin`

@@ -55,20 +55,24 @@ refused); `syscfg_read()` returns bytes read (6 = ok).
   **7,500,000 steps** (normal run `ticks=3097 irqs=9242 scans=374
   log_head=546 log_task_ticks=3067`, 0 drops; early-ISP check 100k steps).
 
-Slice C verification (updated): host `make test` all 8 suites pass (12, 43,
-126, 64, 55, 421, 95, 73 checks); `make fw` text 153,148 / data 2,728 /
-bss 48,048; `emu-fw` text 43,108 / data 716 / bss 31,536; `emu-test` PASS
-normal (`scans=374`, required log lines, no drops) + early-ISP PASS;
-`bt-link-check` clean; `pack` / `image-check` VERIFY OK (write at SPI
+Slice C verification (updated after UBOOT-combo hardening): host `make test`
+all 8 suites pass (12, 43, 126, 64, 55, 421, 95, 73 checks); `make fw` text
+153,244 / data 2,728 / bss 48,048; `emu-fw` text 43,204 / data 716 / bss
+31,536; `emu-test` PASS normal (required log lines, no drops) + early-ISP
+PASS; `bt-link-check` clean; `pack` / `image-check` VERIFY OK (write at SPI
 0x86000). Artifacts:
-`build/g7pro.bin` 155,876 B sha256
-`b95e2d09359354945d343df1225db796196e24664e6bfb7477722396f91c2c68`;
+`build/g7pro.bin` 155,972 B sha256
+`d53afef9922099d51a39f2232d8b39a55e1d0776429026e30fa9289450cf2bda`;
 `build/g7pro-slot.bin` 427,959 B sha256
-`022f8dd6413a7ca5a64725cb20c32c9711655cca9a4c7cc515e42ddec55e5283`;
+`01f18db57d201be640529c831aeeaa9de7130c77baa484d55a332011fd113eaf`;
 `build/g7pro-flash.bin` sha256
-`a64483d6fa048073a106334542ce389478739aed33f312dc90b3a9134b7af713`.
-Live hardware wire-up verification is next (controller currently absent from
-USB; replug/power-cycle required before flashing).
+`1f32bdd69117669d0c1d1557dd8c12b7037edb00d286c46489576cdc4f1b6ec6`.
+The combo hardening applies the full stock board pin init (PA1 low, PA14
+high, key pins/pull-ups) plus PA13-high phase-3 setup in
+`g7_board_isp_combo()`, and adds a runtime 30-scan Home+Options check in the
+app main loop. Live hardware wire-up verification is next (controller
+currently on CPC as Code 43 `VID_0000&PID_0002`; true power-off + hold combo
+required before flashing).
 
 ## Goal
 

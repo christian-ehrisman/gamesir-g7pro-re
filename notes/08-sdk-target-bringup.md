@@ -508,11 +508,21 @@ requires stock backup sha256 `e158b1b4…bc16` and only rewrites slot B.
   read from P33 `P3_RST_SRC` (`0x12`) on every boot; a 16-byte breadcrumb
   ring (`g7_nv.last[]`) plus 8-byte `early[]` tracks init stages.
 - **Early UBOOT combo:** right after `port_init()` and before clocks/RTOS,
-  `g7_board_isp_combo()` configures only PB11 (Home, pull-up input), PC7
-  (Options, pull-up input), the other scan rows high-Z and PA5 driven low
-  (Options scan row), settles, then samples three times; both PB11 and PC7
-  must read low every sample. On success it clears `run`, records crumb
-  `0xB0` and calls `g7_request_isp(G7_ISP_REASON_COMBO=1)`.
+  `g7_board_isp_combo()` reproduces the stock board pin init (`PA1` output low,
+  `PA14` output high, `PA6`/`PD5` low, all key pins/pull-ups) and the stock
+  scan prologue/phase-3 setup (`PA13` output high while `PB8/PA4/PA7` are
+  analog and `PA5` is driven low), then checks Home (`PB11` low) and
+  Options/Menu (`PC7` low). If either is high it returns 0. Earlier firmware
+  only configured PB11/PC7/PA5 and left `PA1`/`PA14`/`PA13` at reset state,
+  which can make the combo miss on hardware (the emulator model did not
+  model that dependency). On success it clears `run`, records crumb `0xB0`
+  and calls `g7_request_isp(G7_ISP_REASON_COMBO=1)`.
+- **Runtime UBOOT safety net:** the app main loop also counts consecutive
+  scans with `(key1 & 0x140000) == 0x140000` (Home + Options) and after 30
+  scans (~300 ms) clears `run`, records crumb `0xB0` and calls
+  `g7_request_isp(G7_ISP_REASON_COMBO=1)`. This lets the user enter UBOOT
+  from a running firmware without needing a clean power-on, even if the
+  controller is kept alive by its battery while USB is replugged.
 - **ISP entry:** `g7_enter_isp()` is in `.volatile_ram_code`
   (`0x020013e6`, physical SRAM) because `hw_mmu_disable()` turns the flash
   mapping off and later code must still execute: `local_irq_disable`,

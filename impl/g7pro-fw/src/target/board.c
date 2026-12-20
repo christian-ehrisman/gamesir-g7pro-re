@@ -232,10 +232,10 @@ static void g7_key_phase(u8 phase)
     delay(20);
 }
 
-void g7_board_key_scan_init(void)
+static void g7_board_pins_init(void)
 {
     /* Stock board init 0x1e0beaa..0x1e0c0b8.  All pins are configured to
-     * match stock final state; PA5 is owned by the PLED driver and is
+     * match stock final state; PA5 is owned by the PLED/scan path and is
      * reconfigured per scan phase.  PA14 output high is included because
      * stock keeps it high from board init and the live face-button pins
      * (PA15/PR0/PB2/PB1) were stuck high without the rest of this setup. */
@@ -258,20 +258,25 @@ void g7_board_key_scan_init(void)
     pin_input_pu(g7_porta, G7_BIT(15));  /* PA15 */
     pin_input_pu(g7_portb, G7_BIT(1));   /* PB1 */
     pin_input_pu(g7_portb, G7_BIT(2));   /* PB2 */
-    p33_pr_init(0u);                     /* PR0 */
     pin_input_pu(g7_portb, G7_BIT(11));  /* PB11 */
     pin_input_pu(g7_portc, G7_BIT(1));   /* PC1 */
     pin_input_pu(g7_portc, G7_BIT(2));   /* PC2 */
     pin_input_pd(g7_porta, G7_BIT(11));  /* PA11 */
     pin_input_pd(g7_porta, G7_BIT(2));   /* PA2 */
     pin_input_pu(g7_portc, G7_BIT(0));   /* PC0 */
-    p33_pr_init(1u);                     /* PR1 */
     pin_input_pu(g7_portb, G7_BIT(9));   /* PB9 */
     pin_input_pu(g7_portc, G7_BIT(7));   /* PC7 */
     pin_input_nopull(g7_portb, G7_BIT(8));  /* PB8 */
     pin_input_nopull(g7_porta, G7_BIT(4));  /* PA4 */
     pin_input_nopull(g7_porta, G7_BIT(7));  /* PA7 */
     pin_input_nopull(g7_porta, G7_BIT(13)); /* PA13 */
+}
+
+void g7_board_key_scan_init(void)
+{
+    g7_board_pins_init();
+    p33_pr_init(0u); /* PR0 */
+    p33_pr_init(1u); /* PR1 */
 }
 
 void g7_board_key_scan(uint32_t *key1, uint32_t *key2)
@@ -388,25 +393,31 @@ void g7_board_key_scan(uint32_t *key1, uint32_t *key2)
 int g7_board_isp_combo(void)
 {
     /* Stock UBOOT combo (0x1e0c190..0x1e0c1ee): key1 & (Home|Options) both
-     * active. Home is PB11 low through its pull-up; Options is PC7 low only
-     * when the PA5 scan row is driven low. Keep the other scan rows high-Z
-     * and settle the pull-ups before sampling. */
-    pin_input_pu(g7_portb, G7_BIT(11));
+     * active.  This runs before the normal board/key-scan init, so apply the
+     * full stock board pin state first: PA1 low and PA14 high are required
+     * for the button/EEPROM circuitry, and the stock scan prologue drives
+     * PA13 high with PB8/PA4/PA7 analog while PA5 is the phase-3 row. */
+    g7_board_pins_init();
+    pin_output_high(g7_porta, G7_BIT(13));
+    /* Stock scan enables the scanned-column pull-ups before reading PB11. */
+    pin_input_pu(g7_portc, G7_BIT(0));
+    pin_input_pu(g7_portb, G7_BIT(9));
     pin_input_pu(g7_portc, G7_BIT(7));
-    pin_input_nopull(g7_portb, G7_BIT(8));
-    pin_input_nopull(g7_porta, G7_BIT(4));
-    pin_input_nopull(g7_porta, G7_BIT(7));
-    pin_input_nopull(g7_porta, G7_BIT(13));
-    pin_output_low(g7_porta, G7_BIT(5));
-    for (volatile int i = 0; i < 2000; i++) {
+    for (volatile int i = 0; i < 4000; i++) {
     }
-    for (int n = 0; n < 3; n++) {
-        if (pin_level(g7_portb, G7_BIT(11)) ||
-            pin_level(g7_portc, G7_BIT(7))) {
-            return 0;
-        }
-        for (volatile int i = 0; i < 200; i++) {
-        }
+    if (pin_level(g7_portb, G7_BIT(11))) {
+        return 0; /* Home (PB11 low) not held */
+    }
+    /* Phase 3: PB8/PA4/PA7 high-Z analog, PA5 low, PA13 high. */
+    pin_analog(g7_portb, G7_BIT(8));
+    pin_analog(g7_porta, G7_BIT(4));
+    pin_analog(g7_porta, G7_BIT(7));
+    pin_output_low(g7_porta, G7_BIT(5));
+    pin_output_high(g7_porta, G7_BIT(13));
+    for (volatile int i = 0; i < 4000; i++) {
+    }
+    if (pin_level(g7_portc, G7_BIT(7))) {
+        return 0; /* Options/Menu (PC7 low) not held */
     }
     return 1;
 }
