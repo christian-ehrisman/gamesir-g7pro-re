@@ -156,8 +156,57 @@ This also **confirms the controller live firmware is 2.55**.
     pull-ups from GP2->GP0/D+ and GP3->GP1/D-, and leave pin 40 VBUS
     disconnected from the tapped PC VBUS (power the Pico via its own USB).
   A single-board direct plug-in updater (board as USB_KEY sender + USB host +
-  UBOOT/MSC flasher) is possible with ESP32-S3 OTG or RP2040 PIO-USB but is a
-  much larger firmware project and is not the fastest recovery route.
+  UBOOT/MSC flasher) is implemented as an adaptation of the MIT
+  `kurogedelic/FM-1-transporter` under `tools/pico-br23-flasher/` (see below).
+
+### Standalone/inline Pico BR23 updater (FM-1 adaptation, 2026-12-20)
+
+- Replaced the earlier untracked Arduino/TinyUSB-MSC draft with an adapted
+  copy of FM-1 Transporter (MIT, Copyright (c) 2026 kurogedelic) at
+  `tools/pico-br23-flasher/`; upstream license preserved in
+  `tools/pico-br23-flasher/LICENSE`.
+- Architecture: core0 native USB CDC console/data (`2E8A:000A`, CDC0 log,
+  CDC1 protocol) + on-board Pico flash store (header `0x100000`, loader area
+  `0x101000` 16 KiB, image area `0x105000` `0xFB000`); core1 USB_KEY recovery
+  on PIO0 (GP0=D+, GP1=D-) then Pico-PIO-USB host on PIO1 -> BR23 UBOOT
+  (`4C4A:2342`, INQUIRY `BR23`/`UBOOT1.00`) -> LoaderV2/raw BOT auto-flash of
+  the stored slot-B image.
+- BR23 protocol adaptation verified against `jl-uboot-tool`: raw 512-byte ROM
+  loader upload to `0x12000`/arg `0x0001` (`menglicrypt=false`, no MengLi
+  scramble before send), 256-byte LoaderV2 I/O chunks, chip key `0x4317`,
+  type `3` (SPI0 NOR), flash ID `0xcd7114`, write range only
+  `[0x86000,0xFC000)` (118 x 4 KiB sectors), erase/write/read-back verify per
+  sector, `RUN_APP`, core0 persists header DONE/FAILED via
+  `flash_safe_execute`.
+- Recovery hardening: forced rekey waits for D+ low (controller power-cycle)
+  then keys continuously; ACK requires data-line-low (`s==1`) + D+ rising;
+  timing rotations 3/30/10 us, 24 packets/mode, console lock digits `1`/`2`/`3`
+  (`a` auto, `l` help); wrong device/no mount host logic reboots rekey.
+- Review fixes applied: `sloader`/`simage` publish `core0_req_pending` only
+  after the full 4096-byte payload arrives (no RX_STORAGE race), core1 busy
+  tracking + barriers around request handoff, Pico flash writes reject
+  offsets below `0x100000`, core1 parks after auto-flash result so a
+  re-enumerating controller cannot trigger a watchdog rekey race while core0
+  marks DONE/FAILED, and storage/header-changing commands are rejected during
+  auto-flash (`ERR busy-flash`).
+- Build: `sh tools/pico-br23-flasher/build.sh` clean (local pico-sdk 2.3.1,
+  ARM GCC 16.1.0, Pico-PIO-USB 0.7.3 + bulk multi-xact patch, newlib lock
+  shim `src/newlib_lock.c` + `pico_sync`). UF2s (local/gitignored):
+  - `build/g7p_br23_flasher.uf2` 178,176 B sha256
+    `59ca226befe0b083750d88f8495f1d905a7554b1cecbfc7057f0e038c6d91bb0`
+  - `build/g7p_br23_flasher_hostonly.uf2` 171,008 B sha256
+    `dadb94884d759732de5605dd739b4fa32f9b7f18f8ac584ef6a6347ce252da93`
+- Host tool `tools/pico-br23-flasher/tools/g7p.py` (pyserial via
+  `uv run --with pyserial`): ping/PONG port discovery, default backup SHA-256
+  check `e158b1b4...bc16`, loader size/hash check, image bounds, 4096-byte
+  0xFF-padded sector uploads with CRC32, commit CRC comparison, `sflash`
+  reboot + status polling to DONE/FAILED (plus `status`, `clear`, `rekey`).
+  Stdlib protocol/header/CRC tests: `python3 -m unittest discover -s
+  tools/pico-br23-flasher/tests` 14 tests pass.
+- Docs: `tools/pico-br23-flasher/README.md`, `docs/bringup.md`,
+  `docs/safety.md`, `docs/attribution.md`.
+- Hardware validation is still pending (controller stale image is on CPC as
+  Code 43; Pico UF2 has not yet been flashed/run on the controller).
 
 ## Next steps
 

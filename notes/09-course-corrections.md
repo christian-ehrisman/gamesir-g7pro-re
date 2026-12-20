@@ -128,6 +128,13 @@ Checklist:
 - [ ] Verify backup hash `e158b1b4…bc16` before any write; never write flash
   without it. (Packer/tooling checks it; first live write at SPI `0x86000`
   used sha256-verified `g7pro-slot.bin`, chip key `0x4317`.)
+- [x] Standalone/inline Pico BR23 updater adapted from MIT FM-1 Transporter at
+  `tools/pico-br23-flasher/` (USB_KEY recovery + PIO USB host + on-board
+  loader/image store + LoaderV2 auto-flash) with host tool `tools/g7p.py`
+  (backup/loader hash guards, padded sector staging, progress polling) and
+  `docs/`. Builds clean and 14 host protocol/header/CRC tests pass
+  (`59ca226b…91bb0` UF2); hardware validation pending. Details in
+  `notes/05-hardware-update-path-and-backup.md`.
 
 ## 3. Stop `pi32emu` peripheral expansion; thin hardware vertical slice
 
