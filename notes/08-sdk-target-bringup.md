@@ -2,7 +2,12 @@
 
 Status: `impl/g7pro-fw` cross-builds with the native macOS pi32v2 clang 23.1.7
 toolchain and links clean-room startup/glue code against the prebuilt
-`fw-AC63_BT_SDK` LLVM bitcode archive (`cpu/br23/liba/{system,cpu}.a`).
+`fw-AC63_BT_SDK` LLVM bitcode archives (`cpu/br23/liba/{system,cpu,btctrler,
+btstack,update,crypto_toolbox_Osize}.a`). The real SDK HID config units
+(`apps/hid/config/*.c`) and `cpu/br23/adc_api.c` are compiled with the same
+toolchain; `make bt-link-check` proves the full `btstack_init` +
+`btctrler_task`/`hci_controller_init` stack links and fits the app slot (see
+notes/09-course-corrections.md).
 With a locally patched `pi32emu` (see below) the image boots through `_start` →
 CRT → `main`/`os_init`/`g7_setup_arch` → `task_create(app_core)` → `os_start`
 into the full interrupt-driven FreeRTOS scheduler: tick IRQ 3, deferred
@@ -18,19 +23,35 @@ every 100 scans (verified in the same emulator runs).
 ```sh
 scripts/g7.sh build          # = make -C impl/g7pro-fw fw
 scripts/g7.sh test           # host ASan/UBSan suite
+scripts/g7.sh emu-test       # build emu image + pi32emu smoke assertions
+scripts/g7.sh bt-link-check  # link full btstack/btctrler stack, check size
 cd impl/g7pro-fw && make emu-fw   # build/g7pro-emu.elf for pi32emu
 ```
 
 `fw` links:
 
-- clean-room objects: `src/target/{startup.S,crt_init.c,sdk_glue.c,sdk_wraps.c,app_main.c,board.c}`
+- clean-room objects: `src/target/{startup.S,crt_init.c,sdk_glue.c,sdk_stubs.c,sdk_wraps.c,app_main.c,board.c}`
   and the host-tested core modules `src/core/g7_*.c`
-- `cpu/br23/liba/system.a`, `cpu/br23/liba/cpu.a`, and
-  `toolchains/jl-toolchain/pi32v2/lib/clang/23/lib/pi32v2/libclang_rt.builtins.a`
+- real SDK units compiled from `fw-AC63_BT_SDK`: the 8
+  `apps/hid/config/*.c` files (`build/sdkcfg/*.o`) and
+  `cpu/br23/adc_api.c`. Config uses the defines/includes from
+  `apps/hid/board/br23/Makefile` plus
+  `toolchains/jl-toolchain-linux/pi32v2/include`; clang 23 needs
+  `-Wno-implicit-int -Wno-incompatible-pointer-types` and
+  `_ABS(x)=__builtin_abs(x)` for `adc_api.c`.
+- `cpu/br23/liba/system.a`, `cpu.a`, `btctrler.a`, `btstack.a`, `update.a`,
+  `crypto_toolbox_Osize.a`, and
+  `toolchains/jl-toolchain/pi32v2/lib/clang/23/lib/pi32v2/libclang_rt.builtins.a`.
+  **Order matters:** `btctrler.a` must precede `btstack.a` so its weak
+  `ll_generate_dh_key`/`ll_read_local_p256_public_key` in `ll_keys.c.o`
+  satisfy references before `btstack.a`'s strong `mesh_hci.c.o` is pulled in.
 - linker script `ld/br23-g7pro.ld` (section layout from SDK `cpu/br23/sdk.ld`,
   Apache-2.0), `--gc-sections --strip-debug --wrap=request_irq --wrap=xTaskCreate`.
 
-Current ELF layout:
+Current ELF layout (`pi32v2-size`: text 46,752 / data 840 / bss 30,696;
+`build/g7pro.bin` 47,592 bytes, sha256
+`5c135e4e913f47384b5a864cbefd5ae3e3b0dd742e9a30089ba6874d485bad2a`;
+`emu-fw` text 46,944 / data 840 / bss 30,696):
 
 | section | size | VMA | LMA / notes |
 |---|---:|---|---|
@@ -42,19 +63,18 @@ Current ELF layout:
 | `.mmu_tlb` | `0x1200` | `0x2c000` | `ram1`, NOLOAD |
 | heap | `0x89c0..0x2bdc0` | ~142 KiB | ends before IRQ/MaskROM area |
 
-`pi32v2-size` reports text 36468, data 720, bss 25064; `build/g7pro.bin` is
-37188 bytes, sha256
-`bbc4f2c81b7272395afa2766dea85dba2a787f2d5cebbb8706f9828ea201210a`.
+`pi32v2-size` reports text 46,752, data 840, bss 30,696; `build/g7pro.bin` is
+47,592 bytes, sha256
+`5c135e4e913f47384b5a864cbefd5ae3e3b0dd742e9a30089ba6874d485bad2a`.
+Earlier bring-up commit `c423f3e` was smaller (text 36,468, bin 37,188 B
+sha256 `bbc4f2c8…`); growth is the compiled SDK config + `adc_api` units.
 
-(`build/g7pro-emu.elf` adds `libc_shim.c` and is slightly larger:
-text 36644, data 720, bss 25064; `.irq_stack` `0x3a00..0x4248` with
-supervisor stack `0x3a10..0x4210`, `boot_info` `0x4220`, `sys_timer_sem`
-`0x42d4`. Its `.bss` starts at `0x4260`, so variables move relative to the
-flashable ELF: `xTickCount` is `0x3950`, `highCurrentTCB` `0x3958`,
-`CurrentTCB` `0x395c`, `irq_lock_cnt` `0x4260`; key-scan exports
-`g7_key1_raw=0x48e8`, `g7_key2_raw=0x48ec`, `g7_key1_changed=0x48f0`,
-`g7_key1_logical=0x48f4`, `g7_key_scan_count=0x48f8`,
-`g7_pled_state=0x48fc`.)
+(`build/g7pro-emu.elf` adds `libc_shim.c`: text 46,944, data 840, bss 30,696.
+Current key-scan exports: `g7_key1_raw=0x4c20`, `g7_key2_raw=0x4c24`,
+`g7_key1_changed=0x4c28`, `g7_key1_logical=0x4c2c`,
+`g7_key_scan_count=0x4c30`, `g7_pled_state=0x4c34`; `xTickCount=0x3a04`,
+`highCurrentTCB=0x3a0c`, `CurrentTCB=0x3a10`, `irq_lock_cnt=0x4320`,
+`g7_app_core_task=0x01e06f98`.)
 
 ## Startup / CRT / IRQ contract
 
@@ -92,8 +112,11 @@ Stock v2.55 startup (`0x1e000c0`) was used as the boot contract:
 
 ## SDK LTO glue (`src/target/sdk_glue.c`)
 
-The prebuilt archives are LLVM bitcode; `system.a`/`cpu.a` expect symbols that
-the SDK board/app framework normally supplies. Minimal clean-room definitions:
+The prebuilt archives are LLVM bitcode; `system.a`/`cpu.a`/`btctrler.a`/
+`btstack.a` expect symbols that the SDK board/app framework normally supplies.
+The real SDK config units (`build/sdkcfg/lib_*_config.o`, `log_config.o`) now
+provide config constants and log-tag symbols; `sdk_glue.c` keeps only the
+G7 Pro-specific definitions no SDK config unit supplies:
 
 - `btif_table[]`: `{102,6}`, `{110,6}`, `{0,0}` (MAC / freq offset).
 - `task_info_table[]`: `app_core` (1, 1024/128), `sys_event` (7, 256/0),
@@ -101,9 +124,12 @@ the SDK board/app framework normally supplies. Minimal clean-room definitions:
   `systimer` (7, 128/0), terminator. `task_create` looks up stack/prio here.
 - `low_power_param` ABI struct in `app_main.c` (SDK HID demo defaults;
   provisional until measured on the unit).
-- LTO config constants (`vm_max_size_config=16 KiB`, `config_asser=0`, etc.),
-  log-tag consts in `.LOG_TAG_CONST` (including `c_` tags), and hooks
+- Remaining constants not defined by apps/hid/config units
+  (`vm_max_size_config=16 KiB`, `VIRFAT_FLASH_ENABLE=0`) and hooks
   `cpu_assert_debug`, `is_pwm_led_on`, `chg_reg_get`, `eSystemConfirmStopStatus`.
+- `sdk_stubs.c`: app-level stubs `app_load_common_code`, `update_result_get`,
+  `__BT_UPDATA_JUMP`, plus weak `ble_profile_loop` (weak-undefined branch to
+  address 0 is out of range from code0; Stage 2 app loop can override).
 
 ## Verified ABI facts
 
@@ -355,15 +381,27 @@ needs live-unit confirmation.
 `sfc_resume`) is linked only into `build/g7pro-emu.elf`; flashable `g7pro.elf`
 keeps the MaskROM stubs via `PROVIDE()` in the linker script.
 
+Automated smoke (recommended):
+
 ```sh
-./cache/pi32emu-src/target/release/pi32emu impl/g7pro-fw/build/g7pro-emu.elf \
-    --steps 300000 --grow --regs \
-    --mem 0x3950:0x20 --mem 0x42d4:0x30 --mem 0x4260:0x10 \
-    --mem 0x20f000:0x1c0 --mem 0x1e5000:0x20 --mem 0x1e5200:0x10
+scripts/g7.sh emu-test     # or: make -C impl/g7pro-fw emu-test
 ```
 
-The `--mem` addresses above are for `build/g7pro-emu.elf`; the flashable ELF
-moves `xTickCount`/TCB pointers to `0x3910..0x391c`.
+`tools/emu_smoke.py` reads symbol addresses with `pi32v2-nm`, runs patched
+`cache/pi32emu-src/target/release/pi32emu` at 1M steps with
+`--key1 0x717fcfff --key2 0x3`, and asserts: exit 0/no trap, `irqs > 0`,
+`xTickCount >= 100`, raw key words match injection, scan count > 0, debounced
+logical mask non-zero, PLED heartbeat matches `scans // 100` parity. Latest
+run: `ticks=849, irqs=941, scans=257, logical=0xc00fffff, PLED=1`.
+
+Manual run (addresses are resolved from the current ELF, see fields above):
+
+```sh
+./cache/pi32emu-src/target/release/pi32emu impl/g7pro-fw/build/g7pro-emu.elf \
+    --steps 1000000 --grow --regs --key1 0x717FCFFF --key2 0x3 \
+    --mem 0x3a04:0x10 --mem 0x4c20:0x18 --mem 0x1e5000:0x20 \
+    --mem 0x1e5200:0x10 --mem 0x1e3e00:0x10
+```
 
 Observed clean runs after board bring-up (no traps):
 

@@ -14,6 +14,8 @@ Usage: scripts/g7.sh <command> [args]
   setup                 Install/verify toolchain, compiler, SDK, refs (idempotent)
   status                Print toolchain paths, versions and backup check
   test                  Run host unit tests (ASan/UBSan)
+  emu-test              Build emu image and run pi32emu smoke assertions
+  bt-link-check         Link-check full btstack+btctrler stack against app slot
   build                 Cross-build impl/g7pro-fw (ELF + raw bin)
   clean                 Clean impl/g7pro-fw build output
   disasm [file]         pi32d stats + pi32fw info on raw firmware (default: stock app.bin)
@@ -54,6 +56,12 @@ case "$cmd" in
         ;;
     test)
         make -C "$ROOT/impl/g7pro-fw" test
+        ;;
+    emu-test)
+        make -C "$ROOT/impl/g7pro-fw" emu-test
+        ;;
+    bt-link-check)
+        make -C "$ROOT/impl/g7pro-fw" bt-link-check
         ;;
     build)
         make -C "$ROOT/impl/g7pro-fw" fw

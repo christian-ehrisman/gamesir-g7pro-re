@@ -1,0 +1,160 @@
+# 09 — Course corrections: high-leverage pivot checklist
+
+Source: user critique after the stock RE / SDK bring-up phase. The five
+corrections below are tracked in the suggested pivot order. Checkboxes reflect
+the repo state at the last commit; update them as work lands.
+
+## Pivot order
+
+- [x] **1. Prove `btstack.a` + `btctrler.a` link with macOS `pi32v2-clang`
+  23.1.7** (or decide to fall back to the JieLi Linux toolchain).
+- [x] **2. Stop investing in `pi32emu` peripheral models** after the key-scan
+  commit; automate the existing smoke test instead.
+- [ ] **3. Build and verify the flash packer offline** before any hardware
+  write (`mkimage.py` adaptation, stock extract → rebuild byte-identical).
+- [ ] **4. First hardware flash = safety nets + USB CDC log + raw button/EEPROM
+  dump** (Stage-1 smoke image). Needs user physical action.
+- [ ] **5. BT Classic composite HID** (keyboard/mouse/consumer/gamepad), then
+  the reusable drivers (`hjc_stick`, `hall_trigger`) and the stateful QMK engine.
+
+---
+
+## 1. Reuse `c2-open-firmware` / real SDK build + headers
+
+**Status: link decision resolved (done).** No need to switch to the JieLi
+clang 4.0.1 Linux toolchain or a VM/Docker build.
+
+What was done:
+
+- Compile the real SDK `apps/hid/config/*.c` units (8 files) with clang 23
+  using the defines/includes from `apps/hid/board/br23/Makefile` plus the
+  Linux toolchain's `pi32v2/include` libc headers. These provide the exact HID
+  demo config constants (`config_btctler_modules`, etc.) and log tags instead
+  of hand-copied values.
+- Compile SDK `cpu/br23/adc_api.c` as the one non-config source unit the
+  prebuilt libraries expect from the app (`adc_sample`,
+  `adc_value_to_voltage` referenced by `btctrler` `analog.c`). It needs the
+  compatibility define `_ABS(x)=__builtin_abs(x)` under clang 23.
+- Link the real prebuilt LLVM bitcode archives natively with
+  `pi32v2-ld.lld`: `system.a`, `cpu.a`, `btctrler.a`, `btstack.a`,
+  `update.a`, `crypto_toolbox_Osize.a` + `libclang_rt.builtins.a`.
+
+Link-order / glue findings:
+
+- **`btctrler.a` must come before `btstack.a`.** `btctrler.a(ll_keys.c.o)`
+  has weak definitions of `ll_generate_dh_key` and
+  `ll_read_local_p256_public_key`; `btstack.a(mesh_hci.c.o)` has strong
+  definitions. With `btstack.a` first, the archive group scan pulls
+  `mesh_hci.o`, dragging in mesh code and undefined mesh log tags /
+  `sys_memcpy_swap`. With `btctrler.a` first the weak keys resolve and
+  `mesh_hci.o` is never extracted (0 references in the map).
+- `btstack.a(btstack_task.c.o)` has a weak undefined hook `ble_profile_loop`;
+  with no definition its address becomes 0, which is out of `LONG_JUMP_23M2`
+  range from code0. `sdk_stubs.c` supplies a weak empty definition (Stage 2
+  app profile loop can override it).
+- `le_controller_init` is not called by the HID app; forcing it with
+  `-u le_controller_init` pulls `hci_ll_cmds.c.o`/`vendor_manager.c.o` and an
+  unresolved `hci_add_cmd_handler` (not defined anywhere in the SDK source or
+  libs). `btstack_init` is the correct app entry root.
+
+`make -C impl/g7pro-fw bt-link-check` result (1M steps not relevant; link
+only):
+
+| ELF | text | data | bss | app-slot limit |
+|---|---:|---:|---:|---:|
+| `build/g7pro-bt.elf` (full `btstack_init`) | 162,512 | 2,628 | 32,552 | `0x5FA04` = 391,684 |
+
+Key symbols present: `btstack_init=0x01e138ba`, `btctrler_task=0x01e00fe4`,
+`hci_controller_init=0x01e02078`, `btstack_task_init=0x01e135e2`,
+`btstack_task=0x01e1395c`, `btstack_code=0x01e13148..0x01e1b3cc`. Full BT
+stack fits the stock app slot with ~229 KiB spare.
+
+Remaining (lower priority): make G7 Pro a `c2-open-firmware` board target or
+keep the current clean-room Makefile glue; switch remaining hand-declared SDK
+externs/structs in `app_main.c`/`board.c` to real SDK headers as drivers are
+ported; borrow Apache-2.0 c2 drivers/patterns where useful (`hjc_stick.c`,
+`hall_trigger.c`, `jl_iic.c`, `qmi8658.c`, `eeprom24.c`, `ws2812_spi.c`,
+`erm_rumble.c`, `gp_bt.c`, `gp_usb.c`, `gp_log.h`, `patch_sdk.py`).
+
+## 2. Flash safety before the first hardware write
+
+**Status: not implemented yet — required before any write.**
+
+Facts already confirmed:
+
+- The UBOOT entry combo is in stock `app.bin` at `0x1e0c190..0x1e0c1ee`, not
+  MaskROM: loop ≤ 50 checks `b[0x146]==6 && b[0x158]!=1`,
+  `(key1 & 0x140000)==0x140000` (`G7_KEY1_OPTIONS|G7_KEY1_HOME`, key1 bits 20+18)
+  and `0x1e05fe0()!=0`, logs `"user enter usb updata mode\n"` (`0x1e2a763`),
+  then `0x1e09286`/`0x1e52b20` hang.
+- Stock app slot B starts at flash `0x86020`; area SFC key `0x4317`,
+  base = area start.
+- c2 reference patterns: `boards/c2/board_c2.c` (early UBOOT combo +
+  `c2_enter_isp`), `boards/dongle/board_dongle.c` + `patch_sdk.py`
+  (`.dg_noinit`, `dg_guard_boot`, breadcrumb).
+
+Checklist:
+
+- [ ] Earliest-possible combo check → `nvram_set_boot_state(2)` + soft reset,
+  right after `port_init()` and before clocks/RTOS.
+- [ ] Crash-loop guard in `.noinit` RAM: magic-tagged counter at the start of
+  `setup_arch()`, cleared once the app is alive ~3 s; ≥3 failed boots → UBOOT.
+- [ ] USB CDC `boot` command (via `gp_log`-style CDC interface).
+- [ ] Dump the 24C64 I²C EEPROM (stock reads `0x1840`) before any I²C writes.
+- [ ] Keep the RP2040/Arduino USB_KEY recovery sketch handy/outside git.
+- [ ] Verify backup hash `e158b1b4…bc16` before any write; never write flash
+  without it.
+
+## 3. Stop `pi32emu` peripheral expansion; thin hardware vertical slice
+
+**Status: emulator expansion paused, smoke test automated; packer next.**
+
+- [x] `make -C impl/g7pro-fw emu-test` (tool: `impl/g7pro-fw/tools/emu_smoke.py`)
+  builds `g7pro-emu.elf`, runs the patched `pi32emu`, and asserts exit 0
+  (no trap), `irqs > 0`, `xTickCount >= 100`, raw key1/key2 match injected
+  words, scan count > 0, debounced logical mask non-zero, and PLED heartbeat
+  phase. Current 1M-step run: `ticks=849, irqs=941, scans=257,
+  logical=0xc00fffff, PLED=1`.
+- [ ] Offline packer: adapt `third_party/c2-open-firmware/firmware/mkimage.py`
+  + `fw-re/jl.py` for G7 Pro. Candidate layout: app-slot-only replacement of
+  active slot B at absolute `0x86020`, chip key `0x4317`, SFC area base = area
+  start, preserving triple JLFS header/entries/uboot/isd, `dir_head2`,
+  VM/PRCT/BTIF/key_mac and the stock tone block at `0xe5e68`.
+  Verification required before hardware: decode stock slot B → rebuild →
+  byte-identical; then pack current `build/g7pro.bin` and validate area/app
+  CRCs and decrypt round-trip against the backup.
+- [ ] Stage-1 hardware smoke image: safety nets (§2) + PA5 PLED + USB CDC debug
+  log + raw GPIO/P33 button printout (confirm pins/polarities/key2/extra
+  paddles, dump EEPROM).
+- [ ] Stage-2: Bluetooth Classic Composite HID (buttons → keyboard + mouse +
+  consumer + gamepad) on Windows/macOS/iOS before rumble/RGB/IMU/Hall curves;
+  then bolt on `hjc_stick`, `hall_trigger`, QMK engine.
+
+## 4. Stop stock-parity drift; focus QMK + Windows/macOS/iOS
+
+**Status: not started (still stateless single-layer input).**
+
+- [ ] Stateful, time-stamped (`tick_ms` + press/release events) pure-C
+  host-tested QMK engine: `MO`/`TG`/`LT` layers, tap-hold (`MT`/`LT` with
+  tapping term), multi-button combos, timed macros, one-shot mods,
+  stick/gyro→mouse velocity integration. `g7_map_input` is currently
+  stateless/single-layer (`G7_TARGET_LAYER` unimplemented).
+- [ ] Unify BT HID Report IDs for every top-level collection in one SDP
+  descriptor: gamepad `0x01`, consumer `0x02`, keyboard `0x03`, mouse `0x09`
+  (stock composite uses `0x03/0x02/0x09` while `g7_hid_desc_gamepad` has no
+  Report ID).
+- [ ] OS identity quirks: macOS Keyboard Setup Assistant; iOS ignores generic
+  non-MFi gamepads — plan recognized DS4/Switch/Xbox BT identity with
+  per-mode MACs/bonds, or BLE HOGP via SDK `ble_hogp.c`.
+- [ ] Driver-free WebHID/WebSerial config page (like
+  `c2-open-firmware/tools/c2cfg.html`).
+
+## 5. Workflow / tooling tighten-ups
+
+- [x] Automated `make emu-test` assertions (see §3).
+- [x] `bt-link-check` target proves real SDK BT stack link/size.
+- [ ] Stop hand-declared SDK externs/structs; include real SDK headers
+  (`include_lib/...`) as the target code grows (note verified ABI facts in
+  `notes/08-sdk-target-bringup.md` where SDK headers are inconsistent).
+- [ ] Keep the stock dongle as fallback via a c2 `boards/dongle` firmware
+  bridge.

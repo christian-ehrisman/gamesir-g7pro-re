@@ -41,6 +41,8 @@ If `scripts/setup-env.sh` reports missing modules or the VM isn't built, run
 | Task | Command |
 |---|---|
 | Host unit tests (ASan/UBSan) | `scripts/g7.sh test` |
+| Emulator smoke assertions | `scripts/g7.sh emu-test` (= `make -C impl/g7pro-fw emu-test`, uses patched `cache/pi32emu-src/target/release/pi32emu`) |
+| Full BT stack link check | `scripts/g7.sh bt-link-check` (= `make -C impl/g7pro-fw bt-link-check`) |
 | Cross-build ELF + raw bin | `scripts/g7.sh build` |
 | Disassemble/stats raw firmware | `scripts/g7.sh disasm [file]` |
 | Run pi32v2 emulator | `scripts/g7.sh emu impl/g7pro-fw/build/g7pro.elf --steps 100 --regs` |

@@ -8,6 +8,8 @@
 ROOT           ?= ../..
 PI32_DIR       ?= $(ROOT)/toolchains/pi32v2
 TOOLCHAIN_BIN  ?= $(ROOT)/toolchains/jl-toolchain/pi32v2/bin
+JL_LINUX_DIR   ?= $(ROOT)/toolchains/jl-toolchain-linux
+JL_LINUX_INC   ?= $(JL_LINUX_DIR)/pi32v2/include
 SDK_DIR        ?= $(ROOT)/third_party/fw-AC63_BT_SDK
 SDK_LIB_DIR    ?= $(SDK_DIR)/cpu/br23/liba
 BUILTINS_A     ?= $(TOOLCHAIN_BIN)/../lib/clang/23/lib/pi32v2/libclang_rt.builtins.a
@@ -23,7 +25,7 @@ BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/g7pro
 
 CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
-              src/target/sdk_glue.c src/target/sdk_wraps.c \
+              src/target/sdk_glue.c src/target/sdk_stubs.c src/target/sdk_wraps.c \
               src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c \
               src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c
 CROSS_ASM  := src/target/startup.S
@@ -31,24 +33,103 @@ CROSS_OBJS := $(patsubst src/%.S,$(BUILD_DIR)/%.o,$(CROSS_ASM)) \
               $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CROSS_SRCS))
 EMU_OBJS   := $(CROSS_OBJS) $(BUILD_DIR)/target/libc_shim.o
 
+# Real SDK configuration/board units from fw-AC63_BT_SDK/apps/hid (Apache-2.0).
+# Compiling these instead of hand-copying constants means the prebuilt SDK
+# archives see the exact board config of the HID demo app (BT stack/controller
+# enables, log tags, driver/update settings).  The defines/includes are the
+# ones the SDK's apps/hid/board/br23/Makefile computes; the JieLi Linux
+# toolchain's pi32v2/include supplies the libc headers clang 23 does not ship.
+SDK_CONFIG_DIR   := $(SDK_DIR)/apps/hid/config
+SDK_CONFIG_NAMES := lib_btctrler_config lib_btstack_config lib_driver_config \
+                    lib_media_config lib_profile_config lib_system_config \
+                    lib_update_config log_config
+SDK_CONFIG_OBJS  := $(patsubst %,$(BUILD_DIR)/sdkcfg/%.o,$(SDK_CONFIG_NAMES))
+
+# Non-config SDK source units from apps/hid/board/br23/Makefile that the
+# prebuilt btctrler/btstack archives expect the application to compile.
+SDK_UNIT_OBJS    := $(BUILD_DIR)/sdkcfg/adc_api.o
+
+SDK_INCLUDE_DIRS := \
+    include_lib include_lib/driver include_lib/driver/device \
+    include_lib/driver/cpu/br23 include_lib/system include_lib/system/generic \
+    include_lib/system/device include_lib/system/fs include_lib/system/ui \
+    include_lib/system/math/cpu/br23 include_lib/btctrler \
+    include_lib/btctrler/port/br23 include_lib/update include_lib/agreement \
+    include_lib/btstack/third_party/common include_lib/btstack/third_party/rcsp \
+    include_lib/media/media_develop include_lib/media/media_develop/media \
+    include_lib/media/media_develop/media/cpu/br23 \
+    include_lib/media/media_develop/media/cpu/br23/asm \
+    apps/hid/include apps/hid/board/br23 apps/common apps/common/include \
+    apps/common/third_party_profile/jieli \
+    apps/common/third_party_profile/jieli/JL_rcsp \
+    apps/common/third_party_profile/jieli/JL_rcsp/rcsp_updata \
+    apps/common/third_party_profile/jieli/JL_rcsp/bt_trans_data \
+    apps/common/third_party_profile/jieli/gatt_common \
+    apps/common/third_party_profile/jieli/online_db \
+    apps/common/third_party_profile/jieli/trans_data_demo \
+    apps/common/third_party_profile/common apps/common/device \
+    apps/common/device/usb include_lib/ai_stack/JL_rcsp include_lib/btstack \
+    cpu/br23 include_lib/system/ex_mcu apps/common/code_switch/include \
+    apps/common/device/optical_mouse_sensor/include \
+    apps/common/device/touch_pad apps/common/audio cpu/br23/audio_dec \
+    cpu/br23/audio_enc apps/common/device/usb/device \
+    apps/common/device/usb/host
+SDK_INCLUDES := $(addprefix -I$(SDK_DIR)/,$(SDK_INCLUDE_DIRS)) -I$(JL_LINUX_INC)
+
+SDK_DEFINES := -DSUPPORT_MS_EXTENSIONS -DCONFIG_RELEASE_ENABLE -DCONFIG_CPU_BR23 \
+    -DCONFIG_EQ_SUPPORT_ASYNC -DCONFIG_MIXER_CYCLIC -DCONFIG_FREE_RTOS_ENABLE \
+    -DCONFIG_DNS_ENABLE -DCONFIG_MMU_ENABLE -DCONFIG_SBC_CODEC_HW \
+    -DCONFIG_MSBC_CODEC_HW -DCONFIG_AEC_M=640 -DCONFIG_AUDIO_ONCHIP \
+    -DCONFIG_MEDIA_DEVELOP_ENABLE -D__GCC_PI32V2__ -DCONFIG_NEW_ECC_ENABLE \
+    -DEVENT_HANDLER_NUM_CONFIG=2 -DEVENT_TOUCH_ENABLE_CONFIG=0 \
+    -DEVENT_POOL_SIZE_CONFIG=256 -DCONFIG_EVENT_KEY_MAP_ENABLE=0 \
+    -DTIMER_POOL_NUM_CONFIG=10 -DAPP_ASYNC_POOL_NUM_CONFIG=0 \
+    -DSDK_VERSION_CFG_DEFINE=0x240001 -DSDK_VERSION_DATE_DEFINE=20241231 \
+    -DVFS_ENABLE=1 -DUSE_SDFILE_NEW=1 -DVFS_FILE_POOL_NUM_CONFIG=0 \
+    -DSDFILE_VERSION=0x020000 -DVM_MAX_SIZE_CONFIG=16*1024 \
+    -DVM_ITEM_MAX_NUM=256 -DCONFIG_TWS_ENABLE -DCONFIG_HID_CASE_ENABLE \
+    -DCONFIG_TRANSFER_ENABLE -DCONFIG_LITE_AEC_ENABLE=0 -DCONFIG_LITE_AUDIO \
+    -DCONFIG_LMP_RESET_ENABLE -DCONFIG_LMP_REFRESH_ENCRYPTION_KEY_ENABLE \
+    -DCONFIG_LINK_DISTURB_SCAN_ENABLE=0 -DCONFIG_BTCTRLER_TASK_DEL_ENABLE \
+    -DCONFIG_UPDATA_ENABLE -DCONFIG_OTA_UPDATA_ENABLE -DCONFIG_ITEM_FORMAT_VM \
+    -DTCFG_APP_BT_EN=1 -DUSB_PC_NO_APP_MODE -D__SHELL__
+
 CORE_HEADERS := include/g7_input.h include/g7_hal.h include/g7_board.h \
                 include/g7_keys.h include/g7_hid.h include/g7_trigger.h \
                 include/g7_action.h include/g7_store.h
 
 CFLAGS_PI32 := -target pi32v2 -mcpu=r3 -Os -flto -ffunction-sections -fdata-sections \
                -fno-builtin -fno-stack-protector -Wall -Wextra -Iinclude
+CFLAGS_SDK_CONFIG := -target pi32v2 -mcpu=r3 -Oz -flto -ffunction-sections \
+                    -fdata-sections -fno-builtin -fno-stack-protector -w \
+                    -Wno-implicit-int -Wno-incompatible-pointer-types \
+                    '-D_ABS(x)=__builtin_abs(x)' \
+                    $(SDK_DEFINES) $(SDK_INCLUDES)
 LDFLAGS_PI32 := -T ld/br23-g7pro.ld --gc-sections --strip-debug -Map=$(TARGET).map \
                 --wrap=request_irq --wrap=xTaskCreate
 
+# btctrler.a MUST come before btstack.a: btctrler's ll_keys.o has weak
+# definitions of ll_generate_dh_key/ll_read_local_p256_public_key, and lld
+# would otherwise pull btstack's mesh_hci.o strongly (bringing mesh log tags
+# and mesh code the HID app does not include).
 SDK_LIBS := $(SDK_LIB_DIR)/system.a \
             $(SDK_LIB_DIR)/cpu.a \
+            $(SDK_LIB_DIR)/btctrler.a \
+            $(SDK_LIB_DIR)/btstack.a \
+            $(SDK_LIB_DIR)/update.a \
+            $(SDK_LIB_DIR)/crypto_toolbox_Osize.a \
             $(BUILTINS_A)
 
 HOST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror \
                -fsanitize=address,undefined -fno-sanitize-recover=all -Iinclude
 
+# Patched pi32emu with BR23 IRQ/tick/SWI/P33+GPIO key model
+# (probes/pi32emu-br23-irq.patch, built in cache/pi32emu-src).
+PI32EMU ?= $(ROOT)/cache/pi32emu-src/target/release/pi32emu
+PYTHON  ?= python3
+
 .DEFAULT_GOAL := all
-.PHONY: all test fw emu-fw info disasm clean
+.PHONY: all test fw emu-fw emu-test bt-link-check info disasm clean
 
 all: fw test
 
@@ -58,13 +139,25 @@ fw: $(TARGET).elf $(TARGET).bin
 # need the MaskROM helper page at 0x021127a4 (not mapped by the emulator).
 emu-fw: $(BUILD_DIR)/g7pro-emu.elf
 
-$(BUILD_DIR)/g7pro-emu.elf: $(EMU_OBJS) ld/br23-g7pro.ld
-	$(LD_PI32) $(LDFLAGS_PI32) -Map=$(BUILD_DIR)/g7pro-emu.map $(EMU_OBJS) \
+emu-test: $(BUILD_DIR)/g7pro-emu.elf
+	$(PYTHON) tools/emu_smoke.py --nm $(TOOLCHAIN_BIN)/pi32v2-nm \
+		$(BUILD_DIR)/g7pro-emu.elf $(PI32EMU)
+
+$(BUILD_DIR)/g7pro-emu.elf: $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.ld
+	$(LD_PI32) $(LDFLAGS_PI32) -Map=$(BUILD_DIR)/g7pro-emu.map $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/sdkcfg/%.o: $(SDK_CONFIG_DIR)/%.c $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
+
+$(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/%.S | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
@@ -74,13 +167,24 @@ $(BUILD_DIR)/%.o: src/%.c $(CORE_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_PI32) -c $< -o $@
 
-$(TARGET).elf: $(CROSS_OBJS) ld/br23-g7pro.ld
-	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) \
+$(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.ld
+	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
 
 $(TARGET).bin: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
+
+# Prove the full Bluetooth controller + host stack links and fits in the
+# app slot (not entered yet; Stage 2 will call btstack_init from app_main).
+bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.ld
+	@mkdir -p $(BUILD_DIR)
+	$(LD_PI32) $(LDFLAGS_PI32) -u btstack_init \
+		-Map=$(BUILD_DIR)/g7pro-bt.map $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) \
+		--start-group $(SDK_LIBS) --end-group -o $(BUILD_DIR)/g7pro-bt.elf
+	$(SIZE) $(BUILD_DIR)/g7pro-bt.elf
+	$(TOOLCHAIN_BIN)/pi32v2-nm -g --defined-only $(BUILD_DIR)/g7pro-bt.elf | \
+		grep -E ' (btstack_init|btctrler_task_init|bredr_controller_init|le_controller_init)$$'
 
 test: | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_input.c src/core/g7_input.c -o $(BUILD_DIR)/test_input

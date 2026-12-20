@@ -87,6 +87,12 @@ SECTIONS {
     BTCTLER_CL_CODE_SIZE = ABSOLUTE(. - BTCTLER_CL_CODE_START);
     . = ALIGN(4);
     *(.classic_tws_const) *(.classic_tws_code) *(.classic_tws_code.esco)
+    *(.tws_media_sync_code) *(.tws_media_sync_const)
+    *(.tws_data_forward_code) *(.tws_data_forward_const)
+    . = ALIGN(4);
+    tws_func_stub_begin = .;
+    KEEP(*(.tws_func_stub))
+    tws_func_stub_end = .;
     *(.lmp_irq_code) *(.link_bulk_code) *(.frame_irq_code)
     . = ALIGN(4);
     *(.link_task_const) *(.link_task_code)
