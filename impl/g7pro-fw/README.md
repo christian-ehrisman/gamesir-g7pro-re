@@ -1,41 +1,48 @@
-# GameSir G7 Pro custom firmware (skeleton)
+# GameSir G7 Pro custom firmware
 
 Goal: on-device AC695X/BR23 firmware giving keyboard + mouse + gamepad HID
 over Bluetooth and parity on wired/dongle, including a QMK-like
 layers/remap/macro engine, flashable through the stock boot chain.
 
-This directory is the initial build/test skeleton; drivers and the board
-map get filled in from stock 2.55 disassembly (`notes/02-*`).
+This directory now cross-builds a clean-room firmware image against the
+prebuilt JieLi BR23 SDK runtime (Apache-2.0 `fw-AC63_BT_SDK` LLVM bitcode
+archives) with the native macOS pi32v2 clang 23 toolchain. The boot path
+reaches the SDK RTOS scheduler; board drivers are added incrementally from
+the recovered stock v2.55 map (`notes/07-stock-firmware-re-map.md` §4 and
+`notes/08-sdk-target-bringup.md`).
 
 ## Layout
 
 ```
-Makefile                 host tests + pi32v2 cross-build
-ld/br23-g7pro.ld         minimal BR23 XIP linker script (expand for full SDK)
-src/startup.S            XIP entry at 0x01E000C0
-src/main.c               bring-up skeleton
-src/hal_stub.c           placeholder target HAL
-src/core/g7_input.c      profile/remap + HID output mapping (host-testable)
-src/core/g7_keys.c       key scan mapping, hat table, debounce tracker
-src/core/g7_hid.c        stock HID descriptors + gamepad/keyboard/consumer/mouse reports
-src/core/g7_trigger.c    hall-trigger transform, 8-sample filter, curve/remap pipeline
-src/core/g7_action.c     stock remap action-byte decoder -> HID bindings
-src/core/g7_store.c      VM TLV records, CRCs, flash layout/preserve map
-include/g7_board.h       recovered pin/channel map (motors, RGB SPI1, UART2, I2C, ADC)
-include/g7_input.h       logical inputs, bindings, output report struct
-include/g7_keys.h        key1/key2 electrical map, logical IDs, debounce state
-include/g7_hid.h         HID descriptor/report sizes and encoders
-include/g7_trigger.h     trigger config offsets, filter state, curve API
-include/g7_action.h      stock action-byte decode tables and binding mapping
-include/g7_store.h       VM/syscfg record format, flash offsets, CRCs
-include/g7_hal.h         HAL boundary (time/input/store/log)
-tests/test_input.c       host unit tests (ASan/UBSan)
-tests/test_board.c       board-map constant checks
-tests/test_keys.c        key mapping / debounce tests
-tests/test_hid.c         HID descriptor/report tests
-tests/test_trigger.c     trigger transform/filter/curve tests
-tests/test_action.c      remap action decode + end-to-end binding tests
-tests/test_store.c       VM record/store + CRC + flash-preserve tests
+Makefile                     host tests + SDK-backed pi32v2 cross-build
+ld/br23-g7pro.ld             full BR23 SDK section layout for G7 Pro
+src/target/startup.S         XIP entry at 0x01E000C0 (stock boot contract)
+src/target/crt_init.c        .ram_code/.data copy, .bss clear, boot_info_init
+src/target/app_main.c        main, inlined SDK setup, app_core task, power param
+src/target/sdk_glue.c        LTO constants, log tags, btif/task tables, hooks
+src/target/sdk_wraps.c       --wrap shims: strip .ram_code alias on stored ptrs
+src/target/libc_shim.c       freestanding libc for pi32emu smoke builds only
+src/core/g7_input.c          profile/remap + HID output mapping (host-testable)
+src/core/g7_keys.c           key scan mapping, hat table, debounce tracker
+src/core/g7_hid.c            stock HID descriptors + gamepad/keyboard/consumer/mouse reports
+src/core/g7_trigger.c        hall-trigger transform, 8-sample filter, curve/remap pipeline
+src/core/g7_action.c         stock remap action-byte decoder -> HID bindings
+src/core/g7_store.c          VM TLV records, CRCs, flash layout/preserve map
+include/g7_board.h           recovered pin/channel map (motors, RGB SPI1, UART2, I2C, ADC)
+include/g7_input.h           logical inputs, bindings, output report struct
+include/g7_keys.h            key1/key2 electrical map, logical IDs, debounce state
+include/g7_hid.h             HID descriptor/report sizes and encoders
+include/g7_trigger.h         trigger config offsets, filter state, curve API
+include/g7_action.h          stock action-byte decode tables and binding mapping
+include/g7_store.h           VM/syscfg record format, flash offsets, CRCs
+include/g7_hal.h             HAL boundary (time/input/store/log)
+tests/test_input.c           host unit tests (ASan/UBSan)
+tests/test_board.c           board-map constant checks
+tests/test_keys.c            key mapping / debounce tests
+tests/test_hid.c             HID descriptor/report tests
+tests/test_trigger.c         trigger transform/filter/curve tests
+tests/test_action.c          remap action decode + end-to-end binding tests
+tests/test_store.c           VM record/store + CRC + flash-preserve tests
 ```
 
 ## Host tests (fast, no hardware)
@@ -49,7 +56,7 @@ Tests compile the hardware-independent core with the Mac compiler and
 sanitizers. New logic (HID descriptors/reports, QMK-like layers/macros,
 configuration protocol, storage records) should be testable here first.
 
-## Cross-build (pi32v2)
+## Cross-build (pi32v2 + SDK RTOS)
 
 One-time environment setup from the repo root:
 
@@ -62,23 +69,45 @@ Then:
 
 ```sh
 cd impl/g7pro-fw
-make fw                     # build/g7pro.elf + build/g7pro.bin
+make fw                     # build/g7pro.elf + build/g7pro.bin (flashable image)
+make emu-fw                 # build/g7pro-emu.elf (adds libc_shim for pi32emu)
 make disasm                 # ELF headers + disassembly
 ```
+
+`make fw` links our objects with `system.a`, `cpu.a`,
+`libclang_rt.builtins.a`, uses `ld/br23-g7pro.ld`, and wraps
+`request_irq`/`xTaskCreate` so `.ram_code` pointers are stored as physical
+SRAM addresses (`0x02xxxxxx → 0x00xxxxxx`).
 
 `pi32d`/`pi32emu`/`pi32fw` and JieLi's `pi32v2-clang`/`ld.lld`/`objcopy` are
 on PATH after sourcing `scripts/env.sh`.
 
+## Current milestone status
+
+- [x] Host-testable core: keys, HID, triggers, remap actions, VM store.
+- [x] Full SDK section linker script + LTO link of SDK RTOS (`system.a`,
+  `cpu.a`, builtins) with clean-room glue; `main` boots through
+  `os_init`/setup/sys_timer/task_create/os_start.
+- [x] Disassembly confirms `task_create(g7_app_core_task, "app_core")` and
+  wrapped `request_irq`/`xTaskCreate`; no flash/VM/BTIF writes on this path.
+- [ ] Board bring-up: confirm pins against stock, add PA5 PLED heartbeat and
+  optional debug UART/log ring (no flash writes).
+- [ ] SDK-backed drivers: buttons, sticks (UART2 hjc723), Hall triggers (ADC),
+  IMU (I²C), rumble (MCPWM), LEDs (SPI1 RGB + PA5 PLED).
+- [ ] Flash store integration preserving VM/BTIF/key_mac; USB composite HID;
+  Bluetooth Classic HID composite (gamepad/keyboard/mouse/consumer).
+- [ ] Package raw flash image / `.ufw` for the G7 Pro v2.55 layout and flash
+  via `impl/flash-vm` (on-demand Alpine VM) after backup verification.
+
 ## Next milestones
 
-1. Port stock 2.55 board init from the recovered pin/channel map
-   (`include/g7_board.h`, `notes/07-stock-firmware-re-map.md` §4.1/§4.1.1);
-   validate each line on hardware before enabling a driver.
-2. Replace `src/hal_stub.c` with SDK-backed drivers: buttons, sticks (UART2
-   hjc723), Hall triggers (ADC slots), IMU (I²C), rumble (MCPWM), LEDs (SPI1
-   RGB + PA5 PLED), flash store, USB, Bluetooth Classic HID.
-3. Expand `ld/br23-g7pro.ld` with full SDK sections (BT controller/stack,
-   ram_code, VM/BTIF) and integrate the SDK's prebuilt LLVM bitcode archives
-   via LTO, as validated by the chitu-pro2-cfw reference on this machine.
-4. Package as raw flash image / `.ufw` for the G7 Pro v2.55 layout; flash via
-   `impl/flash-vm` (on-demand Alpine VM) or `cpc`, verify, keep backup.
+1. Add minimal safe board bring-up (PA5 PLED heartbeat via SDK GPIO; confirm
+   register/API against stock first), then optional debug UART/log ring.
+2. Iterate additively toward SDK-backed drivers for G7 pins from
+   `include/g7_board.h`; validate each line on hardware before enabling.
+3. Enable flash VM/BTIF only with the full backup verified and VM/BTIF/key_mac
+   preserved; no flash writes until hardware verification is requested.
+4. Implement remaining host-testable pieces (profile config engine/QMK layers,
+   host config parser/CRC32 responder, stick/trigger/IMU pure logic tests).
+5. When hardware is requested: confirm board map on live unit non-invasively,
+   package image via verified backup/UBOOT/JLFS flow, hardware-in-loop checks.

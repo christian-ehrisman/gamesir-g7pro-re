@@ -20,3 +20,5 @@ target/
 /impl/flash-vm/qemu.log
 /impl/flash-vm/flash-vm.qcow2
 /impl/flash-vm/*.part
+
+!impl/g7pro-fw/src/target/
