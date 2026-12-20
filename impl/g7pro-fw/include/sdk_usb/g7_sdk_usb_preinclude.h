@@ -10,7 +10,7 @@
 #ifndef G7_SDK_USB_PREINCLUDE_H
 #define G7_SDK_USB_PREINCLUDE_H
 
-#include "board_config.h"
+#include "sdk_bt/g7_sdk_bt_preinclude.h"
 
 #undef TCFG_PC_ENABLE
 #define TCFG_PC_ENABLE 1

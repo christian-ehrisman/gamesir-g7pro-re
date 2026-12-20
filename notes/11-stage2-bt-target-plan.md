@@ -1,6 +1,8 @@
 # Stage-2 Classic BT composite HID — target integration plan
 
-Status: planned (not yet implemented). Host core committed at `58a25cc`
+Status: Slice A done (preinclude, Makefile preinclude wiring, linker
+`.sys_event.*.handler` KEEP, `sdk_glue.c` `sys_event` stack 512 + `update`
+task). Slices B/C not yet implemented. Host core committed at `58a25cc`
 (`g7_hid` unified Report IDs + `g7_engine` QMK-style engine). This note is the
 durable handoff for the target-side work so it does not need to live in chat
 context.

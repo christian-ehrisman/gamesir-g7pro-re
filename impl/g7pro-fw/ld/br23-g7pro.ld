@@ -155,6 +155,7 @@ SECTIONS {
     _sys_event_handler_begin = .; PROVIDE(sys_event_handler_begin = .);
     KEEP(*(.sys_event.4.handler)) KEEP(*(.sys_event.3.handler)) KEEP(*(.sys_event.2.handler))
     KEEP(*(.sys_event.1.handler)) KEEP(*(.sys_event.0.handler))
+    KEEP(*(.sys_event.*.handler)) KEEP(*(.sys_event.pri.handler))
     _sys_event_handler_end = .; PROVIDE(sys_event_handler_end = .);
     _syscfg_arg_begin = .; PROVIDE(syscfg_arg_begin = .); KEEP(*(.syscfg.arg)) _syscfg_arg_end = .; PROVIDE(syscfg_arg_end = .);
     _syscfg_handler_begin = .; PROVIDE(syscfg_handler_begin = .); KEEP(*(.syscfg.handler)) _syscfg_handler_end = .; PROVIDE(syscfg_handler_end = .);

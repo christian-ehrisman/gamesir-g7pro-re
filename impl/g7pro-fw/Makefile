@@ -47,6 +47,12 @@ SDK_CONFIG_NAMES := lib_btctrler_config lib_btstack_config lib_driver_config \
                     lib_update_config log_config
 SDK_CONFIG_OBJS  := $(patsubst %,$(BUILD_DIR)/sdkcfg/%.o,$(SDK_CONFIG_NAMES))
 
+# Stage-2 Bluetooth Classic configuration preinclude (BLE off, EDR HID/PNP on).
+# Applied to every SDK config unit and local sdk_bt unit; shared with the USB
+# preinclude so USB and BT units see identical board settings.
+SDK_BT_PREINCLUDE  := include/sdk_bt/g7_sdk_bt_preinclude.h
+SDK_BT_INCLUDES    := -Iinclude -include $(SDK_BT_PREINCLUDE)
+
 # Non-config SDK source units from apps/hid/board/br23/Makefile that the
 # prebuilt btctrler/btstack archives expect the application to compile, plus
 # the hardware I2C low-level unit (not present in cpu.a/system.a).
@@ -124,6 +130,7 @@ CFLAGS_PI32 := -target pi32v2 -mcpu=r3 -Os -flto -ffunction-sections -fdata-sect
 CFLAGS_SDK_CONFIG := -target pi32v2 -mcpu=r3 -Oz -flto -ffunction-sections \
                     -fdata-sections -fno-builtin -fno-stack-protector -w \
                     -Wno-implicit-int -Wno-incompatible-pointer-types \
+                    -Iinclude \
                     '-D_ABS(x)=__builtin_abs(x)' \
                     $(SDK_DEFINES) $(SDK_INCLUDES)
 LDFLAGS_PI32 := -T ld/br23-g7pro.ld --gc-sections --strip-debug -Map=$(TARGET).map \
@@ -178,29 +185,29 @@ $(BUILD_DIR)/g7pro-emu.elf: $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(EM
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/sdkcfg/%.o: $(SDK_CONFIG_DIR)/%.c $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkcfg/%.o: $(SDK_CONFIG_DIR)/%.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/usb_config.o: $(USD_SDK_DIR)/usb_config.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/usb_config.o: $(USD_SDK_DIR)/usb_config.c $(SDK_USB_PREINCLUDE) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/usb_device.o: $(USD_SDK_DIR)/device/usb_device.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/usb_device.o: $(USD_SDK_DIR)/device/usb_device.c $(SDK_USB_PREINCLUDE) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/user_setup.o: $(USD_SDK_DIR)/device/user_setup.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/user_setup.o: $(USD_SDK_DIR)/device/user_setup.c $(SDK_USB_PREINCLUDE) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
 
 $(BUILD_DIR)/sdk_usb/g7_cdc.o: src/sdk_usb/g7_cdc.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
