@@ -176,6 +176,89 @@ int main(void)
     CHECK(out.kbd_key_count == 10);
     CHECK(out.kbd_keys[0] == 4 && out.kbd_keys[9] == 13);
 
+    /* Stock profile layout, cross-checked against OpenSir's host capture. */
+    CHECK(G7_PROFILE_SIZE == 0x1E0u);
+    CHECK(G7_PROFILE_BUTTON_BASE == 0x40u);
+    CHECK(G7_PROFILE_BUTTON_STRIDE == 7u);
+    CHECK(G7_PROFILE_TRIG_BASE == 0xCCu);
+    CHECK(G7_PROFILE_STICK_L_BASE == 0x13Cu);
+    CHECK(G7_PROFILE_STICK_R_BASE == 0x15Cu);
+    CHECK(G7_PROFILE_ACTION_L_BASE == 0x19Cu);
+    CHECK(G7_PROFILE_ACTION_R_BASE == 0x1BEu);
+
+    for (unsigned k = 0; k < 16; k++) {
+        CHECK(g7_profile_button_for_slot(k) == (uint8_t)(k + 1));
+        CHECK(g7_profile_slot_for_button((uint8_t)(k + 1)) == (int)k);
+    }
+    CHECK(g7_profile_button_for_slot(16) == 17);
+    CHECK(g7_profile_button_for_slot(17) == 31);
+    CHECK(g7_profile_button_for_slot(18) == 18);
+    CHECK(g7_profile_button_for_slot(19) == 32);
+    CHECK(g7_profile_button_for_slot(20) == 0);
+    CHECK(g7_profile_slot_for_button(17) == 16);
+    CHECK(g7_profile_slot_for_button(31) == 17);
+    CHECK(g7_profile_slot_for_button(18) == 18);
+    CHECK(g7_profile_slot_for_button(32) == 19);
+    CHECK(g7_profile_slot_for_button(0) == -1);
+    CHECK(g7_profile_slot_for_button(33) == -1);
+    CHECK(g7_profile_button_offset(9) == 0x78);
+    CHECK(g7_profile_button_offset(17) == 0xB0);
+    CHECK(g7_profile_button_offset(31) == 0xB7);
+    CHECK(g7_profile_button_offset(18) == 0xBE);
+    CHECK(g7_profile_button_offset(32) == 0xC5);
+    CHECK(g7_profile_button_offset(33) == G7_PROFILE_INVALID_OFFSET);
+
+    uint8_t prof[G7_PROFILE_SIZE];
+    CHECK(g7_profile_init_defaults(prof) == 0);
+    CHECK(prof[0x20] == 75 && prof[0x21] == 75 &&
+          prof[0x22] == 75 && prof[0x23] == 75);
+    CHECK(prof[0x24] == 0 && prof[0x25] == 0 && prof[0x26] == 1);
+    CHECK(prof[0x27] == 50 && prof[0x28] == 50 && prof[0x2a] == 2);
+    CHECK(prof[0x30] == G7_PROFILE_RATE_500);
+    for (unsigned k = 0; k < 16; k++) {
+        uint8_t *slot = &prof[0x40 + 7 * k];
+        CHECK(slot[G7_PROFILE_DESC_VALUE] == 10);
+        CHECK(slot[G7_PROFILE_DESC_REMAP] == 0);
+    }
+    for (unsigned k = 16; k < 20; k++) {
+        uint8_t *slot = &prof[0x40 + 7 * k];
+        CHECK(slot[G7_PROFILE_DESC_VALUE] == 10);
+        CHECK(slot[G7_PROFILE_DESC_REMAP] == 1);
+        CHECK(slot[G7_PROFILE_DESC_ACTION0] == g7_profile_button_for_slot(k));
+    }
+    CHECK(prof[0xcc + 1] == 10 && prof[0xcc + 3] == 5 && prof[0xcc + 6] == 100);
+    CHECK(prof[0xe8 + 1] == 10 && prof[0xe8 + 14] == 90);
+    CHECK(prof[0x13c + 0] == 1 && prof[0x13c + 3] == 10 && prof[0x13c + 4] == 100);
+    CHECK(prof[0x15c + 0] == 1 && prof[0x15c + 3] == 10 && prof[0x15c + 6] == 100);
+    CHECK(prof[0x19c + 0] == 0 && prof[0x19c + 7] == 1 && prof[0x19c + 9] == 100);
+    CHECK(prof[0x1be + 0] == 0 && prof[0x1be + 3] == 1 && prof[0x1be + 5] == 100);
+
+    /* OpenSir's captured A->B write is offset 0x7a, bytes {1, 10}. */
+    CHECK(g7_profile_set_remap(prof, 9, 10) == 0);
+    CHECK(prof[0x7a] == 1 && prof[0x7b] == 10 &&
+          prof[0x7c] == 0 && prof[0x7d] == 0);
+    CHECK(g7_profile_reset_remap(prof, 9) == 0);
+    CHECK(prof[0x7a] == 0 && prof[0x7b] == 0);
+    CHECK(g7_profile_set_remap(prof, 9, 33) == -1);
+    CHECK(g7_profile_set_remap(prof, 0, 9) == -1);
+    CHECK(g7_profile_set_remap(prof, 33, 9) == -1);
+    CHECK(g7_profile_set_remap(prof, 18, 50) == 0);
+    CHECK(prof[0xbe + 2] == 1 && prof[0xbe + 3] == 50);
+
+    CHECK(g7_profile_set_vibration(prof, 0, 0) == 0 && prof[0x20] == 0);
+    CHECK(g7_profile_set_vibration(prof, 2, 4) == 0 && prof[0x22] == 100);
+    CHECK(g7_profile_set_vibration(prof, 4, 1) == -1);
+    CHECK(g7_profile_set_vibration(prof, 0, 5) == -1);
+    CHECK(g7_profile_set_report_rate(prof, 1000) == 0 && prof[0x30] == 2);
+    CHECK(g7_profile_set_report_rate(prof, 250) == 0 && prof[0x30] == 0);
+    CHECK(g7_profile_set_report_rate(prof, 333) == -1);
+    CHECK(g7_profile_set_stick_deadzone(prof, 0, 3) == 0 && prof[0x13f] == 3);
+    CHECK(g7_profile_set_stick_deadzone(prof, 1, 25) == 0 && prof[0x15f] == 25);
+    CHECK(g7_profile_set_stick_deadzone(prof, 2, 3) == -1);
+    CHECK(g7_profile_set_stick_deadzone(prof, 0, 101) == -1);
+    CHECK(g7_profile_init_defaults(0) == -1);
+    CHECK(g7_profile_set_remap(0, 9, 9) == -1);
+
     printf("test_action: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

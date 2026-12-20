@@ -187,3 +187,183 @@ int g7_action_to_binding(uint8_t action, g7_binding_t *out)
         return 0; /* misc actions have no HID binding */
     }
 }
+
+/* ---------------------------------------------------------------------------
+ * Stock profile struct layout helpers.
+ * ------------------------------------------------------------------------- */
+
+static const uint8_t k_slot_ids[G7_PROFILE_BUTTON_SLOTS] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+    11, 12, 13, 14, 15, 16, 17, 31, 18, 32
+};
+
+uint8_t g7_profile_button_for_slot(unsigned slot)
+{
+    if (slot >= G7_PROFILE_BUTTON_SLOTS) {
+        return 0;
+    }
+    return k_slot_ids[slot];
+}
+
+int g7_profile_slot_for_button(uint8_t button_id)
+{
+    if (button_id >= 1 && button_id <= 16) {
+        return (int)(button_id - 1u);
+    }
+    switch (button_id) {
+    case 17: return 16;
+    case 31: return 17;
+    case 18: return 18;
+    case 32: return 19;
+    default: return -1;
+    }
+}
+
+uint32_t g7_profile_button_offset(uint8_t button_id)
+{
+    int slot = g7_profile_slot_for_button(button_id);
+    if (slot < 0) {
+        return G7_PROFILE_INVALID_OFFSET;
+    }
+    return G7_PROFILE_BUTTON_BASE +
+           G7_PROFILE_BUTTON_STRIDE * (uint32_t)slot;
+}
+
+int g7_profile_init_defaults(uint8_t *out)
+{
+    if (out == 0) {
+        return -1;
+    }
+    for (unsigned i = 0; i < G7_PROFILE_SIZE; i++) {
+        out[i] = 0;
+    }
+
+    /* 0x1e0a9a8 defaults: vibration 3 (75), axis/trigger selectors, rate 500 Hz. */
+    out[G7_PROFILE_OFF_VIB_L_GRIP] = 75;
+    out[G7_PROFILE_OFF_VIB_R_GRIP] = 75;
+    out[G7_PROFILE_OFF_VIB_L_TRIG] = 75;
+    out[G7_PROFILE_OFF_VIB_R_TRIG] = 75;
+    out[G7_PROFILE_OFF_AXIS_MODE] = 0;
+    out[G7_PROFILE_OFF_AXIS_MODE + 1] = 0;
+    out[G7_PROFILE_OFF_TRIG_MODE] = 1;
+    out[G7_PROFILE_OFF_TRIG_1] = 50;
+    out[G7_PROFILE_OFF_TRIG_2] = 50;
+    out[0x29] = 0;
+    out[0x2a] = 2;
+    out[G7_PROFILE_OFF_REPORT_RATE] = G7_PROFILE_RATE_500;
+
+    /* 0x1e0a9e8: slots 0..15 threshold 10, identity mapping. */
+    for (unsigned k = 0; k < 16; k++) {
+        out[G7_PROFILE_BUTTON_BASE + G7_PROFILE_BUTTON_STRIDE * k +
+            G7_PROFILE_DESC_VALUE] = 10;
+    }
+
+    /* 0x1e0aaaa: extra slots k=16..19 -> IDs 17, 31, 18, 32 remapped to self. */
+    for (unsigned k = 16; k < G7_PROFILE_BUTTON_SLOTS; k++) {
+        uint8_t *p = &out[G7_PROFILE_BUTTON_BASE + G7_PROFILE_BUTTON_STRIDE * k];
+        p[G7_PROFILE_DESC_VALUE] = 10;
+        p[G7_PROFILE_DESC_REMAP] = 1;
+        p[G7_PROFILE_DESC_ACTION0] = k_slot_ids[k];
+    }
+
+    /* 0x1e0aa42: two trigger descriptors (0xcc / 0xe8). */
+    for (unsigned t = 0; t < 2; t++) {
+        uint8_t *p = &out[G7_PROFILE_TRIG_BASE + G7_PROFILE_TRIG_STRIDE * t];
+        p[1] = 10; p[2] = 1; p[3] = 5; p[4] = 95; p[5] = 0; p[6] = 100;
+        p[12] = 1; p[13] = 10; p[14] = 90;
+    }
+
+    /* 0x1e0aaf4: two stick axis descriptors (0x13c / 0x15c). */
+    for (unsigned s = 0; s < 2; s++) {
+        uint8_t *p = &out[G7_PROFILE_STICK_L_BASE + G7_PROFILE_STICK_STRIDE * s];
+        p[0] = 1; p[2] = 1; p[G7_PROFILE_STICK_DEADZONE] = 10;
+        p[4] = 100; p[5] = 0; p[6] = 100;
+    }
+
+    /* 0x1e0ab40: two action descriptors (0x19c / 0x1be). */
+    {
+        uint8_t *p = &out[G7_PROFILE_ACTION_L_BASE];
+        p[0] = 0; p[7] = 1; p[8] = 0; p[9] = 100; p[10] = 0; p[11] = 100;
+    }
+    {
+        uint8_t *p = &out[G7_PROFILE_ACTION_R_BASE];
+        p[0] = 0; p[3] = 1; p[4] = 5; p[5] = 100; p[6] = 0; p[7] = 100;
+    }
+    return 0;
+}
+
+int g7_profile_set_remap(uint8_t *profile, uint8_t button_id, uint8_t action)
+{
+    if (profile == 0) {
+        return -1;
+    }
+    uint32_t off = g7_profile_button_offset(button_id);
+    if (off == G7_PROFILE_INVALID_OFFSET) {
+        return -1;
+    }
+    g7_action_t decoded;
+    if (!g7_action_decode(action, &decoded)) {
+        return -1;
+    }
+    uint8_t *p = &profile[off];
+    p[G7_PROFILE_DESC_REMAP] = 1;
+    p[G7_PROFILE_DESC_ACTION0] = action;
+    p[G7_PROFILE_DESC_ACTION1] = 0;
+    p[G7_PROFILE_DESC_ACTION2] = 0;
+    return 0;
+}
+
+int g7_profile_reset_remap(uint8_t *profile, uint8_t button_id)
+{
+    if (profile == 0) {
+        return -1;
+    }
+    uint32_t off = g7_profile_button_offset(button_id);
+    if (off == G7_PROFILE_INVALID_OFFSET) {
+        return -1;
+    }
+    uint8_t *p = &profile[off];
+    p[G7_PROFILE_DESC_REMAP] = 0;
+    p[G7_PROFILE_DESC_ACTION0] = 0;
+    p[G7_PROFILE_DESC_ACTION1] = 0;
+    p[G7_PROFILE_DESC_ACTION2] = 0;
+    return 0;
+}
+
+int g7_profile_set_vibration(uint8_t *profile, unsigned motor, uint8_t level)
+{
+    if (profile == 0 || motor > 3 ||
+        level > G7_PROFILE_VIB_MAX_LEVEL) {
+        return -1;
+    }
+    profile[G7_PROFILE_OFF_VIB_L_GRIP + motor] =
+        (uint8_t)(level * G7_PROFILE_VIB_STEP);
+    return 0;
+}
+
+int g7_profile_set_report_rate(uint8_t *profile, uint16_t hz)
+{
+    if (profile == 0) {
+        return -1;
+    }
+    uint8_t value;
+    switch (hz) {
+    case 250: value = G7_PROFILE_RATE_250; break;
+    case 500: value = G7_PROFILE_RATE_500; break;
+    case 1000: value = G7_PROFILE_RATE_1000; break;
+    default: return -1;
+    }
+    profile[G7_PROFILE_OFF_REPORT_RATE] = value;
+    return 0;
+}
+
+int g7_profile_set_stick_deadzone(uint8_t *profile, unsigned stick, uint8_t value)
+{
+    if (profile == 0 || stick > 1 || value > 100) {
+        return -1;
+    }
+    uint32_t base = stick == 0 ? G7_PROFILE_STICK_L_BASE
+                               : G7_PROFILE_STICK_R_BASE;
+    profile[base + G7_PROFILE_STICK_DEADZONE] = value;
+    return 0;
+}
