@@ -146,8 +146,15 @@ This also **confirms the controller live firmware is 2.55**.
   reset is >=10 ms), removes its pull-ups immediately, and only reports
   success when the chip's own D+ pull-up rises for the ROM's SOF check. The
   PC stays wired as USB host through a tapped cable; after ACK it should
-  enumerate `4c4a:2342`. Prebuilt UF2:
-  `tools/usbkey-pico/build/usbkey-pico.ino.uf2` (build/ is gitignored).
+  enumerate `4c4a:2342`. Prebuilt UF2s (build/ is gitignored):
+  - standard `GP2=D-`, `GP3=D+`, `GP4=PU_D-`, `GP5=PU_D+`:
+    `tools/usbkey-pico/build/usbkey-pico.ino.uf2` (sha256 `087c3567...8f552e`)
+  - pre-wired Pico-PIO-USB header `GP0=D+`, `GP1=D-`, `GP2=PU_D+`, `GP3=PU_D-`:
+    `tools/usbkey-pico/build/gp0-gp1/usbkey-pico.ino.uf2` (sha256
+    `92b25411...085c3c`). That header is a direct host port with no PC
+    pass-through; keep the PC on the same tapped D+/D-/GND bus, add 1 kOhm
+    pull-ups from GP2->GP0/D+ and GP3->GP1/D-, and leave pin 40 VBUS
+    disconnected from the tapped PC VBUS (power the Pico via its own USB).
   A single-board direct plug-in updater (board as USB_KEY sender + USB host +
   UBOOT/MSC flasher) is possible with ESP32-S3 OTG or RP2040 PIO-USB but is a
   much larger firmware project and is not the fastest recovery route.

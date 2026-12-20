@@ -40,11 +40,26 @@
 #include <pico/stdlib.h>
 #include <hardware/gpio.h>
 
-// GPIO numbers (not physical header pin numbers).
-static const uint8_t PIN_DM = 2;     // USB D- open-drain drive + sense
-static const uint8_t PIN_DP = 3;     // USB D+ open-drain drive + sense
-static const uint8_t PIN_PU_DM = 4;  // -> 1k -> D- node; high = pull-up on
-static const uint8_t PIN_PU_DP = 5;  // -> 1k -> D+ node; high = pull-up on
+// GPIO numbers (not physical header pin numbers).  Override with
+// -DG7_USBKEY_PIN_* when reusing a board whose USB header is already wired
+// to different GPIOs (e.g. GP0=D+, GP1=D-, as on a Pico-PIO-USB adapter).
+#ifndef G7_USBKEY_PIN_DM
+#define G7_USBKEY_PIN_DM 2          // USB D- open-drain drive + sense
+#endif
+#ifndef G7_USBKEY_PIN_DP
+#define G7_USBKEY_PIN_DP 3          // USB D+ open-drain drive + sense
+#endif
+#ifndef G7_USBKEY_PIN_PU_DM
+#define G7_USBKEY_PIN_PU_DM 4       // -> 1k -> D- node; high = pull-up on
+#endif
+#ifndef G7_USBKEY_PIN_PU_DP
+#define G7_USBKEY_PIN_PU_DP 5       // -> 1k -> D+ node; high = pull-up on
+#endif
+
+static const uint8_t PIN_DM = G7_USBKEY_PIN_DM;
+static const uint8_t PIN_DP = G7_USBKEY_PIN_DP;
+static const uint8_t PIN_PU_DM = G7_USBKEY_PIN_PU_DM;
+static const uint8_t PIN_PU_DP = G7_USBKEY_PIN_PU_DP;
 
 #ifndef LED_BUILTIN
 #define LED_BUILTIN 25

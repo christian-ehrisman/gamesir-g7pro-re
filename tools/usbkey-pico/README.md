@@ -95,9 +95,57 @@ Pinout reference for Raspberry Pi Pico (physical header pins):
 | D+ pull-up switch | GP5 | 7 |
 | GND | GND | 3 or 38 |
 
+### Reusing a Pico with a pre-wired GP0/GP1 USB-A header
+
+If your Pico already has a USB-A header wired from a previous Pico-PIO-USB
+project as `GP0 (TX0) -> D+`, `GP1 (RX0) -> D-`, `pin 40 (VBUS) -> VBUS`,
+`pin 38 (GND) -> GND`, that header is a **USB host port**: it has no PC
+pass-through. The injector still needs the PC (CPC/Mac) on the same
+D+/D-/GND bus (via a tapped cable/breakout) to act as host and send SOFs after
+the ACK. Plugging the header straight into the controller leaves the Pico alone
+on the bus, which is the deferred standalone-host route, not this firmware.
+
+Flash the GP0/GP1 build:
+`tools/usbkey-pico/build/gp0-gp1/usbkey-pico.ino.uf2` (sha256
+`92b2541108bca4807028c5a906a2e5d8236e7cd0475949bd17e04a1ce3085c3c`), which
+maps `DP=GP0`, `DM=GP1`, `PU_DP=GP2`, `PU_DM=GP3`.
+
+Keep the existing `GP0->D+`, `GP1->D-`, `pin 38 GND->GND` wiring and add two
+1 kOhm switchable pull-ups:
+
+- `GP2 -> 1 kOhm -> GP0/D+ node`
+- `GP3 -> 1 kOhm -> GP1/D- node`
+
+In this build GP0/GP1 are open-drain (low or high-Z), so they can sit directly
+on the USB data lines; no series resistors are required (22-220 Ohm in series
+with the header data pins is harmless). **Do not connect pin 40 (VBUS) to the
+tapped PC VBUS**: power the Pico from its own micro-USB port (connected to the
+PC for power + serial) or a separate 5 V source, and leave the header's VBUS
+wire disconnected/cut. The PC's VBUS passes straight through the tap to the
+controller only.
+
+| Signal | GP0/GP1 build | Pico physical pin |
+|---|---|---:|
+| D+ drive/sense | GP0 | 1 |
+| D- drive/sense | GP1 | 2 |
+| D+ pull-up switch | GP2 | 4 |
+| D- pull-up switch | GP3 | 5 |
+| GND | GND | 38 |
+| VBUS | leave disconnected in inline tap setup | 40 |
+
+Rebuild with:
+
+```sh
+USBKEY_DEFINES='-DG7_USBKEY_PIN_DP=0 -DG7_USBKEY_PIN_DM=1 -DG7_USBKEY_PIN_PU_DP=2 -DG7_USBKEY_PIN_PU_DM=3' \
+  tools/usbkey-pico/build.sh rp2040:rp2040:rpipico build/gp0-gp1
+```
+
 ## Build / flash the Pico
 
-Prebuilt: `tools/usbkey-pico/build/usbkey-pico.ino.uf2` (RP2040 Pico).
+Prebuilt standard GP2/GP3/GP4/GP5 image: `tools/usbkey-pico/build/usbkey-pico.ino.uf2`
+(sha256 `087c35675e1d7e9f4167a21ba47f1c1ab88919f4f3d736a6a96e3595888f552e`).
+Prebuilt GP0/GP1 header image: `tools/usbkey-pico/build/gp0-gp1/usbkey-pico.ino.uf2`
+(sha256 `92b2541108bca4807028c5a906a2e5d8236e7cd0475949bd17e04a1ce3085c3c`).
 
 To rebuild with a local `arduino-cli` + Arduino-Pico core:
 
@@ -111,7 +159,7 @@ Flashing:
 1. Unplug the Pico from everything.
 2. Hold **BOOTSEL** and plug the Pico into the PC (or Mac) USB port; release
    BOOTSEL when the `RPI-RP2` drive appears.
-3. Copy `tools/usbkey-pico/build/usbkey-pico.ino.uf2` to `RPI-RP2`.
+3. Copy the matching `usbkey-pico.ino.uf2` to `RPI-RP2`.
 4. The Pico reboots and prints on its USB CDC serial port at **115200 8N1**.
    On Windows it creates a COM port; open it with a serial terminal if you
    want status/commands. The built-in LED is off while keying and on after an

@@ -124,7 +124,7 @@ Checklist:
   no write path exists. Emulator covers the ABSENT negative path; live unit
   reports `status=1 init_rc=0 present=1 timeouts=0`, sensor `02 6a a6`,
   `eedump 0x1840 16` = `02 6a a6 ff ...` (PA1 must be low; see notes/08).
-- [x] RP2040/Pico USB_KEY injector firmware + no-solder wiring/procedure added at `tools/usbkey-pico/` (prebuilt UF2 local, gitignored); Arduino Mega reference remains in `third_party/c2-open-firmware/tools/usbkey-mega2560/`.
+- [x] RP2040/Pico USB_KEY injector firmware + no-solder wiring/procedure added at `tools/usbkey-pico/` (prebuilt standard + GP0/GP1-header UF2s local, gitignored); Arduino Mega reference remains in `third_party/c2-open-firmware/tools/usbkey-mega2560/`. The user's Pico USB-A header is wired `GP0=D+, GP1=D-, pin40=VBUS, pin38=GND` (Pico-PIO-USB style): use the `gp0-gp1` UF2, add `GP2->1k->D+` and `GP3->1k->D-`, keep the PC host on the same tapped bus, and do not tie pin 40 VBUS into the tap.
 - [ ] Verify backup hash `e158b1b4…bc16` before any write; never write flash
   without it. (Packer/tooling checks it; first live write at SPI `0x86000`
   used sha256-verified `g7pro-slot.bin`, chip key `0x4317`.)
