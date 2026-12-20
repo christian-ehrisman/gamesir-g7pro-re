@@ -1,0 +1,1033 @@
+diff --git a/crates/pi32v2-emu-cli/src/main.rs b/crates/pi32v2-emu-cli/src/main.rs
+index d91f4e9..4c46dde 100644
+--- a/crates/pi32v2-emu-cli/src/main.rs
++++ b/crates/pi32v2-emu-cli/src/main.rs
+@@ -388,11 +388,28 @@ fn run(a: Args) -> Result<ExitCode, String> {
+             "cres",
+             "mult_addr",
+             "rep_count",
++            "usp",
++            "ssp",
+         ] {
+             if let Some(v) = emu.regs.by_name(n) {
+                 println!("  {n:<10}{v:#010x}");
+             }
+         }
++        println!("  {:<10}{:#010x}", "icfg", emu.icfg());
++        println!("  {:<10}{:#010x}", "ipmask", emu.ipmask);
++        println!("  {:<10}{:#010x}", "ilat", emu.ilat);
++        println!("  {:<10}{:#010x}", "pending", emu.pending());
++        println!(
++            "  {:<10}{} depth={} from_user={}",
++            "irqs",
++            emu.irqs_taken,
++            emu.irq_levels.len(),
++            emu.user
++        );
++        println!(
++            "  {:<10}{:#x} pending={}",
++            "tick", emu.tick_ctl, emu.tick_pending
++        );
+     }
+ 
+     for (addr, len) in &a.dumps {
+diff --git a/crates/pi32v2-emu/src/elf.rs b/crates/pi32v2-emu/src/elf.rs
+index 9535d6e..2b64ea2 100644
+--- a/crates/pi32v2-emu/src/elf.rs
++++ b/crates/pi32v2-emu/src/elf.rs
+@@ -47,6 +47,11 @@ impl std::error::Error for ElfError {}
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Segment {
+     pub addr: u32,
++    /// Physical / load address (`p_paddr`). For XIP images with a
++    /// separate load image (`.ram_code`, `.data` LMA) this is where the
++    /// initialised bytes live before the startup code copies them, and it
++    /// differs from `addr` (the virtual / run address).
++    pub paddr: u32,
+     /// Bytes from the file. Shorter than `mem_size` for `.bss`.
+     pub data: Vec<u8>,
+     pub mem_size: u32,
+@@ -112,6 +117,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
+         }
+         let p_offset = u32le(bytes, p + 4).ok_or(ElfError::BadProgramHeaders)? as usize;
+         let p_vaddr = u32le(bytes, p + 8).ok_or(ElfError::BadProgramHeaders)?;
++        let p_paddr = u32le(bytes, p + 12).ok_or(ElfError::BadProgramHeaders)?;
+         let p_filesz = u32le(bytes, p + 16).ok_or(ElfError::BadProgramHeaders)? as usize;
+         let p_memsz = u32le(bytes, p + 20).ok_or(ElfError::BadProgramHeaders)?;
+         let p_flags = u32le(bytes, p + 24).ok_or(ElfError::BadProgramHeaders)?;
+@@ -122,6 +128,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, ElfError> {
+         }
+         segments.push(Segment {
+             addr: p_vaddr,
++            paddr: p_paddr,
+             data: bytes[p_offset..end].to_vec(),
+             mem_size: p_memsz.max(p_filesz as u32),
+             writable: p_flags & PF_W != 0,
+@@ -225,6 +232,12 @@ impl crate::Emu {
+             // that has one writes to it.
+             self.mem.map(seg.addr, seg.mem_size, prot);
+             self.mem.load(seg.addr, &seg.data, prot);
++            // An XIP image keeps the load (LMA) copy of a segment at its
++            // physical address; the startup code copies from there into the
++            // run address. Load it too so those copies see real bytes.
++            if seg.paddr != seg.addr && !seg.data.is_empty() {
++                self.mem.load(seg.paddr, &seg.data, prot);
++            }
+             if seg.mem_size as usize > seg.data.len() {
+                 let bss = seg.addr.wrapping_add(seg.data.len() as u32);
+                 let len = seg.mem_size - seg.data.len() as u32;
+diff --git a/crates/pi32v2-emu/src/lib.rs b/crates/pi32v2-emu/src/lib.rs
+index 6b34cd7..d701241 100644
+--- a/crates/pi32v2-emu/src/lib.rs
++++ b/crates/pi32v2-emu/src/lib.rs
+@@ -166,6 +166,16 @@ pub struct Access {
+ /// A per-access callback. See [`Emu::watcher`].
+ pub type Watcher = Box<dyn FnMut(&Access)>;
+ 
++/// One active interrupt level, saved on hardware entry and popped by `rti`.
++#[derive(Clone, Copy, Debug)]
++pub struct IrqLevel {
++    pub prio: u8,
++    pub from_user: bool,
++    /// State of icfg bit 8 before entry; the hardware entry clears it and
++    /// `rti` restores it.
++    pub saved_gate8: bool,
++}
++
+ /// The machine.
+ pub struct Emu {
+     pub regs: Regs,
+@@ -205,6 +215,39 @@ pub struct Emu {
+     /// for at all. Turn it on to reproduce what Ghidra's decompiler would
+     /// say.
+     pub faithful: bool,
++    /// Local BR23 fix: user/supervisor mode and stack-bank switch state.
++    ///
++    /// cpu0 is handed over by the SPL/UBOOT in user mode. In user mode an
++    /// interrupt saves `sp` in `usp` and runs on `ssp`; `rti` back to user
++    /// mode saves the handler's `sp` in `ssp` and restores `sp = usp`. An
++    /// `rti` with no interrupt in progress enters user mode if currently in
++    /// supervisor mode (used by the FreeRTOS first-task launch).
++    pub user: bool,
++    /// Interrupt levels currently active, innermost last.
++    pub irq_levels: Vec<IrqLevel>,
++    /// Number of interrupts taken, for diagnostics.
++    pub irqs_taken: u64,
++    /// Local BR23 model: `icfg` bits other than bit 9 (kept in `ie`) and the
++    /// derived active-priority low byte. Bit 8 (0x100) is stored here.
++    icfg_word: u32,
++    /// `icfg` bit 9: global interrupt enable toggled by `cli`/`sti`.
++    ie: bool,
++    /// `q32DSP(0)->IPMASK` at 0x10f1a8; local_irq_disable writes 6.
++    pub ipmask: u32,
++    /// Software-interrupt latch, `ILAT_SET`/`ILAT_CLR` at 0x10f1a0/0x10f1a4.
++    pub ilat: u32,
++    /// Per-source enable/priority nibbles, ICFG00..31 at 0x10f100.
++    icfg_bank: [u32; 32],
++    /// OS tick timer (`TTMR_CON` 0x10f0ec, `TTMR_CNT` 0x10f0f0, `TTMR_PRD`
++    /// 0x10f0f4). Periods are scaled by `TICK_DIV` so a tick is reachable in
++    /// an emulator run; the register value itself is preserved.
++    pub tick_ctl: u32,
++    pub tick_prd: u32,
++    tick_start: u64,
++    tick_next: u64,
++    pub tick_pending: bool,
++    /// Instruction/cycle counter advancing the tick model.
++    cycles: u64,
+     /// Decode with the derived extension forms as well as the specification.
+     /// On by default so that an instruction the spec cannot decode is
+     /// reported as [`Trap::NoSemantics`] with its rendering, rather than as
+@@ -220,6 +263,11 @@ pub struct Emu {
+     depth: u32,
+     /// A trap raised inside a `Machine` method, which cannot return one.
+     pending: Option<Trap>,
++    /// Local boot-smoke shim: bytes a fake SPI NOR flash will return on the
++    /// next full-duplex SPI0 receive transfers.
++    spi0_resp: Vec<u8>,
++    /// Local boot-smoke shim: last byte received by the SPI0 BUF register.
++    spi0_rx: u8,
+ }
+ 
+ /// How deep delay slots and repeat blocks may nest before the machine refuses.
+@@ -240,6 +288,20 @@ impl Emu {
+             max_steps: 0,
+             halt_at: None,
+             faithful: false,
++            user: true,
++            irq_levels: Vec::new(),
++            irqs_taken: 0,
++            icfg_word: 0x0109_0500,
++            ie: false,
++            ipmask: 0,
++            ilat: 0,
++            icfg_bank: [0; 32],
++            tick_ctl: 0,
++            tick_prd: 0,
++            tick_start: 0,
++            tick_next: u64::MAX,
++            tick_pending: false,
++            cycles: 0,
+             trap_on_userop: false,
+             userops: Vec::new(),
+             tracer: None,
+@@ -251,6 +313,8 @@ impl Emu {
+             delay_bytes: 0,
+             depth: 0,
+             pending: None,
++            spi0_resp: Vec::new(),
++            spi0_rx: 0,
+         }
+     }
+ 
+@@ -361,6 +425,16 @@ impl Emu {
+         if self.halt_at == Some(pc) {
+             return Err(Trap::Halted { addr: pc });
+         }
++        // Local BR23 model: tick timer and interrupt controller. Checked at
++        // instruction boundaries only (not in a conditional block, repeat
++        // block or delay slot).
++        if !self.faithful {
++            self.cycles = self.cycles.wrapping_add(1);
++            self.advance_tick();
++            if self.take_irq() {
++                return Ok(());
++            }
++        }
+         let insn = self.fetch(pc)?;
+         self.steps += 1;
+ 
+@@ -391,6 +465,77 @@ impl Emu {
+         let next = insn.next_addr();
+         self.delay_from = next;
+         self.delay_bytes = 0;
++
++        // Local BR23 fix: software interrupt request, `cli`/`sti` and `rti`.
++        //
++        // `swi imm` sets an ILAT pending bit (bit imm); the interrupt
++        // controller delivers BR23 IRQ 60+imm as an ordinary handler from
++        // the table at `IRQ_MEM_ADDR` (0x2bf00). The handler acknowledges
++        // by writing ILAT_CLR. `cli`/`sti` toggle icfg bit 9; the register
++        // forms also write the old icfg back into regA (the generated
++        // p-code calls a userop and loses that writeback).
++        if !self.faithful && insn.mnemonic() == "swi" {
++            let imm = (insn.halfwords()[0] & 7) as u32;
++            self.ilat |= 1 << (imm & 31);
++            return self.finish(&insn, Flow::Next, next);
++        }
++        if !self.faithful && (insn.mnemonic() == "cli" || insn.mnemonic() == "sti") {
++            let hw0 = insn.halfwords()[0];
++            let is_cli = insn.mnemonic() == "cli";
++            match hw0 {
++                0x0060 if is_cli => {
++                    self.ie = false;
++                    return self.finish(&insn, Flow::Next, next);
++                }
++                0x0061 if !is_cli => {
++                    self.ie = true;
++                    return self.finish(&insn, Flow::Next, next);
++                }
++                _ => {}
++            }
++            let kind = (hw0 >> 4) & 0x1ff;
++            let ra = (hw0 & 0xf) as u32;
++            if kind == 14 && is_cli {
++                let old = self.icfg_read();
++                self.regs.set_gpr(ra, old);
++                self.ie = false;
++                return self.finish(&insn, Flow::Next, next);
++            }
++            if kind == 15 && !is_cli {
++                let val = self.regs.gpr(ra);
++                self.ie = val & 0x200 != 0;
++                return self.finish(&insn, Flow::Next, next);
++            }
++        }
++
++        // `rti` restores the mode and gate bit 8 saved on interrupt entry
++        // (or enters user mode when no interrupt is in progress, used by the
++        // FreeRTOS first-task launch). Returning to user mode from
++        // supervisor mode keeps the current `sp` in `ssp` and continues on
++        // `usp`; returning while already in user mode leaves `sp` where the
++        // first-task restore sequence put it.
++        if !self.faithful && insn.mnemonic() == "rti" {
++            let reti = self.regs.read(regs::RETI, 4) as u32;
++            let to_user = match self.irq_levels.pop() {
++                Some(level) => {
++                    if level.saved_gate8 {
++                        self.icfg_word |= 0x100;
++                    } else {
++                        self.icfg_word &= !0x100;
++                    }
++                    level.from_user
++                }
++                None => true,
++            };
++            if to_user && !self.user {
++                let sp = self.regs.sp();
++                self.regs.write(regs::SSP, 4, sp as u64);
++                let usp = self.regs.read(regs::USP, 4) as u32;
++                self.regs.set_sp(usp);
++                self.user = true;
++            }
++            return self.finish(&insn, Flow::Return(reti), next);
++        }
+         // Instructions the specification describes wrongly, or not at all.
+         // Tried before the generated p-code, and for specification forms too:
+         // the two conditional grids were measured whole, and within them the
+@@ -500,7 +645,19 @@ impl Emu {
+             });
+         }
+ 
+-        self.regs.set_pc(new_pc);
++        // Local BR23 fix: the hardware pc is 25 bits wide (SDK objdump uses
++        // `-address-mask=0x1ffffff`). Calls from the physical SRAM copy of
++        // `.ram_code` back to XIP flash sign-extend (0xffe0_xxxx), and calls
++        // through the `.ram_code` link alias 0x0200_0000 wrap to physical
++        // SRAM 0x0. Mask those; leave arbitrary high values (such as the
++        // tests' 0xdead0000 halt sentinel) untouched.
++        let hi = new_pc & 0xfe00_0000;
++        let target = if hi == 0xfe00_0000 || hi == 0x0200_0000 {
++            new_pc & 0x01ff_ffff
++        } else {
++            new_pc
++        };
++        self.regs.set_pc(target);
+         Ok(())
+     }
+ 
+@@ -642,22 +799,308 @@ fn opens_block(mnemonic: &str) -> bool {
+     matches!(mnemonic, "if" | "ifs")
+ }
+ 
++/// Scale for `TTMR_PRD`: the SDK programs clk/100 (96 MHz -> 960000 cycles,
++/// a 10 ms tick) but the emulator counts one cycle per instruction, so the
++/// tick period is divided by this to stay reachable in short runs. The
++/// register value itself reads back unchanged.
++const TICK_DIV: u64 = 1000;
++
++/// BR23 interrupt vector table base (`IRQ_MEM_ADDR`).
++const IRQ_TABLE: u32 = 0x0002_bf00;
++
++/// `q32DSP(0)` register block base.
++const Q32DSP: u32 = 0x0010_f000;
++const TTMR_CON: u32 = Q32DSP + 0x0ec;
++const TTMR_CNT: u32 = Q32DSP + 0x0f0;
++const TTMR_PRD: u32 = Q32DSP + 0x0f4;
++const ICFG_BANK_LO: u32 = Q32DSP + 0x100;
++const ICFG_BANK_HI: u32 = Q32DSP + 0x17f;
++const IPND_LO: u32 = Q32DSP + 0x180;
++const IPND_HI: u32 = Q32DSP + 0x19c;
++const ILAT_SET: u32 = Q32DSP + 0x1a0;
++const ILAT_CLR: u32 = Q32DSP + 0x1a4;
++const IPMASK: u32 = Q32DSP + 0x1a8;
++
++impl Emu {
++    /// `icfg` as the CPU reads it: stored non-active bits plus the active
++    /// priority bitmask in the low byte and bit 9 from `ie`.
++    pub fn icfg(&self) -> u32 {
++        let active = self
++            .irq_levels
++            .iter()
++            .fold(0u32, |m, l| m | (1u32 << (l.prio & 7)));
++        (self.icfg_word & !0x2ff) | active | if self.ie { 0x200 } else { 0 }
++    }
++
++    fn icfg_read(&self) -> u32 {
++        self.icfg()
++    }
++
++    fn set_icfg_value(&mut self, v: u32) {
++        self.icfg_word = v & !0x200;
++        self.ie = v & 0x200 != 0;
++    }
++
++    /// Pending interrupts as a 64-bit BR23 IRQ bitset.
++    pub fn pending(&self) -> u64 {
++        let mut p = 0u64;
++        if self.tick_pending {
++            p |= 1 << 3;
++        }
++        if self.ilat & 0xf != 0 {
++            p |= ((self.ilat & 0xf) as u64) << 60;
++        }
++        p
++    }
++
++    fn tick_period(&self) -> u64 {
++        (((self.tick_prd as u64).saturating_add(1)) / TICK_DIV).max(1)
++    }
++
++    fn advance_tick(&mut self) {
++        if self.tick_next == u64::MAX || self.cycles < self.tick_next {
++            return;
++        }
++        self.tick_pending = true;
++        self.tick_start = self.tick_next;
++        let period = self.tick_period();
++        self.tick_next += period;
++        if self.tick_next <= self.cycles {
++            self.tick_next = self.cycles + period;
++        }
++    }
++
++    /// Take the highest-priority enabled pending interrupt if the gates are
++    /// open and the level preempts the active one. Returns true when an
++    /// interrupt was entered (pc is now the handler).
++    fn take_irq(&mut self) -> bool {
++        if !self.blocks.is_empty() || self.depth != 0 {
++            return false;
++        }
++        let icfg = self.icfg_read();
++        if (icfg & 0x300) != 0x300 || self.ipmask == 6 {
++            return false;
++        }
++        let pending = self.pending();
++        if pending == 0 {
++            return false;
++        }
++        let active = self
++            .irq_levels
++            .last()
++            .map(|l| l.prio as i32)
++            .unwrap_or(-1);
++        let mut best: Option<(u8, u8)> = None;
++        let mut bits = pending;
++        while bits != 0 {
++            let irq = bits.trailing_zeros() as u8;
++            bits &= bits - 1;
++            let nibble =
++                (self.icfg_bank[(irq >> 3) as usize] >> ((irq & 7) * 4)) & 0xf;
++            if nibble & 1 == 0 {
++                continue;
++            }
++            let prio = ((nibble >> 1) & 7) as u8;
++            if prio as i32 <= active {
++                continue;
++            }
++            if best.is_none_or(|(_, p)| prio > p) {
++                best = Some((irq, prio));
++            }
++        }
++        let Some((irq, prio)) = best else {
++            return false;
++        };
++        let slot = IRQ_TABLE + (irq as u32) * 4;
++        if !self.mem.is_mapped(slot) {
++            return false;
++        }
++        let handler = self.mem.read(slot, 4) as u32 & 0x01ff_ffff;
++        if handler == 0 {
++            return false;
++        }
++
++        let next_pc = self.regs.pc();
++        self.regs.write(regs::RETI, 4, next_pc as u64);
++        let saved_gate8 = self.icfg_word & 0x100 != 0;
++        let from_user = self.user;
++        if self.user {
++            let sp = self.regs.sp();
++            self.regs.write(regs::USP, 4, sp as u64);
++            let ssp = self.regs.read(regs::SSP, 4) as u32;
++            self.regs.set_sp(ssp);
++            self.user = false;
++        }
++        self.icfg_word &= !0x100;
++        self.irq_levels.push(IrqLevel {
++            prio,
++            from_user,
++            saved_gate8,
++        });
++        self.regs.set_pc(handler);
++        self.irqs_taken += 1;
++        true
++    }
++
++    fn mmio_read(&mut self, addr: u32, size: u8) -> Option<u64> {
++        if size != 4 {
++            return None;
++        }
++        match addr {
++            TTMR_CON => Some(
++                (self.tick_ctl | if self.tick_pending { 0x80 } else { 0 }) as u64,
++            ),
++            TTMR_CNT => {
++                if self.tick_next == u64::MAX {
++                    Some(0)
++                } else {
++                    let period = self.tick_period();
++                    let into = self.cycles.saturating_sub(self.tick_start).min(period);
++                    Some((into.saturating_mul(self.tick_prd as u64)) / period)
++                }
++            }
++            TTMR_PRD => Some(self.tick_prd as u64),
++            ICFG_BANK_LO..=ICFG_BANK_HI => {
++                Some(self.icfg_bank[((addr - ICFG_BANK_LO) / 4) as usize] as u64)
++            }
++            IPND_LO..=IPND_HI => {
++                let word = (addr - IPND_LO) / 4;
++                Some(((self.pending() >> (word * 32)) & 0xffff_ffff) as u64)
++            }
++            ILAT_SET => Some(self.ilat as u64),
++            ILAT_CLR => Some(0),
++            IPMASK => Some(self.ipmask as u64),
++            _ => None,
++        }
++    }
++
++    fn mmio_write(&mut self, addr: u32, size: u8, value: u64) -> bool {
++        if size != 4 {
++            return false;
++        }
++        let v = value as u32;
++        match addr {
++            TTMR_CON => {
++                if v & 0x40 != 0 {
++                    self.tick_pending = false;
++                }
++                let was = self.tick_ctl & 1;
++                self.tick_ctl = v & 0x3f;
++                if was == 0 && v & 1 != 0 {
++                    self.tick_start = self.cycles;
++                    self.tick_next = self.cycles + self.tick_period();
++                } else if v & 1 == 0 {
++                    self.tick_next = u64::MAX;
++                }
++                true
++            }
++            TTMR_CNT => {
++                self.tick_start = self.cycles;
++                if self.tick_next != u64::MAX {
++                    self.tick_next = self.cycles + self.tick_period();
++                }
++                true
++            }
++            TTMR_PRD => {
++                self.tick_prd = v;
++                true
++            }
++            ICFG_BANK_LO..=ICFG_BANK_HI => {
++                self.icfg_bank[((addr - ICFG_BANK_LO) / 4) as usize] = v;
++                true
++            }
++            IPND_LO..=IPND_HI => true,
++            ILAT_SET => {
++                self.ilat |= v;
++                true
++            }
++            ILAT_CLR => {
++                self.ilat &= !v;
++                true
++            }
++            IPMASK => {
++                self.ipmask = v;
++                true
++            }
++            _ => false,
++        }
++    }
++}
++
+ impl Machine for Emu {
+     fn reg_read(&mut self, off: u32, size: u8) -> u64 {
++        if off == regs::ICFG && size == 4 {
++            return self.icfg_read() as u64;
++        }
+         self.regs.read(off, size)
+     }
+ 
+     fn reg_write(&mut self, off: u32, size: u8, value: u64) {
++        if off == regs::ICFG && size == 4 {
++            self.set_icfg_value(value as u32);
++            return;
++        }
+         self.regs.write(off, size, value);
+     }
+ 
+     fn mem_read(&mut self, addr: u32, size: u8) -> u64 {
+-        let v = self.mem.read(addr, size);
++        if let Some(v) = self.mmio_read(addr, size) {
++            self.report_access(false, addr, size, v);
++            return v;
++        }
++        let mut v = self.mem.read(addr, size);
++        // Local boot-smoke shim: ready bit polled by __hw_spi_clk_div.
++        if addr == 0x0010_1000 {
++            v |= 0x20;
++        }
++        // Local boot-smoke shim: JL_SPI0 (0x1e1c00): CON ready bit 15 and
++        // BUF read returns the byte received from the fake SPI flash.
++        if addr == 0x001e_1c00 && size == 4 {
++            v |= 0x8000;
++        }
++        if addr == 0x001e_1c08 && size == 4 {
++            v = self.spi0_rx as u64;
++        }
+         self.report_access(false, addr, size, v);
+         v
+     }
+ 
+     fn mem_write(&mut self, addr: u32, size: u8, value: u64) {
++        if self.mmio_write(addr, size, value) {
++            self.report_access(true, addr, size, value);
++            return;
++        }
++        // Local boot-smoke shim: JL_TIMER0->CON at 0x001e0400. A timer started
++        // with BIT(0) sets the pending bit (BIT(15)) immediately so SDK
++        // udelay() polling loops terminate in the flat-memory emulator.
++        let mut value = value;
++        if addr == 0x001e_0400 && size == 4 && (value as u32 & 1) != 0 {
++            value |= 0x8000;
++        }
++        // Local boot-smoke shim: JL_SPI0 BUF (0x1e1c08). Each transfer is one
++        // byte to/from a very small fake SPI NOR flash. CON bit 12 selects a
++        // receive transfer (the driver writes 0xFF as dummy and reads BUF).
++        if addr == 0x001e_1c08 && size == 4 {
++            let con = self.mem.read(0x001e_1c00, 4) as u32;
++            let byte = value as u8;
++            if con & 0x1000 != 0 {
++                self.spi0_rx = if self.spi0_resp.is_empty() {
++                    0
++                } else {
++                    self.spi0_resp.remove(0)
++                };
++            } else {
++                match byte {
++                    // RDID (0x9F): JEDEC ID of the G7 Pro's 1 MiB NOR flash.
++                    0x9f => self.spi0_resp = vec![0xcd, 0x71, 0x14],
++                    // RDSR1/RDSR2: not busy, no protection bits set.
++                    0x05 | 0x35 => self.spi0_resp = vec![0x00],
++                    // 4-byte read (0x4B): unique-ID area, return zeros.
++                    0x4b => self.spi0_resp = vec![0x00; 16],
++                    _ => {}
++                }
++            }
++        }
+         self.mem.write(addr, size, value);
+         self.report_access(true, addr, size, value);
+     }
+diff --git a/crates/pi32v2-emu/src/regs.rs b/crates/pi32v2-emu/src/regs.rs
+index 57691ed..e7c26f2 100644
+--- a/crates/pi32v2-emu/src/regs.rs
++++ b/crates/pi32v2-emu/src/regs.rs
+@@ -18,7 +18,17 @@ pub const SPACE: usize = 0x400;
+ pub const R0: u32 = 0x000;
+ pub const SP: u32 = 0x138;
+ pub const PC: u32 = 0x13c;
++pub const RETI: u32 = 0x100;
++pub const RETE: u32 = 0x104;
++pub const RETX: u32 = 0x108;
+ pub const RETS: u32 = 0x10c;
++pub const SR4: u32 = 0x110;
++/// `icfg` — interrupt configuration/state (bit 9 = `sti` enable, bit 8 =
++/// second gate, low byte = active IRQ priority bits). Handled by the
++/// emulator rather than stored verbatim; see [`crate::Emu::icfg`].
++pub const ICFG: u32 = 0x12c;
++pub const USP: u32 = 0x130;
++pub const SSP: u32 = 0x134;
+ /// `psr` — the processor status register. Bit 1 is the carry: `clc` and
+ /// `stc` are the only forms in the specification that touch it, and they
+ /// write `psr[1,1]`. Nothing in the specification *produces* it; see
+@@ -131,7 +141,12 @@ mod tests {
+         assert_eq!(find("r0"), R0);
+         assert_eq!(find("sp"), SP);
+         assert_eq!(find("pc"), PC);
++        assert_eq!(find("reti"), RETI);
++        assert_eq!(find("rete"), RETE);
++        assert_eq!(find("retx"), RETX);
+         assert_eq!(find("rets"), RETS);
++        assert_eq!(find("sr4"), SR4);
++        assert_eq!(find("icfg"), ICFG);
+         assert_eq!(find("psr"), PSR);
+         assert_eq!(find("mult_addr"), MULT_ADDR);
+         assert_eq!(find("cres"), CRES);
+diff --git a/crates/pi32v2-emu/src/semext.rs b/crates/pi32v2-emu/src/semext.rs
+index 6c7f6d0..a17c7a4 100644
+--- a/crates/pi32v2-emu/src/semext.rs
++++ b/crates/pi32v2-emu/src/semext.rs
+@@ -90,6 +90,7 @@
+ 
+ use pi32v2_isa::ATTACH_LOC;
+ use pi32v2_isa::exec::{Flow, Machine};
++use pi32v2_isa::sub::{notpackedimm12_value, notpackedimm12_vendor_value, packedimm12_value, packedimm12_vendor_value};
+ 
+ use crate::regs;
+ 
+@@ -452,15 +453,17 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
+     // group 0; each handler tests the group it wants, so dispatch cheaply on
+     // the two that exist here rather than filtering once for all of them.
+     match hw[0] >> 13 {
+-        0 => return stack_list(hw, m),
++        0 => return stack_list(hw, m).or_else(|| special_stack_list(hw, m)),
+         5 => return short_shift(hw, m),
+         7 => {}
+         _ => return None,
+     }
+     if_block(hw, m)
+         .or_else(|| jump_grid(hw, next, m))
++        .or_else(|| derived_stack_ops(hw, m))
+         .or_else(|| min_max(hw, m))
+         .or_else(|| indexed_halfword(hw, m))
++        .or_else(|| indexed_word(hw, m))
+         .or_else(|| rotate(hw, m))
+         .or_else(|| stack_half_signed(hw, m))
+         .or_else(|| movz_is_signed(hw, m))
+@@ -473,6 +476,10 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
+         .or_else(|| bit_test_branch(hw, next, m))
+         .or_else(|| compare_branch(hw, next, m))
+         .or_else(|| move_bitmask(hw, m))
++        .or_else(|| derived_halfword_preinc_imm(hw, m))
++        .or_else(|| derived_mem_imm_op(hw, m))
++        .or_else(|| mem_bitops(hw, m))
++        .or_else(|| derived_byte_inc_imm(hw, m))
+ }
+ 
+ /// `mov eregA, #<replicated byte>` at `ins0011=96`, selector 1.
+@@ -505,6 +512,243 @@ fn move_bitmask(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
+     Some(Flow::Next)
+ }
+ 
++
++/// Derived fixed-width stack transfers that the specification has no
++/// p-code for: the four-byte `e8d1` (`{rets} = [sp++]`), `e8dc`
++/// (`[--sp] = {} (c)`) and `e8dd` (`[--sp] = {rets} (c)`) forms.
++///
++/// With a zero register bitmap (`hw1 == 0`) these are single-word transfers:
++/// `e8d1` pops the return-address register, `e8dd` pushes it, and `e8dc`
++/// pushes nothing. A non-zero bitmap lists r0..r15 in addition to `rets`
++/// (see `derived.ext` forms 1-3 and 3518-3520); that order is not needed by
++/// the firmware under test yet and raises `NoSemantics` rather than guessing.
++fn derived_stack_ops(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    match hw[0] {
++        0xe8d1 => {
++            if hw[1] != 0 {
++                return None;
++            }
++            let sp = m.reg_read(regs::SP, 4) as u32;
++            let rets = m.mem_read(sp, 4);
++            m.reg_write(regs::SP, 4, sp.wrapping_add(4) as u64);
++            m.reg_write(regs::RETS, 4, rets);
++            Some(Flow::Next)
++        }
++        0xe8dc => {
++            if hw[1] != 0 {
++                return None;
++            }
++            Some(Flow::Next)
++        }
++        0xe8dd => {
++            if hw[1] != 0 {
++                return None;
++            }
++            let sp = (m.reg_read(regs::SP, 4) as u32).wrapping_sub(4);
++            let rets = m.reg_read(regs::RETS, 4);
++            m.mem_write(sp, 4, rets);
++            m.reg_write(regs::SP, 4, sp as u64);
++            Some(Flow::Next)
++        }
++        _ => None,
++    }
++}
++
++/// Derived halfword load/store with immediate pre-increment:
++/// `h[++rB=imm] = rA`, `h[++rB=imm] = rA.h`, `rA = h[++rB=imm] (u/s)`.
++/// Forms 3689..3692 in `extensions/derived.ext`; the displacement is applied
++/// as a byte offset to the pointer on every access (negative values allowed).
++fn derived_halfword_preinc_imm(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    let (hw0, hw1) = (hw[0], hw[1]);
++    if hw0 & 0xfffc != 0xed58 && hw0 & 0xfffc != 0xed5c {
++        return None;
++    }
++    let high = hw0 & 0x0004 != 0;
++    let store = hw1 & 1 != 0;
++    let reg_a = (hw1 >> 12) & 0xf;
++    let reg_b = (hw1 >> 4) & 0xf;
++    let imm = (((hw0 & 1) << 8) as i32)
++        - ((((hw0 >> 1) & 1) << 9) as i32)
++        + ((hw1 & 0x000e) as i32)
++        + ((((hw1 >> 8) & 0x0f) as i32) << 4);
++    let addr = (gpr_read(m, reg_b) as u32).wrapping_add(imm as u32);
++    gpr_write(m, reg_b, addr as u64);
++    if store {
++        let v = if high {
++            (gpr_read(m, reg_a) >> 16) & 0xffff
++        } else {
++            gpr_read(m, reg_a) & 0xffff
++        };
++        m.mem_write(addr, 2, v);
++    } else {
++        let v = m.mem_read(addr, 2);
++        let v = if high {
++            (v as u16 as i16 as i32 as u32) as u64
++        } else {
++            (v as u16) as u64
++        };
++        gpr_write(m, reg_a, v);
++    }
++    Some(Flow::Next)
++}
++
++
++fn sign_extend(v: u64, bits: u32) -> i32 {
++    let shift = 64 - bits;
++    ((v << shift) as i64 >> shift) as i32
++}
++
++/// `bitset [rA+imm8], rC` and `bitclr [rA+imm8], rC` — group 7,
++/// `ins0011=0x866`, selectors 0 and 3 in `hw1` bits 0..=1.
++///
++/// The specification's body writes `*addr = addr | (1 << rC)` (and
++/// `addr & ~(1 << rC)`), combining the base address rather than the word
++/// already at it. Both should be read-modify-write of `*addr`:
++/// `*addr |= (1 << rC)` / `*addr &= ~(1 << rC)`. `memory_init` fills the
++/// 480-bit `stack_mem` free bitmap with `bitset [r1+0], r2` at
++/// `0x1e03dac`; under the specification's reading every bitmap word becomes
++/// `0x8000868c`-style garbage and task creation cannot allocate stacks.
++fn mem_bitops(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    if hw[0] & 0xfff != 0x866 {
++        return None;
++    }
++    let set = match hw[1] & 3 {
++        0 => true,
++        3 => false,
++        _ => return None,
++    };
++    let reg_a = (hw[1] >> 12) & 0xf;
++    let reg_c = (hw[1] >> 8) & 0xf;
++    let imm8 = (hw[1] & 0xfc) as u32;
++    let addr = (gpr_read(m, reg_a) as u32).wrapping_add(imm8);
++    let old = m.mem_read(addr, 4) as u32;
++    let bit = 1u32 << ((gpr_read(m, reg_c) as u32) & 31);
++    let new = if set { old | bit } else { old & !bit };
++    m.mem_write(addr, 4, new as u64);
++    Some(Flow::Next)
++}
++
++/// Derived 32-bit memory read-modify-write with a base+immediate operand:
++/// `[rA+imm] op= imm12` (forms 3903..3909) for `+=`, `|=`, `^=`, `&=`.
++/// The un-scoped `[reg+off]` form is a 4-byte access.
++fn derived_mem_imm_op(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    let (hw0, hw1) = (hw[0], hw[1]);
++    let (op, imm): (&str, u32) = match hw0 & 0xffe0 {
++        0xeba0 => (
++            "+=",
++            m.packed_imm(
++                packedimm12_value(hw) as u64,
++                packedimm12_vendor_value(hw) as u64,
++            ) as u32,
++        ),
++        0xebe0 => (
++            "+=",
++            sign_extend((hw1 & 0x0fff) as u64, 12) as u32,
++        ),
++        _ => match hw0 & 0xffc0 {
++            0xeb80 => (
++                "+=",
++                m.packed_imm(
++                    packedimm12_value(hw) as u64,
++                    packedimm12_vendor_value(hw) as u64,
++                ) as u32,
++            ),
++            0xef00 => (
++                "|=",
++                m.packed_imm(
++                    packedimm12_value(hw) as u64,
++                    packedimm12_vendor_value(hw) as u64,
++                ) as u32,
++            ),
++            0xef40 => (
++                "^=",
++                m.packed_imm(
++                    packedimm12_value(hw) as u64,
++                    packedimm12_vendor_value(hw) as u64,
++                ) as u32,
++            ),
++            0xef80 => (
++                "&=",
++                m.packed_imm(
++                    packedimm12_value(hw) as u64,
++                    packedimm12_vendor_value(hw) as u64,
++                ) as u32,
++            ),
++            0xefc0 => (
++                "&=",
++                m.packed_imm(
++                    notpackedimm12_value(hw) as u64,
++                    notpackedimm12_vendor_value(hw) as u64,
++                ) as u32,
++            ),
++            _ => return None,
++        },
++    };
++    let reg = (hw1 >> 12) & 0xf;
++    let off = (hw0 & 0x000f) as i32 * 4
++        + (((hw0 >> 4) & 1) as i32) * 64
++        - (((hw0 >> 5) & 1) as i32) * 128;
++    let addr = (gpr_read(m, reg) as u32).wrapping_add(off as u32);
++    let old = m.mem_read(addr, 4) as u32;
++    let new = match op {
++        "+=" => old.wrapping_add(imm),
++        "|=" => old | imm,
++        "^=" => old ^ imm,
++        "&=" => old & imm,
++        _ => unreachable!(),
++    };
++    m.mem_write(addr, 4, new as u64);
++    Some(Flow::Next)
++}
++
++
++/// Derived byte load/store with immediate pre/post-increment (forms
++/// 3693..3695 and 3549/3550): `b[++rB=imm]`, `b[++rB=imm] (s)`,
++/// `b[rB++=imm] (u/s)`, `b[rB++=imm] = rA`.
++fn derived_byte_inc_imm(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    let (hw0, hw1) = (hw[0], hw[1]);
++    let (store, signed, pre) = if hw0 & 0xfffe == 0xee5a {
++        (true, false, true)
++    } else if hw0 & 0xfffe == 0xee5c {
++        (false, true, true)
++    } else if hw0 & 0xfffe == 0xeed0 {
++        (false, false, false)
++    } else if hw0 == 0xeed3 {
++        (true, false, false)
++    } else if hw0 == 0xeed5 {
++        (false, true, false)
++    } else {
++        return None;
++    };
++    let imm = ((hw1 & 0x000f) as i32)
++        + ((((hw1 >> 8) & 0x0f) as i32) << 4)
++        - ((hw0 & 1) as i32) * 256;
++    let reg_b = (hw1 >> 4) & 0xf;
++    let old = gpr_read(m, reg_b) as u32;
++    let addr = if pre { old.wrapping_add(imm as u32) } else { old };
++    if pre {
++        gpr_write(m, reg_b, addr as u64);
++    }
++    if store {
++        let reg_a = (hw1 >> 12) & 0xf;
++        let v = gpr_read(m, reg_a) & 0xff;
++        m.mem_write(addr, 1, v);
++    } else {
++        let reg_a = (hw1 >> 12) & 0xf;
++        let v = m.mem_read(addr, 1);
++        let v = if signed {
++            (v as u8 as i8 as i32 as u32) as u64
++        } else {
++            (v as u8) as u64
++        };
++        gpr_write(m, reg_a, v);
++    }
++    if !pre {
++        gpr_write(m, reg_b, old.wrapping_add(imm as u32) as u64);
++    }
++    Some(Flow::Next)
++}
++
+ /// `pushreg` on `mult_addr`: pre-decrement, then store.
+ fn push_word(m: &mut dyn Machine, v: u64) {
+     let addr = (m.reg_read(regs::MULT_ADDR, 4) as u32).wrapping_sub(4);
+@@ -520,6 +764,70 @@ fn pop_word(m: &mut dyn Machine) -> u64 {
+     v
+ }
+ 
++/// Short (two-byte) stack transfers of named special registers:
++/// `{...} = [sp++]` at `0x0490..=0x04bf` and `[--sp] = {...}` at
++/// `0x04c0..=0x04ff`. The low six bits of the encoding are the list
++/// bitmap, in special-register number order: reti (sr0), rete, retx,
++/// rets, sr4, psr (sr5).
++///
++/// The specification describes only `{psr, rets, reti}` (`0x04a9` /
++/// `0x04e9`); the rest decode through derived forms with no p-code, and
++/// the vendor compiler emits them in every interrupt prologue/epilogue
++/// (`[--sp] = {psr, reti}` is `e1 04`).
++///
++/// A push stores the printed list in order — highest-numbered register
++/// first, so the lowest-numbered register lands at the lowest address —
++/// and a pop reads the reverse, mirroring it. Pushing `psr` stores its old
++/// value and then clears its four flag bits, as measured on the FM-1
++/// (pi32v2-isa `docs/ISA.md`: "pushing it (not reading it) clears the
++/// flags").
++fn special_stack_list(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    let op = hw[0];
++    let (push, base) = if (0x04c0..=0x04ff).contains(&op) {
++        (true, 0x04c0u16)
++    } else if (0x0490..=0x04bf).contains(&op) {
++        (false, 0x0480u16)
++    } else {
++        return None;
++    };
++    let mask = (op - base) as u8;
++    // sr0..sr5; bit i of `mask` selects SREGS[i].
++    const SREGS: [u32; 6] = [
++        regs::RETI,
++        regs::RETE,
++        regs::RETX,
++        regs::RETS,
++        regs::SR4,
++        regs::PSR,
++    ];
++    let mut sp = m.reg_read(regs::SP, 4) as u32;
++    if push {
++        for i in (0..6).rev() {
++            if mask & (1 << i) == 0 {
++                continue;
++            }
++            let val = m.reg_read(SREGS[i], 4);
++            sp = sp.wrapping_sub(4);
++            m.mem_write(sp, 4, val);
++        }
++        if mask & (1 << 5) != 0 {
++            let psr = m.reg_read(regs::PSR, 4) & !0xf;
++            m.reg_write(regs::PSR, 4, psr);
++        }
++    } else {
++        for i in 0..6 {
++            if mask & (1 << i) == 0 {
++                continue;
++            }
++            let val = m.mem_read(sp, 4);
++            sp = sp.wrapping_add(4);
++            m.reg_write(SREGS[i], 4, val);
++        }
++    }
++    m.reg_write(regs::SP, 4, sp as u64);
++    Some(Flow::Next)
++}
++
+ /// The register-list rows the specification left half-written.
+ ///
+ /// Each row of the table needs two productions, because the list shape is
+@@ -1036,6 +1344,33 @@ fn indexed_halfword(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
+     Some(Flow::Next)
+ }
+ 
++/// The register-indexed word accesses — `ins0011=0xcd8`, selector 0xa/0xb.
++///
++/// The extracted IR for `lw rA, [rB+rC<<2]` has the shift bound to the sum
++/// (`(rB + rC) << 2`) rather than the index (`rB + (rC << 2)`), so the
++/// generated p-code reads the wrong address. `clang` emits this form for
++/// word jump tables (`lw r1, [r0+r1<<2]; goto r1`).
++fn indexed_word(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    if hw[0] & 0xfff != 0xcd8 {
++        return None;
++    }
++    let sel = hw[1] & 0xf;
++    if sel != 0xa && sel != 0xb {
++        return None;
++    }
++    let base = gpr_read(m, (hw[1] >> 4) & 0xf) as u32;
++    let index = gpr_read(m, (hw[1] >> 8) & 0xf) as u32;
++    let addr = base.wrapping_add(index << 2);
++    if sel == 0xa {
++        let v = m.mem_read(addr, 4);
++        gpr_write(m, hw[1] >> 12, v);
++    } else {
++        let v = gpr_read(m, hw[1] >> 12);
++        m.mem_write(addr, 4, v);
++    }
++    Some(Flow::Next)
++}
++
+ /// One of the ten comparisons the two conditional families share.
+ ///
+ /// They share more than the list: they share its *order*. The long-jump

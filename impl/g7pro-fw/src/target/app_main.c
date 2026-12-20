@@ -18,10 +18,9 @@ extern void memory_init(void);
 extern void os_init(void);
 extern void os_start(void);
 extern void os_time_dly(int ticks);
-/* Prebuilt system.a task_create takes (task, name) and looks up stack/prio
- * in task_info_table (the SDK task.h 3-arg prototype does not match the
- * library body). */
-extern int task_create(void (*task)(void *p), const char *name);
+/* Prebuilt system.a task_create takes (task, p, name) and looks up the
+ * priority/stack/qsize in task_info_table by name (task.h prototype). */
+extern int task_create(void (*task)(void *p), void *p, const char *name);
 extern void wdt_close(void);
 extern void port_init(void);
 extern void tick_timer_init(void);
@@ -33,7 +32,6 @@ extern void clk_init_osc_cap(u8 sel_l, u8 sel_r);
 extern void clk_voltage_init(u8 mode, u8 sys_dvdd, u8 pwr_mode, u8 vdc13);
 extern void power_init(const void *param);
 extern void request_irq(u8 index, u8 priority, void (*handler)(void), u8 cpu_id);
-extern void local_irq_enable(void);
 
 /* BR23 clock/power constants (asm/clock.h, asm/power/p33.h, power_interface.h). */
 #define G7_CLOCK_MODE_ADAPTIVE      0u
@@ -102,6 +100,22 @@ void exception_irq_handler(void)
     }
 }
 
+/* Open both global interrupt gates and clear the priority mask.
+ * icfg bit 9 is the sti/cli enable, bit 8 the second gate the hardware
+ * clears on IRQ entry (and restores on rti); cpu_irq_disabled() treats
+ * (icfg & 0x300) != 0x300 and IPMASK == 6 as disabled. */
+static void g7_irq_global_enable(void)
+{
+    u32 cfg;
+    __asm__ volatile("cli" ::: "memory");
+    *(volatile u32 *)0x0010f1a8u = 0u; /* q32DSP(0)->IPMASK */
+    __asm__ volatile("%0 = icfg" : "=r"(cfg) :: "memory");
+    cfg |= 0x300u;
+    __asm__ volatile("icfg = %0" :: "r"(cfg) : "memory");
+    __asm__ volatile("csync" ::: "memory");
+    __asm__ volatile("sti" ::: "memory");
+}
+
 static void g7_setup_arch(void)
 {
     memory_init();
@@ -114,13 +128,16 @@ static void g7_setup_arch(void)
     clk_voltage_init(G7_CLOCK_MODE_ADAPTIVE, G7_SYSVDD_VOL_SEL_126V,
                      G7_PWR_LDO15, G7_VDC13_VOL_SEL_140V);
     clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000u, 96000000u);
-    power_init(&g7_power_param);
 
+    /* Match stock setup_arch order: tick/sys timers (sys_timer_init sets up
+     * usr_timer_head list) before any usr_timer_add from power_init. */
     tick_timer_init();
     request_irq(G7_IRQ_EMUEXCPT_IDX, 2u, exception_irq_handler, 0u);
     request_irq(G7_IRQ_EXCEPTION_IDX, 2u, exception_irq_handler, 0u);
     sys_timer_init();
     (void)__crc16_mutex_init();
+    power_init(&g7_power_param);
+    g7_irq_global_enable();
 }
 
 static g7_profile_t g_profile;
@@ -128,7 +145,6 @@ static g7_profile_t g_profile;
 static void g7_app_core_task(void *arg)
 {
     (void)arg;
-    local_irq_enable();
     g7_profile_default(&g_profile);
     for (;;) {
         os_time_dly(100);
@@ -140,9 +156,8 @@ int main(void)
     wdt_close();
     os_init();
     g7_setup_arch();
-    task_create(g7_app_core_task, "app_core");
+    task_create(g7_app_core_task, NULL, "app_core");
     os_start();
-    local_irq_enable();
     for (;;) {
         __asm__ volatile("idle");
     }

@@ -124,3 +124,11 @@ char *strstr(const char *haystack, const char *needle)
 {
     return (char *)memmem(haystack, strlen(haystack), needle, strlen(needle));
 }
+
+/* MaskROM SFC helper: on hardware this resumes the XIP flash controller.
+ * The emulator keeps flash data mapped in the memory space, so there is
+ * nothing to resume. */
+void sfc_resume(uint32_t arg)
+{
+    (void)arg;
+}
