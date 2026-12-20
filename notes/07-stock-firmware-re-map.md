@@ -315,6 +315,62 @@ tiny event/state stubs; `0x1e0e1e8` handles `intent action == 2` by calling
 
 ## 4. Hardware bring-up, drivers, modes (map)
 
+### 4.0 PCB / package identification (photos + datasheets)
+
+Not derived from firmware; recorded here because it constrains the pin map.
+
+- **Board**: `SL-3103A-main-V1.22` (public issue #14), 24 MHz crystal per that
+  report; MCU package **QFN52 6x6 mm, 52 pins (13 flat pads per side)**, no
+  gull-wing leads. Initial vision QFN32/8-pins-per-side count was wrong and was
+  corrected on enhanced crops (`visioncrops/followup_mcu_*.png`).
+- **MCU marking**: JieLi logo + `XC1` (sideways); a faint second marking line
+  is present but illegible in the photo (character count/shape consistent with
+  `BP2M514` from issue #14). Stock firmware `CHIP_NAME=AC695X`,
+  `CHIP_VERSION=A,B,D,E,G`, `FLASH_SIZE=1M` (1 MiB verified via UBOOT dump,
+  flash ID `0xcd7114`).
+- **Commercial family match: AC6354B-class AC635N QFN52** (audio-less sibling
+  of AC695N). Public JieLi AC6354B datasheet (V1.0, 2021-06-02) confirms
+  QFN52 6x6 and its pin table exposes all pins stock firmware touches:
+  PA0-15 (incl. PA10, PA13-15), PB0-11, PC0-5/7, PR0/PR1, PC4=ADC10,
+  PA10=ADC3, etc. Counter-candidates rejected:
+  - AC6954C QFN52/LQFP52: no PA10, PA13, PA14, PA15, has PD2/PD3,
+    PC7=MIC_BIAS; incompatible with the stock key matrix/UART/ADC map.
+  - AC6956C QFN32 4x4: lacks most key-matrix/I2C/SPI/UART pins.
+  - AC6951C/AC6351D LQFP48: lack PA13-15 (and are LQFP, not QFN).
+  - AC6354B QFN52 has no bonded PD5, yet stock writes PORTD bit5 at
+    `0x1e0bf38`; same unbonded/other-board leftover class as other PD bits.
+  - Datasheet does not state flash capacity; AC695N table lists 1 M-byte
+    (8 Mbit) parts for this family, matching the unit's 1 MiB. Exact order
+    suffix remains open.
+- **Other visible parts**:
+  - 8-pin DFN/USON next to right-stick housing: AOS (Alpha & Omega) logo
+    `4C57AN`, line 2 `2518`; power MOSFET/load switch, **not flash/EEPROM**
+    (`visioncrops/followup_8pin_*.png`).
+  - SOT-23 near center screw marked `2TY` (likely S8550 PNP transistor).
+  - Small square 14/16-pin LGA/QFN in board center below Share: IMU
+    (marking illegible; firmware probe table suggests QMI8658 at 0x6a).
+  - Two large `100 10V FVK` 100 uF/10 V SMD capacitors near bottom center.
+  - No external SPI NOR flash, crystal, 24C64 EEPROM or SCC/auth package
+    visible in the three front-view photos; likely under stick housings,
+    behind board, or internal to the MCU. No legible test pads/debug UART
+    silkscreen in these views.
+  - Official FCC Internal Photos PDF (FCC ID `2AF9S-G7PRO`, doc ID 8420178,
+    3 pages, PDF sha256 `0b5c4e0486197af5c9bedb44ca0e96b610e170d42c854bf26f8e1402e29c0fa4`),
+    page 1 (extracted via Jina screenshot, `visioncrops/fcc_g7pro_internal_p1.png`)
+    shows the full top board + separated battery:
+    - `GAMESIR` silkscreen below right stick; no board model/version on top
+      (likely rear); MCU laser markings washed out at that photo distance
+      (QFN footprint consistent with QFN52).
+    - Connectors: USB-C top center, 3.5 mm audio jack bottom center, two
+      white 2-pin rumble-motor connectors left/right, separate battery
+      connector near left stick.
+    - Battery label: 1200 mAh, 4.44 Wh, 3.7 V, date `2023.03.31`.
+    - Several yellow SMD LEDs around Xbox button ring/below sticks; two
+      100 uF caps near right stick; no separate top-side IMU, SPI flash,
+      audio codec or motor-driver IC visible.
+    - Pages 2-3 were not yet extracted locally (likely rear board views and
+      the best remaining place to read 24C64/IMU/SCC/crystal/board silkscreen).
+
 ### 4.1 Board init and explicit GPIO configuration
 
 - Main board/pad init is in the `dongle` app START handler **`0x1e0baa4`**
@@ -2228,6 +2284,9 @@ Vendor-verified from `btstack` loop `0x1e0fefe` (event `0x400002` ->
   (`0xf980+0x5e4`) bit map, scan phase helper `0x1e08b92` (5 phases), P33 read
   helper `0x1e08b76`, pin pull-up setup and cleanup; power-on button log/flag
   handler `0x1e0c37a..0x1e0c454`.
+- Confirmed (photographic + datasheet): MCU is QFN52 6x6 marked `XC1`
+  (likely AC6354B-class AC635N), 8-pin AOS `4C57AN` is a MOSFET, no external
+  flash visible, IMU LGA/QFN present below Share (§4.0).
 - Explicit pin configuration sequence in §4.1 (register effects), P33/PR
   helper semantics (`0x1e07856/0x1e07878/0x1e078aa/0x1e078ce`) and the
   peripheral ownership map in §4.1.1: motor MCPWM pins/channels (PA0/PB0/PB7/
@@ -2264,8 +2323,8 @@ Vendor-verified from `btstack` loop `0x1e0fefe` (event `0x400002` ->
 **Inferred / hypotheses (do not treat as facts):**
 - hjc723 UART wire rate ≈500 kbaud (register/baud constant analysis, not
   measured); LY/RX inversion and stick center/span from code, not hardware.
-- QMI8658 is the populated IMU (driver/probe table exists, hardware not
-  checked).
+- QMI8658 is the populated IMU (driver/probe table exists; a small LGA/QFN
+  IMU is visible below Share in photo 2, marking illegible/not checked).
 - Key1/key2 polarity (scan code `0x1e08d00`), physical IDs 7/8=L3/R3,
   14/15=View/Menu, extra slots 16..19=IDs 17/31/18/32, M key bit22 combos
   and key2 report-flag consumers are decoded (§4.2). Physical labels of
@@ -2282,7 +2341,10 @@ Vendor-verified from `btstack` loop `0x1e0fefe` (event `0x400002` ->
   average + deadband decoded); exact stock out-of-range start/end scaling
   quirk; physical mapping of extra IDs 16/17/18/31/32 and key2 switches.
 - Trigger ADC slot calibration fields; end-stop PR pin mapping.
-- Actual populated IMU chip/address and whether SCC/auth chip is present.
+- Actual populated IMU chip/address, EEPROM 24C64 and SCC/auth chip presence
+  (none of their markings are visible in the three photos; needs rear-side
+  photos or an I2C scan). MCU package is now confirmed QFN52 and 8-pin
+  AOS `4C57AN` confirmed as power MOSFET, not flash/EEPROM (§4.0).
 - Which physical LED groups map to SPI1 RGB vs PLED/PA5; player LED bit map.
 - `h[320]` (`0xfc00`) writer (read ≥100 threshold; only unrelated G.726
   reference in app.dis).

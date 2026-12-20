@@ -1,6 +1,6 @@
 # GameSir G7 Pro + 2.4 GHz dongle — overview
 
-Status: **firmware acquisition and first-pass analysis done (2026-12-19)**. Device not modified.
+Status: **firmware acquisition, first-pass analysis and PCB identification done (2026-12-19)**. Device not modified.
 
 ## Target
 
@@ -17,8 +17,38 @@ Status: **firmware acquisition and first-pass analysis done (2026-12-19)**. Devi
 ## Hardware / SoC
 
 - Controller mainboard: `SL-3103A-main-V1.22` (public report, see
-  kagaimiq/jielie issue #14), 24 MHz crystal, MCU marking `XC1 / BP2M514`
-  52-pin, firmware family **AC695X** (JieLi **BR23**, `pi32v2` core, 1 MB flash).
+  kagaimiq/jielie issue #14), 24 MHz crystal, MCU marking `XC1 / BP2M514`,
+  **QFN52 6x6 mm, 13 flat pads/side** (not QFN32/LQFP; re-verified on
+  close-up crops and consistent with the issue #14 52-pin report).
+- MCU family: firmware `CHIP_NAME=AC695X`, `CHIP_VERSION=A,B,D,E,G`,
+  **JieLi BR23** (`pi32v2` DSP core, 1 MiB flash internally; no external
+  flash IC visible). The bonded pin set matches **AC6354B-class AC635N**
+  (audio-less AC695N sibling) QFN52: it exposes PA10, PA13-15, PC0-2/3/4/5/7,
+  PB4/PB6, PR0/PR1 and all motor/ADC pads used by stock firmware. AC6954C
+  lacks PA10/PA13-15 and AC6956C-QFN32 has far fewer pins. Exact commercial
+  flash-size/order suffix is still unconfirmed (the AC6354B datasheet does not
+  state flash size; the unit reports 1 MiB / 8 Mbit).
+- PCB observations (three supplied photos + enhanced crops; no hardware
+  modified):
+  - MCU: JieLi logo + `XC1`; faint second line present but illegible (shape
+    consistent with `BP2M514`), QFN52 flat pads, no gull-wing leads.
+  - 8-pin IC by the thumbstick housing: Alpha & Omega (AOS) marking
+    `4C57AN` (line 2 `2518`), **DFN/USON power MOSFET/load switch, not
+    flash or EEPROM**.
+  - 3-pin SOT-23 near the center screw marked `2TY` (likely S8550 PNP
+    transistor).
+  - Small 14/16-pin LGA/QFN IMU in the center of the board below Share
+    (marking illegible); two `100 10V FVK` 100 uF/10 V SMD caps; no
+    external SPI NOR flash or crystal visible in these front views. IMU,
+    EEPROM 24C64, SCC/auth chip and crystal are on hidden/reverse areas or
+    under the stick housings.
+  - No test pads or debug UART headers legible in these three views.
+  - Official FCC Internal Photos (doc 8420178) page 1 shows the full top
+    board: `GAMESIR` silkscreen, USB-C (top center), 3.5 mm jack (bottom
+    center), two rumble-motor connectors, battery connector, yellow SMD LEDs,
+    and the 1200 mAh 3.7 V battery (`2023.03.31`). No separate top-side IMU,
+    SPI flash, audio codec or motor driver visible; MCU markings washed out.
+    Pages 2-3 (likely rear views) not yet extracted.
 - Dongle: also **JieLi AC695X (BR23)** in `apps/dongle` configuration,
   512 KB flash per `isd_config.ini` (the `.ufw` carries four flash images for
   the supported chip variants A/B/D + loader).
@@ -108,8 +138,11 @@ firmware. See `05-hardware-update-path-and-backup.md`.
 - For firmware dumping/flashing tests: connect controller by USB-C cable
   directly to `cpc` (not only through dongle) and press button combos when
   asked (SHARE+MENU etc.).
-- High-res PCB photos (both sides), chip marking confirmation (`XC1 /
-  BP2M514`), and confirmation whether the 8-pin part is flash/EEPROM.
+- PCB: front-view photos identify the MCU as QFN52 (`XC1`, likely
+  AC6354B-class) and the adjacent 8-pin AOS `4C57AN` as a power MOSFET. Still
+  useful: high-res photos of both board sides (or the FCC internal-photos
+  PDF, 3 pages) to read the IMU/EEPROM/SCC markings, locate the 24 MHz
+  crystal, verify exact MCU second line/suffix, and find any UART/test pads.
 - Confirm whether Windows can pair controller Bluetooth directly; test stock
   Android-mode keyboard/mouse over BT.
 - Any preference/constraint on opening the controller / soldering (for UART or
