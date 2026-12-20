@@ -16,6 +16,8 @@
  *   eedump <addr> <len>       -> bounded EEPROM hex dump (max 256 B, 16 B/line)
  *   dump <addr> <len>         -> bounded RAM/flash hex dump (max 256 B, 16 B/line)
  *   pins                      -> raw PORTA..D and P33 PR register dump
+ *   keys                      -> last raw scan snapshot/decoded masks
+ *   pa1 <0|1> / pa13 <0|1>    -> drive PORTA bit 1/13 and report inputs
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -303,6 +305,28 @@ static void g7_log_pins(void)
            (unsigned)p33_rx_1byte(0x809Du));
 }
 
+extern volatile u32 g7_key1_raw;
+extern volatile u32 g7_key2_raw;
+extern volatile u32 g7_key1_changed;
+extern volatile u32 g7_key1_logical;
+extern volatile u32 g7_key_scan_count;
+extern volatile u32 g7_scan_pre;
+extern volatile u32 g7_scan_phases[5];
+extern volatile u32 g7_scan_key2;
+
+static void g7_log_keys(void)
+{
+    g7_log("keys: raw1=%08x raw2=%x chg=%08x log=%08x n=%u",
+           (unsigned)g7_key1_raw, (unsigned)g7_key2_raw,
+           (unsigned)g7_key1_changed, (unsigned)g7_key1_logical,
+           (unsigned)g7_key_scan_count);
+    g7_log("scan: pre=%04x p0=%04x p1=%04x p2=%04x p3=%04x p4=%04x k2=%04x",
+           (unsigned)g7_scan_pre, (unsigned)g7_scan_phases[0],
+           (unsigned)g7_scan_phases[1], (unsigned)g7_scan_phases[2],
+           (unsigned)g7_scan_phases[3], (unsigned)g7_scan_phases[4],
+           (unsigned)g7_scan_key2);
+}
+
 static void g7_log_pa1(const char *args)
 {
     const char *p = args;
@@ -322,6 +346,25 @@ static void g7_log_pa1(const char *args)
            (unsigned)porta[2], (unsigned)porta[3]);
 }
 
+static void g7_log_pa13(const char *args)
+{
+    const char *p = args;
+    u32 v = 0;
+    if (!g7_parse_hex(&p, &v) || v > 1u) {
+        g7_log("pa13: usage: pa13 <0|1>");
+        return;
+    }
+    volatile u32 *porta = (volatile u32 *)0x001E5000u;
+    if (v) {
+        porta[0] |= 0x2000u;
+    } else {
+        porta[0] &= ~0x2000u;
+    }
+    g7_log("pa13: set=%u out=%08x in=%08x dir=%08x die=%08x",
+           (unsigned)v, (unsigned)porta[0], (unsigned)porta[1],
+           (unsigned)porta[2], (unsigned)porta[3]);
+}
+
 static void g7_log_command(char *cmd)
 {
     char *c = cmd;
@@ -332,7 +375,8 @@ static void g7_log_command(char *cmd)
         return;
     }
     if (g7_strcmp(c, "help") == 0) {
-        g7_log("cmds: help | boot | reset | pins | eeprom | eedump | dump | reprobe | iicdiag | pa1");
+        g7_log("cmds: help boot reset pins keys eeprom eedump dump");
+        g7_log("cmds: reprobe iicdiag pa1 <0|1> pa13 <0|1>");
     } else if (g7_strcmp(c, "boot") == 0) {
         g7_log("cmd: entering UBOOT");
         g7_request_isp(G7_ISP_REASON_BOOT_CMD);
@@ -346,6 +390,8 @@ static void g7_log_command(char *cmd)
                (unsigned)g7_eeprom_status);
     } else if (g7_strcmp(c, "pins") == 0) {
         g7_log_pins();
+    } else if (g7_strcmp(c, "keys") == 0) {
+        g7_log_keys();
     } else if (g7_strcmp(c, "reprobe") == 0) {
         g7_eeprom_boot_read();
         g7_log("reprobe: status=%u init_rc=%u present=%u timeouts=%u",
@@ -360,6 +406,9 @@ static void g7_log_command(char *cmd)
     } else if (g7_strncmp(c, "pa1", 3) == 0 &&
                (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
         g7_log_pa1(c + 3);
+    } else if (g7_strncmp(c, "pa13", 4) == 0 &&
+               (c[4] == ' ' || c[4] == '\t' || c[4] == '\0')) {
+        g7_log_pa13(c + 4);
     } else if (g7_strncmp(c, "eedump", 6) == 0 &&
                (c[6] == ' ' || c[6] == '\t' || c[6] == '\0')) {
         g7_log_eedump(c + 6);

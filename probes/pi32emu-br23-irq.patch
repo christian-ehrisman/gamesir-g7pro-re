@@ -1006,7 +1006,7 @@ index 57691ed..e7c26f2 100644
          assert_eq!(find("mult_addr"), MULT_ADDR);
          assert_eq!(find("cres"), CRES);
 diff --git a/crates/pi32v2-emu/src/semext.rs b/crates/pi32v2-emu/src/semext.rs
-index 6c7f6d0..0a4a999 100644
+index 6c7f6d0..08f84a1 100644
 --- a/crates/pi32v2-emu/src/semext.rs
 +++ b/crates/pi32v2-emu/src/semext.rs
 @@ -90,6 +90,7 @@
@@ -1017,7 +1017,7 @@ index 6c7f6d0..0a4a999 100644
  
  use crate::regs;
  
-@@ -342,6 +343,30 @@ pub static DEFECTS: &[Defect] = &[
+@@ -342,6 +343,62 @@ pub static DEFECTS: &[Defect] = &[
                 found it: clang emits it as `+ -2864` after folding a shift. \
                 Finding 13",
      },
@@ -1045,10 +1045,42 @@ index 6c7f6d0..0a4a999 100644
 +               pointer write-back, and its signed stores write the upper \
 +               halfword of `eregA` (`rA.h`). Finding 16",
 +    },
++    // ───── the halfword/byte base+immediate displacements, ins0411=0xd5/0xe5 ─────
++    // The load forms `lh.z`/`lh.s` at lines 285 and 331 share the same
++    // misread displacement (the vendor's signed two-bit high part, bit 2
++    // signed/high selector, and halfword-1 bits 1..=3 shifted by one), but
++    // with a load and the harness's 0x80-periodic memory pattern their only
++    // difference is a -512 address shift that the pattern cannot show, so
++    // they are not listed as separate `DEFECTS` entries here.
++    Defect {
++        spec_src: "pi32v2_ins_loadstore.sinc:650",
++        witness: "53 ed ef 0f",
++        spec_says: "sh r0, [r14 + 0x3fe]",
++        vendor_says: "h[r14+-2] = r0",
++        kind: "the store half of the same base+immediate halfword row: its \
++               `imm9s` action reads halfword-0 bits 0..=2 (`imm0002s`, \
++               including the signed/high selector at bit 2) as an unsigned \
++               three-bit high part, and halfword-1 bits 1..=3 as \
++               `imm1719`; contrast the post-increment family, whose handler \
++               already uses the signed two-bit field. This witness was the \
++               store that landed at 0xb4f4 instead of 0xb0f4 in the \
++               emulated firmware",
++    },
++    Defect {
++        spec_src: "pi32v2_ins_loadstore.sinc:435",
++        witness: "50 ee ee 0f",
++        spec_says: "lb.z r0, [r14 + 0xf0e]",
++        vendor_says: "r0 = b[r14+254] (u)",
++        kind: "`lb.z eregA, [eregB + imm16]` at `ins0411=0xe5` splices its \
++               immediate one nibble too high (`imm2427 << 8` instead of \
++               `imm2427 << 4`); halfword-0 bit 0 is a -256 displacement \
++               bias, not an immediate bit, and the byte load/store rows use \
++               bits 1..=2 as operation selector",
++    },
      // The eight single-register shifts. The count field is biased -- it
      // carries 1..=31 and spends its zero on 32, the one count it could not
      // otherwise reach -- and all eight forms read it raw, so a full-width
-@@ -452,15 +477,18 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
+@@ -452,15 +509,18 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
      // group 0; each handler tests the group it wants, so dispatch cheaply on
      // the two that exist here rather than filtering once for all of them.
      match hw[0] >> 13 {
@@ -1069,18 +1101,20 @@ index 6c7f6d0..0a4a999 100644
          .or_else(|| rotate(hw, m))
          .or_else(|| stack_half_signed(hw, m))
          .or_else(|| movz_is_signed(hw, m))
-@@ -473,6 +501,10 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
+@@ -473,6 +533,12 @@ pub fn exec(hw: &[u16; 3], next: u32, m: &mut dyn Machine) -> Option<Flow> {
          .or_else(|| bit_test_branch(hw, next, m))
          .or_else(|| compare_branch(hw, next, m))
          .or_else(|| move_bitmask(hw, m))
++        .or_else(|| derived_halfword_base_imm(hw, m))
 +        .or_else(|| derived_halfword_preinc_imm(hw, m))
 +        .or_else(|| derived_mem_imm_op(hw, m))
 +        .or_else(|| mem_bitops(hw, m))
++        .or_else(|| derived_byte_base_imm(hw, m))
 +        .or_else(|| derived_byte_inc_imm(hw, m))
  }
  
  /// `mov eregA, #<replicated byte>` at `ins0011=96`, selector 1.
-@@ -505,6 +537,296 @@ fn move_bitmask(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
+@@ -505,6 +571,392 @@ fn move_bitmask(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
      Some(Flow::Next)
  }
  
@@ -1124,6 +1158,60 @@ index 6c7f6d0..0a4a999 100644
 +        }
 +        _ => None,
 +    }
++}
++
++/// Derived halfword load/store with a base register plus two's-complement
++/// displacement: `rA = h[rB+imm] (u/s)` and `h[rB+imm] = rA` / `= rA.h`.
++///
++/// The specification's `lh.z`/`lh.s`/`sh` forms at
++/// `pi32v2_ins_loadstore.sinc:285,650` read the fields wrong (and have no
++/// signed/high variants at all). Measured against the vendor disassembler:
++///
++/// ```text
++/// halfword 0   bits 0..1    signed two-bit high displacement, weight 256
++///              bit 2        0 unsigned load / low store, 1 signed / store rA.h
++///              bit 3        0 base+immediate, 1 pre-increment (handled below)
++/// halfword 1   bit 0        store selector
++///              bits 1..3    displacement low byte, weights 2, 4, 8
++///              bits 4..7    base register eregB
++///              bits 8..11   displacement low byte, weights 16..128
++///              bits 12..15  data/result register eregA
++/// ```
++///
++/// Witness: `53 ed ef 0f` = `h[r14+-2] = r0`, which the specification reads
++/// as `[r14 + 0x3fe]` because it treats the selector bits as part of the
++/// immediate.
++fn derived_halfword_base_imm(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    let (hw0, hw1) = (hw[0], hw[1]);
++    if hw0 & 0xfff8 != 0xed50 {
++        return None;
++    }
++    let high = hw0 & 0x0004 != 0;
++    let store = hw1 & 1 != 0;
++    let reg_a = (hw1 >> 12) & 0xf;
++    let reg_b = (hw1 >> 4) & 0xf;
++    let imm = (((hw0 & 1) << 8) as i32)
++        - ((((hw0 >> 1) & 1) << 9) as i32)
++        + ((hw1 & 0x000e) as i32)
++        + ((((hw1 >> 8) & 0x0f) as i32) << 4);
++    let addr = (gpr_read(m, reg_b) as u32).wrapping_add(imm as u32);
++    if store {
++        let v = if high {
++            (gpr_read(m, reg_a) >> 16) & 0xffff
++        } else {
++            gpr_read(m, reg_a) & 0xffff
++        };
++        m.mem_write(addr, 2, v);
++    } else {
++        let v = m.mem_read(addr, 2);
++        let v = if high {
++            (v as u16 as i16 as i32 as u32) as u64
++        } else {
++            (v as u16) as u64
++        };
++        gpr_write(m, reg_a, v);
++    }
++    Some(Flow::Next)
 +}
 +
 +/// Derived halfword load/store with immediate pre-increment:
@@ -1327,6 +1415,48 @@ index 6c7f6d0..0a4a999 100644
 +}
 +
 +
++/// Byte load/store with a base register plus displacement:
++/// `rA = b[rB+imm] (u/s)` and `b[rB+imm] = rA`.
++///
++/// Covers both the specification's `lb`/`sb` forms and the derived rows:
++/// the vendor reads halfword-0 bit 0 as a -256 displacement bias and bits
++/// 1..2 as the operation (0 unsigned load, 1 store, 2 signed load); the
++/// specification's `lb.z eregA, [eregB + imm16]` at
++/// `pi32v2_ins_loadstore.sinc:435` splices the immediate one nibble too high
++/// (witness `50 ee ee 0f`: spec says `[r14 + 0xf0e]`, vendor `[r14 + 254]`).
++/// The displacement low byte sits in halfword-1 bits 0..3 and 8..11; the
++/// register fields are 4..7 (base) and 12..15 (value/result).
++fn derived_byte_base_imm(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
++    let (hw0, hw1) = (hw[0], hw[1]);
++    if hw0 & 0xfff8 != 0xee50 {
++        return None;
++    }
++    let (store, signed) = match (hw0 >> 1) & 3 {
++        0 => (false, false),
++        1 => (true, false),
++        2 => (false, true),
++        // 0xee56/0xee57 belong to another instruction.
++        _ => return None,
++    };
++    let imm = (((hw1 & 0x000f) | ((hw1 >> 4) & 0x00f0)) as i32) - (((hw0 & 1) as i32) << 8);
++    let reg_b = (hw1 >> 4) & 0xf;
++    let reg_a = (hw1 >> 12) & 0xf;
++    let addr = (gpr_read(m, reg_b) as u32).wrapping_add(imm as u32);
++    if store {
++        let v = gpr_read(m, reg_a) & 0xff;
++        m.mem_write(addr, 1, v);
++    } else {
++        let v = m.mem_read(addr, 1);
++        let v = if signed {
++            (v as u8 as i8 as i32 as u32) as u64
++        } else {
++            (v as u8) as u64
++        };
++        gpr_write(m, reg_a, v);
++    }
++    Some(Flow::Next)
++}
++
 +/// Derived byte load/store with immediate pre/post-increment (forms
 +/// 3693..3695 and 3549/3550): `b[++rB=imm]`, `b[++rB=imm] (s)`,
 +/// `b[rB++=imm] (u/s)`, `b[rB++=imm] = rA`.
@@ -1377,7 +1507,7 @@ index 6c7f6d0..0a4a999 100644
  /// `pushreg` on `mult_addr`: pre-decrement, then store.
  fn push_word(m: &mut dyn Machine, v: u64) {
      let addr = (m.reg_read(regs::MULT_ADDR, 4) as u32).wrapping_sub(4);
-@@ -520,6 +842,70 @@ fn pop_word(m: &mut dyn Machine) -> u64 {
+@@ -520,6 +972,70 @@ fn pop_word(m: &mut dyn Machine) -> u64 {
      v
  }
  
@@ -1448,7 +1578,7 @@ index 6c7f6d0..0a4a999 100644
  /// The register-list rows the specification left half-written.
  ///
  /// Each row of the table needs two productions, because the list shape is
-@@ -1036,6 +1422,33 @@ fn indexed_halfword(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
+@@ -1036,6 +1552,33 @@ fn indexed_halfword(hw: &[u16; 3], m: &mut dyn Machine) -> Option<Flow> {
      Some(Flow::Next)
  }
  
@@ -1482,7 +1612,7 @@ index 6c7f6d0..0a4a999 100644
  /// One of the ten comparisons the two conditional families share.
  ///
  /// They share more than the list: they share its *order*. The long-jump
-@@ -2412,6 +2825,65 @@ mod tests {
+@@ -2412,6 +2955,174 @@ mod tests {
          }
      }
  
@@ -1543,6 +1673,115 @@ index 6c7f6d0..0a4a999 100644
 +        // `0xfdd0` is not this family (halfword-0 bit 12 must be clear).
 +        let mut m = Bare::default();
 +        assert!(postinc_halfword(&[0xfdd0, hw1_load, 0], &mut m).is_none());
++    }
++
++    /// Halfword base+displacement family (`hw0 & 0xfff8 == 0xed50`),
++    /// including the witness `53 ed ef 0f` = `h[r14+-2] = r0`.
++    #[test]
++    fn the_halfword_base_offset_family_matches_the_vendor_fields() {
++        // Witness that blocked the firmware emulator after the diagnostics
++        // change: r14=0xb0f6, r0=0x0202 must store at 0xb0f4, not 0xb4f4.
++        let mut m = Bare::default();
++        m.regs.set_gpr(14, 0xb0f6);
++        m.regs.set_gpr(0, 0x0000_0202);
++        assert_eq!(exec(&[0xed53, 0x0fef, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0xb0f4, 2), 0x0202);
++        assert_eq!(m.regs.gpr(14), 0xb0f6, "load/store must not modify base");
++
++        // Every low-nibble row 0..=7: signed two-bit high displacement,
++        // bit 2 selecting signed load / high-half store, bit 0 of hw1 store.
++        for low in 0u16..8 {
++            let hw0 = 0xed50 | low;
++            let high = low & 4 != 0;
++            let high_disp: i32 = match low & 3 {
++                0 => 0,
++                1 => 256,
++                2 => -512,
++                _ => -256,
++            };
++            let hw1_load: u16 = (3 << 12) | (5 << 4) | 0x0a; // rA=3, rB=5, +10
++            let addr = 0x1000u32.wrapping_add(high_disp as u32).wrapping_add(10);
++
++            // Load: unsigned zero-extends, signed sign-extends.
++            let mut m = Bare::default();
++            m.regs.set_gpr(5, 0x1000);
++            m.regs.set_gpr(3, 0xdead_beef);
++            m.mem_write(addr, 2, 0x80ff);
++            assert_eq!(exec(&[hw0, hw1_load, 0], 0, &mut m), Some(Flow::Next));
++            let want: u32 = if high { 0xffff_80ff } else { 0x80ff };
++            assert_eq!(m.regs.gpr(3), want, "load hw0={hw0:#06x}");
++            assert_eq!(m.regs.gpr(5), 0x1000, "load modified base hw0={hw0:#06x}");
++
++            // Store: low half (unsigned) or high half (signed selector).
++            let mut m = Bare::default();
++            m.regs.set_gpr(5, 0x1000);
++            m.regs.set_gpr(3, 0x1234_abcd);
++            m.mem_write(addr, 2, 0x5555);
++            assert_eq!(exec(&[hw0, hw1_load | 1, 0], 0, &mut m), Some(Flow::Next));
++            let want_stored = if high { 0x1234u64 } else { 0xabcdu64 };
++            assert_eq!(m.mem_read(addr, 2), want_stored, "store hw0={hw0:#06x}");
++            assert_eq!(m.regs.gpr(5), 0x1000, "store modified base hw0={hw0:#06x}");
++            assert_eq!(m.regs.gpr(3), 0x1234_abcd, "store clobbered rA");
++        }
++    }
++
++    /// Byte base+displacement family (`hw0 & 0xfff8 == 0xee50`), both the
++    /// specification rows and the derived rows, including the witness
++    /// `50 ee ee 0f` = `r0 = b[r14+254] (u)`.
++    #[test]
++    fn the_derived_byte_base_offset_family_loads_and_stores() {
++        // Specification-form witness: immediate is 0xfe, not 0xf0e.
++        let mut m = Bare::default();
++        m.regs.set_gpr(14, 0x300);
++        m.mem_write(0x3fe, 1, 0x5a);
++        assert_eq!(exec(&[0xee50, 0x0fee, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.regs.gpr(0), 0x5a, "ee50 unsigned load at +0xfe");
++
++        // Even low nibble: no -256 bias. 0xee52 store, 0xee54 signed load.
++        let mut m = Bare::default();
++        m.regs.set_gpr(14, 0x300);
++        m.regs.set_gpr(0, 0x1234_56ef);
++        assert_eq!(exec(&[0xee52, 0x0fee, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0x3fe, 1), 0xef, "ee52 store at +0xfe");
++        let mut m = Bare::default();
++        m.regs.set_gpr(14, 0x300);
++        m.mem_write(0x3fe, 1, 0x80);
++        assert_eq!(exec(&[0xee54, 0x0fee, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.regs.gpr(0), 0xffff_ff80, "ee54 signed load at +0xfe");
++
++        let mut m = Bare::default();
++        m.regs.set_gpr(14, 0x300);
++        m.mem_write(0x2fe, 1, 0x80);
++        m.mem_write(0x2ff, 1, 0x7f);
++        assert_eq!(exec(&[0xee51, 0x0fee, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.regs.gpr(0), 0x80, "witness unsigned load");
++        assert_eq!(m.regs.gpr(14), 0x300, "load must not touch r14");
++        // Signed variant sign-extends: same displacement, r3 = b[r5-2].
++        let mut m = Bare::default();
++        m.regs.set_gpr(5, 0x300);
++        m.mem_write(0x2fe, 1, 0x80);
++        let hw1 = (3 << 12) | (5 << 4) | ((0x0f << 8) | 0x0e);
++        assert_eq!(exec(&[0xee55, hw1, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.regs.gpr(3), 0xffff_ff80, "signed load");
++        // Unsigned load zero-extends, displacement 0xff - 256 = -1.
++        let mut m = Bare::default();
++        m.regs.set_gpr(5, 0x300);
++        m.mem_write(0x2ff, 1, 0xab);
++        let hw1_m1 = (3 << 12) | (5 << 4) | ((0x0f << 8) | 0x0f);
++        assert_eq!(exec(&[0xee51, hw1_m1, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.regs.gpr(3), 0xab, "unsigned load");
++        // Store: b[r14-2] = r0.
++        let mut m = Bare::default();
++        m.regs.set_gpr(14, 0x400);
++        m.regs.set_gpr(0, 0x1234_56ef);
++        m.mem_write(0x3fe, 1, 0);
++        assert_eq!(exec(&[0xee53, 0x0fee, 0], 0, &mut m), Some(Flow::Next));
++        assert_eq!(m.mem_read(0x3fe, 1), 0xef);
++        assert_eq!(m.regs.gpr(14), 0x400);
++        // 0xee56/0xee57 are not this family.
++        let mut m = Bare::default();
++        assert!(derived_byte_base_imm(&[0xee56, 0x0fee, 0], &mut m).is_none());
++        assert!(derived_byte_base_imm(&[0xee57, 0x0fee, 0], &mut m).is_none());
 +    }
 +
      /// The inline `bitmask` constant, against the vendor's own splice.

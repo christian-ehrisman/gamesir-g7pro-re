@@ -660,10 +660,14 @@ guard: stable after 300 scans      (at 3.090 s)
   `out=00004020`, `raw1=0 changed=0003c000 accepted=0 logical=0`,
   `ioB in=00000a76`. RAM dump after `pa1 1`: `4a8c: 00 c0 03 00 ... 0f 00 00`
   (`g7_key1_raw=0x3c000`, `g7_key1_logical=0xf00`); after `pa1 0` it clears.
-- **Face buttons active-high confirmed:** with PA1 low, bits 14..17
-  (`PA15/PR0/PB2/PB1`) are idle low and high = pressed, matching the stock
-  scan decoder and emulator model; `logical` maps IDs 9..12 to `0xf00`.
-  The earlier scan-time pin discrepancy was PA1 high, not a decoder bug.
+- **Face-button polarity (partly live-confirmed):** with PA1 low and the
+  scanner's PA13-high pre-phase, `PA15/PR0/PB2/PB1` idle LOW and A (PA15)
+  press sets key1 bit14 (`0x4000`) live; driving PA1 high forces all four
+  face bits high (`raw1=0x3c000`/`logical=0xf00`), so the earlier wording
+  "all face buttons active-high confirmed" was premature. Live physical
+  capture has only confirmed bit14=A; bits 15/16/17 = B/X/Y remain
+  stock-decoded labels pending a live capture of those three buttons.
+  `logical` maps IDs 9..12 to `0xf00`.
 - **EEPROM live:** `status=1 init_rc=0 present=1 timeouts=0`,
   sensor record `02 6a a6`, `sentinel=1`; `reprobe` repeats identically;
   `eedump 0x1840 16` returns `02 6a a6 ff ...` (rest erased). No writes.
@@ -687,8 +691,67 @@ guard: stable after 300 scans      (at 3.090 s)
   last[0]=0x08 (stable) early=0.
 - Console commands verified live (USART CDC open drains ring): `help`,
   `pins`, `eeprom`, `eedump <addr> <len>`, `dump <addr> <len>`, `reprobe`,
-  `iicdiag`, `pa1 <0|1>`. `boot`, `reset` and combo/crash-loop checks still
-  need destructive/reboot tests.
+  `iicdiag`, `pa1 <0|1>`. The `boot` command was also verified live: it left
+  CDC, re-enumerated as `4c4a:2342` `BR23UBOOT1.00`, and `vm-write` succeeded.
+  `reset` via console and Home+Options combo/crash-loop guard across resets
+  still need dedicated reboot tests.
+
+## Second flash: key diagnostics image (2026-12-19)
+
+The diagnostics image added raw key-change logging (`k1 != prev_k1 || k2 !=
+prev_k2`, independent of debounce), `keys` (raw/accepted/changed/logical +
+last scan snapshot) and `pa13 <0|1>` console commands, and exported
+`g7_scan_pre`/`g7_scan_phases[5]`/`g7_scan_key2` from `g7_board_key_scan()`.
+Build: `g7pro.bin` 58,888 B sha256
+`9f9cd996bf10d64d2cea68c590f69726e2e0f809e5d321c2d0cee94a6d07dcdb`;
+packed `g7pro-slot.bin` 427,959 B sha256
+`657324ad68be8391659cd43584b44a61f43f07a7afa66f449a5944d97f666442`
+(VERIFY OK). Flashed at SPI `0x86000` via UBOOT; re-enumerated as CDC
+`3537:01ab` and stayed on PA1-low/EEPROM-good boot.
+
+- **Boot (after flash):** `boot: rst_src=0x40 boots=1 run=1`,
+  `guard: magic=0x67375001 cleared=0`,
+  `eeprom: status=1 init_rc=0 present=1 timeouts=0`,
+  `eeprom: sensor=02 6a a6 sentinel=1`, `usb: started=1 rc=0 open=0`,
+  `keys: raw1=00000000 raw2=0 changed=00000000`, accepted/logical 0,
+  `guard: stable after 300 scans` at 3.090 s.
+- **Idle `keys` snapshot:** `raw1=00000000 raw2=0 chg=00000000 log=00000000`;
+  `scan: pre=0010 p0=01e0 p1=01e0 p2=0180 p3=01e0 p4=07e0 k2=0000`.
+  Decoded with `G7_KEY_PIN_*`: `pre=0x10` = PB11 high only (PA15/PR0/PB2/PB1
+  low during the PA13-high pre-phase); all sampled matrix columns in phases
+  1/2/4/5 are high (`p0/p1/p3=0x1e0`, `p4=0x7e0`; phase 3 samples only PB9/
+  PC7 = `0x180`), so no pressed bits; key2=0 (PA11/PA2 low). This matches
+  `raw1=0` and the emulator model.
+- **`pins` / `pa13` live:** `pins` after boot showed ioA `out=00004000
+  in=00008000 dir=00009f9d die=0000e966 pu=00008020 pd=00000824`,
+  ioB `in=00000a76`, ioC `in=0000008f`, ioD `in=00000006`, pr `in=03`.
+  `pa13 1`: `out=00006000 in=00000000` (PA13 high drives PA15 low outside
+  scan); `pa13 0`: `out=00004020 in=00008000` (PA13 low leaves PA15 high).
+  `keys` stayed idle in both cases because the scanner itself drives PA13
+  high during the pre-phase and low for phase 5; this is consistent with the
+  stock sequence, not a decoder issue.
+- **Raw physical press capture (`live-keys-probe.txt`, after draining the
+  ring with `--send keys`):** raw key transitions logged on the live unit:
+  A → `raw1=0x4000` (bit14; logical ID9 `0x100`); LB → bit4 `0x10`
+  (logical ID5); RB → bit5 `0x20`; L3 → bit6 `0x40` (logical ID7);
+  R3 → bit7 `0x80` (logical ID8); View/Share → bit19 `0x80000`
+  (logical ID14 `0x2000`); Menu/Options → bit20 `0x100000`
+  (logical ID15 `0x4000`); Home/Xbox → bit18 `0x40000` (logical ID13
+  `0x1000`); M → bit22 `0x400000` (not a logical ID, logical stays 0);
+  one additional event `bit8=0x100` → logical ID17 `0x10000` (extra
+  remappable slot; physical label open). Raw logging also showed the
+  press/release edges before the 10-scan debounce emit, and `changed`/logical
+  followed the debounce as in the emulator. B/X/Y (bits 15/16/17), D-pad
+  bits 0..3 (previously captured under PA1-high) and the remaining extras
+  still need a dedicated clean capture if physical labels matter; the stock
+  bit map is authoritative for now.
+- **Emulator regression:** local `pi32emu` now decodes the vendor halfword
+  base+immediate family (`0xed50..0xed57`, witness `53 ed ef 0f` =
+  `h[r14+-2] = r0`) and byte base+immediate family (`0xee50..0xee55`,
+  witness `50 ee ee 0f` = `b[r14+254]`), with DEFECTS entries and tests;
+  `cargo test -p pi32v2-emu --lib` = 100 passed, `scripts/g7.sh emu-test`
+  PASS. Patch regenerated against baseline `f672701` at
+  `probes/pi32emu-br23-irq.patch`.
 
 ## Next steps
 

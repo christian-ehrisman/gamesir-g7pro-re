@@ -3,10 +3,12 @@
 
 Usage:
   probes/g7_cdc.py [--port /dev/cu.usbmodemG7PRO0000011] [--seconds 10]
-                   [--send "help" ...] [--out file]
+                   [--send "help" ...] [--tickle 0.5] [--out file]
 
 Opening the port drains the on-device log ring.  Each received line is
-printed live (and optionally saved) with a host timestamp.
+printed live (and optionally saved) with a host timestamp.  `--tickle`
+writes an empty command line at that interval, which keeps macOS polling
+the bulk-IN endpoint even when no command traffic is being sent.
 """
 import argparse
 import glob
@@ -31,6 +33,7 @@ def main():
     ap.add_argument("--port")
     ap.add_argument("--seconds", type=float, default=10.0)
     ap.add_argument("--send", action="append", default=[])
+    ap.add_argument("--tickle", type=float, default=0.0)
     ap.add_argument("--out")
     args = ap.parse_args()
 
@@ -53,6 +56,7 @@ def main():
     sends = list(args.send)
     t0 = time.monotonic()
     next_send = 0.25
+    next_tickle = 0.1
     buf = b""
     while True:
         now = time.monotonic() - t0
@@ -63,6 +67,12 @@ def main():
             os.write(fd, msg.encode() + b"\r\n")
             print(f"# -> {msg}")
             next_send = now + 0.25
+        if args.tickle > 0 and now >= next_tickle:
+            next_tickle = now + args.tickle
+            try:
+                os.write(fd, b"\r\n")
+            except OSError:
+                pass
         r, _, _ = select.select([fd], [], [], 0.1)
         if not r:
             continue

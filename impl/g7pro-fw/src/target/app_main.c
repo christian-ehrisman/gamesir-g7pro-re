@@ -225,7 +225,7 @@ static void g7_guard_mark_stable(void)
     g7_crumb(8);
 }
 
-static void g7_setup_arch(void)
+static void __attribute__((noinline)) g7_setup_arch(void)
 {
     /* Guard first, before watchdog/clocks/voltages (as the C2/dongle
      * reference): a reset loop in later init then ends in the bootloader. */
@@ -306,6 +306,7 @@ static void g7_app_core_task(void *arg)
            (unsigned)g7_eeprom_sensor_sentinel);
     g7_log("usb: started=%u rc=%d open=%d",
            (unsigned)g7_usb_started, (int)g7_usb_rc, g7_usb_port_open());
+    static uint32_t prev_k1 = 0xFFFFFFFFu;
     uint32_t prev_k2 = 0xFFFFFFFFu;
     for (;;) {
         uint32_t k1 = 0u;
@@ -319,11 +320,12 @@ static void g7_app_core_task(void *arg)
         g7_key1_changed = changed;
         g7_key1_logical = g7_keys_logical_mask(key_db.accepted);
         g7_key_scan_count++;
-        if (changed != 0u || k2 != prev_k2) {
+        if (changed != 0u || k1 != prev_k1 || k2 != prev_k2) {
             g7_log("keys: raw1=%08x raw2=%x changed=%08x",
                    (unsigned)k1, (unsigned)k2, (unsigned)changed);
             g7_log("keys: accepted=%08x logical=%08x",
                    (unsigned)key_db.accepted, (unsigned)g7_key1_logical);
+            prev_k1 = k1;
             prev_k2 = k2;
         }
         if (!g7_guard_cleared && g7_key_scan_count >= G7_STABLE_SCANS) {

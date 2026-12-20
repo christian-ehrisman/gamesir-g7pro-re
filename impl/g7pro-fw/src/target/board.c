@@ -181,6 +181,11 @@ void g7_board_pled_set(int on)
 
 /* --- Key scan (stock 0x1e08d00 matrix scan) --- */
 
+/* Last scan snapshot exported for the CDC `keys` console diagnostic. */
+volatile u32 g7_scan_pre;
+volatile u32 g7_scan_phases[5];
+volatile u32 g7_scan_key2;
+
 static void g7_key_phase(u8 phase)
 {
     /* Each phase drives one row low and leaves the other row pins high-Z
@@ -368,6 +373,11 @@ void g7_board_key_scan(uint32_t *key1, uint32_t *key2)
     /* The scan leaves PA5 analog; restore the PLED output state. */
     g7_pled_apply_pin();
 
+    g7_scan_pre = snap.pre;
+    for (u32 i = 0; i < 5u; i++) {
+        g7_scan_phases[i] = snap.phase[i];
+    }
+    g7_scan_key2 = snap.key2;
     g7_keys_decode_scan(&snap, &scan);
     if (key1)
         *key1 = scan.key1;
