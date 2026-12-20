@@ -7,27 +7,34 @@
 
 /* HID report descriptors and report encoders.
  *
- * The descriptor bytes match the stock controller v2.55 defaults (see
+ * Legacy stock v2.55 descriptors (kept for reference and comparison, see
  * notes/07-stock-firmware-re-map.md §4.9):
  *   - plain gamepad: 78 B, no report ID, 10-byte input report
  *     (17 buttons + hat + six 8-bit axes)
  *   - composite: 214 B, report IDs 3 (keyboard), 2 (consumer), 9 (mouse),
  *     16/18 (vendor in), 15 (vendor out)
- * They are functional interface definitions; keep the report encoders in
- * sync with them (host tests assert the sizes). */
+ * Unified Stage-2 descriptor: 246 B, one top-level report per collection:
+ *   0x01 gamepad (10-byte payload), 0x03 keyboard (12 B), 0x02 consumer
+ *   (4 B), 0x09 mouse (7 B), all without the unused vendor block.
+ * Keep the report encoders in sync with the unified descriptor (host tests
+ * assert the sizes). */
 
 #define G7_HID_DESC_GAMEPAD_LEN    78u
 #define G7_HID_DESC_COMPOSITE_LEN  214u
+#define G7_HID_DESC_UNIFIED_LEN    246u
 
 extern const uint8_t g7_hid_desc_gamepad[G7_HID_DESC_GAMEPAD_LEN];
 extern const uint8_t g7_hid_desc_composite[G7_HID_DESC_COMPOSITE_LEN];
+extern const uint8_t g7_hid_desc_unified[G7_HID_DESC_UNIFIED_LEN];
 
 /* HID class descriptors (bDescriptorType 0x21), report lengths patched. */
 #define G7_HID_CLASS_DESC_LEN      9u
 extern const uint8_t g7_hid_class_desc_gamepad[G7_HID_CLASS_DESC_LEN];
 extern const uint8_t g7_hid_class_desc_composite[G7_HID_CLASS_DESC_LEN];
+extern const uint8_t g7_hid_class_desc_unified[G7_HID_CLASS_DESC_LEN];
 
-/* Report IDs used in the composite descriptor. */
+/* Report IDs used in the unified/composite descriptors. */
+#define G7_HID_RID_GAMEPAD   1u
 #define G7_HID_RID_KEYBOARD  3u
 #define G7_HID_RID_CONSUMER  2u
 #define G7_HID_RID_MOUSE     9u
@@ -36,7 +43,8 @@ extern const uint8_t g7_hid_class_desc_composite[G7_HID_CLASS_DESC_LEN];
 #define G7_HID_RID_VENDOR_OUT 15u
 
 /* Total report sizes including the report-ID byte where applicable. */
-#define G7_HID_GAMEPAD_RPT_LEN   10u
+#define G7_HID_GAMEPAD_PAYLOAD_LEN 10u
+#define G7_HID_GAMEPAD_RPT_LEN   11u  /* RID + 10-byte gamepad payload */
 #define G7_HID_KEYBOARD_RPT_LEN  13u  /* RID + mod + reserved + 10 keys */
 #define G7_HID_CONSUMER_RPT_LEN  5u   /* RID + two u16 usages */
 #define G7_HID_MOUSE_RPT_LEN     8u   /* RID + buttons + dx + dy + wheel + pad */
@@ -61,9 +69,10 @@ extern const uint8_t g7_hid_class_desc_composite[G7_HID_CLASS_DESC_LEN];
 #define G7_HID_BTN_M       17u
 #define G7_HID_BTN_COUNT   17u
 
-/* Plain gamepad report (10 bytes, no report ID). Axes are -2048..2047
- * mapped to 1..255 centered at 128; Y axes are inverted to HID direction.
- * Byte order: X=lx, Y=ly, Z=lt, Rz=rt, Rx=rx, Ry=ry. */
+/* Unified gamepad report (11 bytes): RID 0x01 then the 10-byte gamepad
+ * payload. Axes are -2048..2047 mapped to 1..255 centered at 128; Y axes
+ * are inverted to HID direction. Byte order: X=lx, Y=ly, Z=lt, Rz=rt,
+ * Rx=rx, Ry=ry. */
 void g7_hid_gamepad_report(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RPT_LEN]);
 
 /* Composite reports (each includes its report ID in buf[0]). */

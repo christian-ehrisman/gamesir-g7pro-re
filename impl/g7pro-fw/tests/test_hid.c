@@ -15,55 +15,66 @@ int main(void)
     /* Descriptor sizes and headers. */
     CHECK(sizeof(g7_hid_desc_gamepad) == 78);
     CHECK(sizeof(g7_hid_desc_composite) == 214);
+    CHECK(sizeof(g7_hid_desc_unified) == 246);
     CHECK(g7_hid_desc_gamepad[0] == 0x05 && g7_hid_desc_gamepad[1] == 0x01);
     CHECK(g7_hid_desc_gamepad[2] == 0x09 && g7_hid_desc_gamepad[3] == 0x05);
     CHECK(g7_hid_desc_gamepad[77] == 0xC0);
     CHECK(g7_hid_desc_composite[0] == 0x05 && g7_hid_desc_composite[1] == 0x01);
     CHECK(g7_hid_desc_composite[6] == 0x85 && g7_hid_desc_composite[7] == G7_HID_RID_KEYBOARD);
     CHECK(g7_hid_desc_composite[213] == 0xC0);
+    CHECK(g7_hid_desc_unified[0] == 0x05 && g7_hid_desc_unified[1] == 0x01);
+    CHECK(g7_hid_desc_unified[2] == 0x09 && g7_hid_desc_unified[3] == 0x05);
+    CHECK(g7_hid_desc_unified[6] == 0x85 && g7_hid_desc_unified[7] == G7_HID_RID_GAMEPAD);
+    CHECK(g7_hid_desc_unified[79] == 0xC0); /* gamepad collection closes at 80 */
+    CHECK(g7_hid_desc_unified[80] == 0x05 && g7_hid_desc_unified[81] == 0x01);
+    CHECK(g7_hid_desc_unified[86] == 0x85 && g7_hid_desc_unified[87] == G7_HID_RID_KEYBOARD);
+    CHECK(g7_hid_desc_unified[245] == 0xC0);
     CHECK(g7_hid_class_desc_gamepad[0] == 9 && g7_hid_class_desc_gamepad[1] == 0x21);
     CHECK(g7_hid_class_desc_gamepad[7] == 78 && g7_hid_class_desc_gamepad[8] == 0);
     CHECK(g7_hid_class_desc_composite[7] == 214 && g7_hid_class_desc_composite[8] == 0);
+    CHECK(g7_hid_class_desc_unified[7] == 246 && g7_hid_class_desc_unified[8] == 0);
 
     g7_output_t out;
     memset(&out, 0, sizeof(out));
 
-    /* Neutral gamepad report. */
+    /* Neutral gamepad report (RID 1 + 10-byte payload). */
     uint8_t gp[G7_HID_GAMEPAD_RPT_LEN];
+    CHECK(sizeof(gp) == 11);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[0] == 0 && gp[1] == 0 && gp[2] == 0);
-    CHECK(gp[3] == 8); /* neutral hat */
-    CHECK(gp[4] == 128 && gp[5] == 128 && gp[8] == 128 && gp[9] == 128);
-    CHECK(gp[6] == 0 && gp[7] == 0);
+    CHECK(gp[0] == G7_HID_RID_GAMEPAD);
+    CHECK(gp[1] == 0 && gp[2] == 0 && gp[3] == 0);
+    CHECK(gp[4] == 8); /* neutral hat */
+    CHECK(gp[5] == 128 && gp[6] == 128 && gp[9] == 128 && gp[10] == 128);
+    CHECK(gp[7] == 0 && gp[8] == 0);
 
     /* Buttons map in HID usage order: A=1, B=2, ..., M=17. */
     out.gamepad_buttons = G7_BIT(G7_BTN_A) | G7_BIT(G7_BTN_B) |
                           G7_BIT(G7_BTN_VIEW) | G7_BIT(G7_BTN_M);
     g7_hid_gamepad_report(&out, gp);
-    CHECK((gp[0] & 0x03) == 0x03);   /* A=1, B=2 */
-    CHECK((gp[0] & 0x40) != 0);      /* View=7 -> bit6 */
-    CHECK((gp[2] & 0x01) != 0);      /* M=17 -> byte2 bit0 */
-    CHECK(gp[3] == 8);
+    CHECK((gp[1] & 0x03) == 0x03);   /* A=1, B=2 */
+    CHECK((gp[1] & 0x40) != 0);      /* View=7 -> bit6 */
+    CHECK((gp[3] & 0x01) != 0);      /* M=17 -> payload byte2 bit0 */
+    CHECK(gp[4] == 8);
 
     /* D-pad hat: up=0, up-right=1, right=2, down=4, left=6, up-left=7. */
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_UP);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[3] == 0);
+    CHECK(gp[4] == 0);
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_UP) | G7_BIT(G7_BTN_DPAD_RIGHT);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[3] == 1);
+    CHECK(gp[4] == 1);
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_RIGHT);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[3] == 2);
+    CHECK(gp[4] == 2);
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_DOWN);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[3] == 4);
+    CHECK(gp[4] == 4);
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_LEFT);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[3] == 6);
+    CHECK(gp[4] == 6);
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_UP) | G7_BIT(G7_BTN_DPAD_LEFT);
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[3] == 7);
+    CHECK(gp[4] == 7);
 
     /* Axes: center 128, inversions and extremes. */
     out.gamepad_buttons = 0;
@@ -74,16 +85,16 @@ int main(void)
     out.lt = 0;
     out.rt = 255;
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[4] == 255);
-    CHECK(gp[5] == 1);      /* Y inverted */
-    CHECK(gp[6] == 0);      /* Z = LT */
-    CHECK(gp[7] == 255);    /* Rz = RT */
-    CHECK(gp[8] == 1);      /* Rx */
-    CHECK(gp[9] == 255);    /* Ry inverted */
+    CHECK(gp[5] == 255);
+    CHECK(gp[6] == 1);      /* Y inverted */
+    CHECK(gp[7] == 0);      /* Z = LT */
+    CHECK(gp[8] == 255);    /* Rz = RT */
+    CHECK(gp[9] == 1);      /* Rx */
+    CHECK(gp[10] == 255);   /* Ry inverted */
     out.lx = 0;
     out.lt = 200;
     g7_hid_gamepad_report(&out, gp);
-    CHECK(gp[4] == 128 && gp[6] == 200);
+    CHECK(gp[5] == 128 && gp[7] == 200);
 
     /* Keyboard composite report: RID3, modifier, reserved, key slots. */
     memset(&out, 0, sizeof(out));

@@ -28,7 +28,8 @@ CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
               src/target/sdk_glue.c src/target/sdk_stubs.c src/target/sdk_wraps.c \
               src/target/g7_eeprom.c src/target/g7_log.c \
               src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c \
-              src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c
+              src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c \
+              src/core/g7_engine.c
 CROSS_ASM  := src/target/startup.S
 CROSS_OBJS := $(patsubst src/%.S,$(BUILD_DIR)/%.o,$(CROSS_ASM)) \
               $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CROSS_SRCS))
@@ -116,7 +117,7 @@ CORE_HEADERS := include/g7_input.h include/g7_hal.h include/g7_board.h \
                 include/g7_boot.h include/g7_eeprom.h include/g7_log.h \
                 include/g7_usb.h \
                 include/g7_keys.h include/g7_hid.h include/g7_trigger.h \
-                include/g7_action.h include/g7_store.h
+                include/g7_action.h include/g7_store.h include/g7_engine.h
 
 CFLAGS_PI32 := -target pi32v2 -mcpu=r3 -Os -flto -ffunction-sections -fdata-sections \
                -fno-builtin -fno-stack-protector -Wall -Wextra -Iinclude
@@ -274,6 +275,8 @@ test: | $(BUILD_DIR)
 	./$(BUILD_DIR)/test_action
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_store.c src/core/g7_store.c -o $(BUILD_DIR)/test_store
 	./$(BUILD_DIR)/test_store
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_engine.c src/core/g7_engine.c src/core/g7_input.c -o $(BUILD_DIR)/test_engine
+	./$(BUILD_DIR)/test_engine
 
 disasm: $(TARGET).elf
 	$(OBJDUMP) -h -d $(TARGET).elf | head -120
