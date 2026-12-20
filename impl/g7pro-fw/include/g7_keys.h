@@ -106,6 +106,47 @@ enum {
 
 /* Key2 bits (not logical IDs; report-flag exports only). */
 
+/* Raw key-scan decoder (stock 0x1e08d00 phase scan).
+ *
+ * A snapshot records the pin levels seen by the target scanner. Each mask
+ * uses bit=1 for a pin reading HIGH; g7_keys_decode_scan() applies the
+ * stock polarity (matrix bits set on LOW, pre-phase direct bits set on HIGH
+ * except PB11 low -> bit18, key2 bits set on HIGH).
+ *
+ *   pre        : PA15, PR0, PB2, PB1, PB11 (read before phase 1)
+ *   phase[0..4]: phases 1..5 (PB8, PA4, PA5, PA7, PA13 driven low in turn)
+ *   key2       : PA11, PA2 (read after phase 5)
+ *   extra_bit28: virtual OR term ORed into key1 bit 28 by stock
+ *                (dword[0xf980+0x1bf0]!=0 && h[0xf980+0x1cc4]!=0)
+ */
+#define G7_KEY_PIN_PA15  (1u << 0)
+#define G7_KEY_PIN_PR0   (1u << 1)
+#define G7_KEY_PIN_PB2   (1u << 2)
+#define G7_KEY_PIN_PB1   (1u << 3)
+#define G7_KEY_PIN_PB11  (1u << 4)
+#define G7_KEY_PIN_PC0   (1u << 5)
+#define G7_KEY_PIN_PR1   (1u << 6)
+#define G7_KEY_PIN_PB9   (1u << 7)
+#define G7_KEY_PIN_PC7   (1u << 8)
+#define G7_KEY_PIN_PC1   (1u << 9)
+#define G7_KEY_PIN_PC2   (1u << 10)
+#define G7_KEY_PIN_PA11  (1u << 11)
+#define G7_KEY_PIN_PA2   (1u << 12)
+
+typedef struct {
+    uint32_t pre;
+    uint32_t phase[5];
+    uint32_t key2;
+    uint8_t  extra_bit28;
+} g7_key_scan_snapshot_t;
+
+typedef struct {
+    uint32_t key1;
+    uint32_t key2;
+} g7_key_scan_t;
+
+void g7_keys_decode_scan(const g7_key_scan_snapshot_t *snap, g7_key_scan_t *out);
+
 /* Profile hotkey combos (boot-RAM 0x1e589ac..0x1e58af2): M + face button
  * selects profile 1..4; first match in this order. */
 #define G7_KEY1_HOTKEY_PROFILE1 (G7_KEY1_M | G7_KEY1_TRIANGLE)

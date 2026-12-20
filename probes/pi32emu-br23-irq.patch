@@ -1,8 +1,59 @@
 diff --git a/crates/pi32v2-emu-cli/src/main.rs b/crates/pi32v2-emu-cli/src/main.rs
-index d91f4e9..4c46dde 100644
+index d91f4e9..c9e89b2 100644
 --- a/crates/pi32v2-emu-cli/src/main.rs
 +++ b/crates/pi32v2-emu-cli/src/main.rs
-@@ -388,11 +388,28 @@ fn run(a: Args) -> Result<ExitCode, String> {
+@@ -50,6 +50,8 @@ usage:
+                                covers is an undecodable trap rather than a
+                                `no semantics` one
+   --grow                       map pages on first touch instead of faulting
++  --key1 <hex>                 inject raw key1 scan word (bit=1 pressed)
++  --key2 <hex>                 inject raw key2 scan word (bit=1 pressed)
+   --divergences                list the specification/vendor disagreements
+                                this emulator knows about, with evidence
+   --help
+@@ -78,6 +80,8 @@ struct Args {
+     faithful: bool,
+     pure: bool,
+     grow: bool,
++    key1: u32,
++    key2: u32,
+ }
+ 
+ impl Default for Args {
+@@ -99,6 +103,8 @@ impl Default for Args {
+             faithful: false,
+             pure: false,
+             grow: false,
++            key1: 0,
++            key2: 0,
+         }
+     }
+ }
+@@ -214,6 +220,14 @@ fn main() -> ExitCode {
+             "--faithful" => a.faithful = true,
+             "--pure-sleigh" => a.pure = true,
+             "--grow" => a.grow = true,
++            "--key1" => match want("--key1").and_then(|v| number(&v)) {
++                Some(v) => a.key1 = v as u32,
++                None => return ExitCode::FAILURE,
++            },
++            "--key2" => match want("--key2").and_then(|v| number(&v)) {
++                Some(v) => a.key2 = v as u32,
++                None => return ExitCode::FAILURE,
++            },
+             other if other.starts_with("--") => {
+                 eprintln!("pi32emu: unknown option {other}\n");
+                 print!("{USAGE}");
+@@ -255,6 +269,8 @@ fn run(a: Args) -> Result<ExitCode, String> {
+     emu.extensions = !a.pure;
+     emu.max_steps = a.steps;
+     emu.mem.grow_on_fault = a.grow;
++    emu.key1 = a.key1;
++    emu.key2 = a.key2;
+ 
+     let mut syms = Vec::new();
+     match a.raw_at {
+@@ -388,11 +404,41 @@ fn run(a: Args) -> Result<ExitCode, String> {
              "cres",
              "mult_addr",
              "rep_count",
@@ -27,6 +78,19 @@ index d91f4e9..4c46dde 100644
 +        println!(
 +            "  {:<10}{:#x} pending={}",
 +            "tick", emu.tick_ctl, emu.tick_pending
++        );
++        let p33_pr_in = emu.p33_pr_in_value();
++        println!(
++            "  {:<10}{:#x} dat={:#04x} pr_in={:#04x} pr_dir={:#04x} pr_die={:#04x} pr_pu={:#04x} pr_pd={:#04x} clk={:#04x}",
++            "p33",
++            emu.p33_con,
++            emu.p33_dat,
++            p33_pr_in,
++            emu.p33_regs[0x9a],
++            emu.p33_regs[0x9b],
++            emu.p33_regs[0x9c],
++            emu.p33_regs[0x9d],
++            emu.p33_regs[0xa6]
 +        );
      }
  
@@ -77,7 +141,7 @@ index 9535d6e..2b64ea2 100644
                  let bss = seg.addr.wrapping_add(seg.data.len() as u32);
                  let len = seg.mem_size - seg.data.len() as u32;
 diff --git a/crates/pi32v2-emu/src/lib.rs b/crates/pi32v2-emu/src/lib.rs
-index 6b34cd7..d701241 100644
+index 6b34cd7..3f838cf 100644
 --- a/crates/pi32v2-emu/src/lib.rs
 +++ b/crates/pi32v2-emu/src/lib.rs
 @@ -166,6 +166,16 @@ pub struct Access {
@@ -137,7 +201,7 @@ index 6b34cd7..d701241 100644
      /// Decode with the derived extension forms as well as the specification.
      /// On by default so that an instruction the spec cannot decode is
      /// reported as [`Trap::NoSemantics`] with its rendering, rather than as
-@@ -220,6 +263,11 @@ pub struct Emu {
+@@ -220,6 +263,22 @@ pub struct Emu {
      depth: u32,
      /// A trap raised inside a `Machine` method, which cannot return one.
      pending: Option<Trap>,
@@ -146,10 +210,21 @@ index 6b34cd7..d701241 100644
 +    spi0_resp: Vec<u8>,
 +    /// Local boot-smoke shim: last byte received by the SPI0 BUF register.
 +    spi0_rx: u8,
++    /// Local key-matrix injection: raw key1/key2 words as stock's scan
++    /// decoder would report them (bit=1 means pressed).
++    pub key1: u32,
++    pub key2: u32,
++    /// BR23 P33 SPI bridge (JL_P33 0x1e3e08 CON / 0x1e3e0c DAT) and its
++    /// 256-byte register file, keyed by low-byte register address.
++    pub p33_con: u32,
++    pub p33_dat: u8,
++    pub p33_regs: [u8; 256],
++    p33_frame: [u8; 3],
++    p33_frame_len: usize,
  }
  
  /// How deep delay slots and repeat blocks may nest before the machine refuses.
-@@ -240,6 +288,20 @@ impl Emu {
+@@ -240,6 +299,20 @@ impl Emu {
              max_steps: 0,
              halt_at: None,
              faithful: false,
@@ -170,16 +245,23 @@ index 6b34cd7..d701241 100644
              trap_on_userop: false,
              userops: Vec::new(),
              tracer: None,
-@@ -251,6 +313,8 @@ impl Emu {
+@@ -251,6 +324,15 @@ impl Emu {
              delay_bytes: 0,
              depth: 0,
              pending: None,
 +            spi0_resp: Vec::new(),
 +            spi0_rx: 0,
++            key1: 0,
++            key2: 0,
++            p33_con: 0,
++            p33_dat: 0,
++            p33_regs: [0; 256],
++            p33_frame: [0; 3],
++            p33_frame_len: 0,
          }
      }
  
-@@ -361,6 +425,16 @@ impl Emu {
+@@ -361,6 +443,16 @@ impl Emu {
          if self.halt_at == Some(pc) {
              return Err(Trap::Halted { addr: pc });
          }
@@ -196,7 +278,7 @@ index 6b34cd7..d701241 100644
          let insn = self.fetch(pc)?;
          self.steps += 1;
  
-@@ -391,6 +465,77 @@ impl Emu {
+@@ -391,6 +483,77 @@ impl Emu {
          let next = insn.next_addr();
          self.delay_from = next;
          self.delay_bytes = 0;
@@ -274,7 +356,7 @@ index 6b34cd7..d701241 100644
          // Instructions the specification describes wrongly, or not at all.
          // Tried before the generated p-code, and for specification forms too:
          // the two conditional grids were measured whole, and within them the
-@@ -500,7 +645,19 @@ impl Emu {
+@@ -500,7 +663,19 @@ impl Emu {
              });
          }
  
@@ -295,7 +377,7 @@ index 6b34cd7..d701241 100644
          Ok(())
      }
  
-@@ -642,22 +799,308 @@ fn opens_block(mnemonic: &str) -> bool {
+@@ -642,22 +817,583 @@ fn opens_block(mnemonic: &str) -> bool {
      matches!(mnemonic, "if" | "ifs")
  }
  
@@ -321,7 +403,276 @@ index 6b34cd7..d701241 100644
 +const ILAT_CLR: u32 = Q32DSP + 0x1a4;
 +const IPMASK: u32 = Q32DSP + 0x1a8;
 +
++/// BR23 GPIO port blocks (`PORTA..PORTD`, 0x40 bytes apart).
++const GPIO_BASE: u32 = 0x001e_5000;
++const GPIO_STRIDE: u32 = 0x40;
++const GPIO_PORTS: u32 = 4;
++const GPIO_OUT: u32 = 0x00;
++const GPIO_IN: u32 = 0x04;
++const GPIO_DIR: u32 = 0x08;
++const GPIO_PU: u32 = 0x10;
++const GPIO_PD: u32 = 0x14;
++
++/// BR23 P33 low-power-domain SPI bridge.
++const P33_SPI_CON: u32 = 0x001e_3e08;
++const P33_SPI_DAT: u32 = 0x001e_3e0c;
++const P33_PR_IN: u8 = 0x98;
++
++/// Port A/B/C/D pin numbers used by the stock key scan.
++const PA2: u32 = 2;
++const PA4: u32 = 4;
++const PA5: u32 = 5;
++const PA7: u32 = 7;
++const PA11: u32 = 11;
++const PA13: u32 = 13;
++const PA15: u32 = 15;
++const PB1: u32 = 1;
++const PB2: u32 = 2;
++const PB8: u32 = 8;
++const PB9: u32 = 9;
++const PB11: u32 = 11;
++const PC0: u32 = 0;
++const PC1: u32 = 1;
++const PC2: u32 = 2;
++const PC7: u32 = 7;
++
 +impl Emu {
++    fn gpio_port_reg(&mut self, port: u32, offset: u32) -> u32 {
++        self.mem
++            .read(GPIO_BASE + port * GPIO_STRIDE + offset, 4) as u32
++    }
++
++    /// Is this pin actively driven low (output mode, OUT bit 0)?
++    fn pin_driven_low(&mut self, port: u32, pin: u32) -> bool {
++        let bit = 1u32 << pin;
++        let dir = self.gpio_port_reg(port, GPIO_DIR);
++        let out = self.gpio_port_reg(port, GPIO_OUT);
++        (dir & bit) == 0 && (out & bit) == 0
++    }
++
++    fn key_bit(&self, bit: u32) -> bool {
++        (self.key1 & (1u32 << bit)) != 0
++    }
++
++    /// Direct (non-matrix) key pins. The emulator injection uses the stock
++    /// decoder's polarity: PA15/PR0/PB2/PB1 idle low and go high when the
++    /// corresponding key bit is pressed; PB11 idles high and goes low.
++    fn direct_key_pin(&self, port: u32, pin: u32) -> Option<u32> {
++        let v = match (port, pin) {
++            (0, PA15) => self.key_bit(14),
++            (1, PB2) => self.key_bit(16),
++            (1, PB1) => self.key_bit(17),
++            (1, PB11) => !self.key_bit(18),
++            (0, PA11) => (self.key2 & 1) != 0,
++            (0, PA2) => (self.key2 & 2) != 0,
++            _ => return None,
++        };
++        Some(v as u32)
++    }
++
++    /// Matrix column level: low when its row is driven low and the injected
++    /// key connects them; otherwise high (the stock scan enables pull-ups).
++    fn matrix_column_level(&mut self, port: u32, pin: u32) -> u32 {
++        let low = match (port, pin) {
++            (2, PC0) => {
++                (self.pin_driven_low(1, PB8) && self.key_bit(24))
++                    || (self.pin_driven_low(0, PA4) && self.key_bit(0))
++                    || (self.pin_driven_low(0, PA7) && self.key_bit(4))
++                    || (self.pin_driven_low(0, PA13) && self.key_bit(8))
++            }
++            (1, PB9) => {
++                (self.pin_driven_low(1, PB8) && self.key_bit(30))
++                    || (self.pin_driven_low(0, PA4) && self.key_bit(2))
++                    || (self.pin_driven_low(0, PA5) && self.key_bit(19))
++                    || (self.pin_driven_low(0, PA7) && self.key_bit(28))
++                    || (self.pin_driven_low(0, PA13) && self.key_bit(9))
++            }
++            (2, PC7) => {
++                (self.pin_driven_low(1, PB8) && self.key_bit(21))
++                    || (self.pin_driven_low(0, PA4) && self.key_bit(3))
++                    || (self.pin_driven_low(0, PA5) && self.key_bit(20))
++                    || (self.pin_driven_low(0, PA7) && self.key_bit(22))
++                    || (self.pin_driven_low(0, PA13) && self.key_bit(11))
++            }
++            (2, PC1) => self.pin_driven_low(0, PA13) && self.key_bit(6),
++            (2, PC2) => self.pin_driven_low(0, PA13) && self.key_bit(7),
++            _ => false,
++        };
++        if low {
++            0
++        } else {
++            let bit = 1u32 << pin;
++            let pu = self.gpio_port_reg(port, GPIO_PU);
++            let pd = self.gpio_port_reg(port, GPIO_PD);
++            if (pd & bit) != 0 && (pu & bit) == 0 {
++                0
++            } else {
++                1
++            }
++        }
++    }
++
++    fn gpio_pin_input_level(&mut self, port: u32, pin: u32) -> u32 {
++        if let Some(v) = self.direct_key_pin(port, pin) {
++            return v;
++        }
++        if matches!(
++            (port, pin),
++            (2, PC0) | (1, PB9) | (2, PC7) | (2, PC1) | (2, PC2)
++        ) {
++            return self.matrix_column_level(port, pin);
++        }
++        let bit = 1u32 << pin;
++        let pu = self.gpio_port_reg(port, GPIO_PU);
++        if (pu & bit) != 0 {
++            1
++        } else {
++            0
++        }
++    }
++
++    fn gpio_port_in(&mut self, port: u32) -> u32 {
++        let out = self.gpio_port_reg(port, GPIO_OUT);
++        let dir = self.gpio_port_reg(port, GPIO_DIR);
++        let mut v = 0u32;
++        for pin in 0..16u32 {
++            let bit = 1u32 << pin;
++            let level = if (dir & bit) == 0 {
++                (out & bit) != 0
++            } else {
++                self.gpio_pin_input_level(port, pin) != 0
++            };
++            if level {
++                v |= bit;
++            }
++        }
++        v
++    }
++
++    pub fn p33_pr_in_value(&mut self) -> u8 {
++        let pr0 = if self.key_bit(15) { 1u8 } else { 0u8 };
++        let pr1_low = (self.pin_driven_low(1, PB8) && self.key_bit(29))
++            || (self.pin_driven_low(0, PA4) && self.key_bit(1))
++            || (self.pin_driven_low(0, PA7) && self.key_bit(5))
++            || (self.pin_driven_low(0, PA13) && self.key_bit(10));
++        let pr1 = if pr1_low {
++            0u8
++        } else {
++            let pu = self.p33_regs[0x9c];
++            let pd = self.p33_regs[0x9d];
++            if (pu & 2) != 0 {
++                1
++            } else if (pd & 2) != 0 {
++                0
++            } else {
++                1
++            }
++        };
++        pr0 | (pr1 << 1)
++    }
++
++    fn p33_read_reg(&mut self, addr: u8) -> u8 {
++        match addr {
++            P33_PR_IN => self.p33_pr_in_value(),
++            _ => self.p33_regs[addr as usize],
++        }
++    }
++
++    fn p33_write_reg(&mut self, addr: u8, value: u8) {
++        if addr != P33_PR_IN {
++            self.p33_regs[addr as usize] = value;
++        }
++    }
++
++    fn p33_transfer_byte(&mut self) {
++        let b = self.p33_dat;
++        if self.p33_frame_len < 3 {
++            self.p33_frame[self.p33_frame_len] = b;
++            self.p33_frame_len += 1;
++        }
++        if self.p33_frame_len < 3 {
++            return;
++        }
++        self.p33_frame_len = 0;
++        let cmd = self.p33_frame[0];
++        let addr = self.p33_frame[1];
++        let data = self.p33_frame[2];
++        if cmd & 0x80 != 0 {
++            // Read: third byte is a dummy; result is returned in DAT.
++            let v = self.p33_read_reg(addr);
++            self.p33_dat = v;
++            return;
++        }
++        match cmd & 0x60 {
++            0x20 => {
++                let v = self.p33_read_reg(addr) | data;
++                self.p33_write_reg(addr, v);
++            }
++            0x40 => {
++                let v = self.p33_read_reg(addr) & data;
++                self.p33_write_reg(addr, v);
++            }
++            0x60 => {
++                let v = self.p33_read_reg(addr) ^ data;
++                self.p33_write_reg(addr, v);
++            }
++            _ => self.p33_write_reg(addr, data),
++        }
++    }
++
++    fn p33_con_write(&mut self, value: u32) {
++        let old = self.p33_con;
++        let started = (old & 1) == 0 && (value & 1) != 0;
++        let ended = (old & 1) != 0 && (value & 1) == 0;
++        if started || ended {
++            self.p33_frame_len = 0;
++        }
++        // Bit 4 is a self-clearing transfer trigger; bit 1 (ready) reads 0.
++        self.p33_con = value & !0x12;
++        if (value & 0x10) != 0 {
++            self.p33_transfer_byte();
++        }
++    }
++
++    /// Local BR23 peripheral model: P33 bridge and computed GPIO inputs.
++    fn br23_io_read(&mut self, addr: u32, size: u8) -> Option<u64> {
++        if size == 4 {
++            if addr == P33_SPI_CON {
++                return Some(self.p33_con as u64);
++            }
++            if addr == P33_SPI_DAT {
++                return Some(self.p33_dat as u64);
++            }
++        }
++        for port in 0..GPIO_PORTS {
++            let in_addr = GPIO_BASE + port * GPIO_STRIDE + GPIO_IN;
++            if addr >= in_addr && addr < in_addr + 4 {
++                let v = self.gpio_port_in(port);
++                let shift = (addr - in_addr) * 8;
++                let width = (size as u32) * 8;
++                let mask = if width >= 32 {
++                    u32::MAX
++                } else {
++                    (1u32 << width) - 1
++                };
++                return Some(((v >> shift) & mask) as u64);
++            }
++        }
++        None
++    }
++
++    fn br23_io_write(&mut self, addr: u32, size: u8, value: u64) -> bool {
++        if size == 4 && addr == P33_SPI_CON {
++            self.p33_con_write(value as u32);
++            return true;
++        }
++        if size == 4 && addr == P33_SPI_DAT {
++            self.p33_dat = value as u8;
++            return true;
++        }
++        false
++    }
++
 +    /// `icfg` as the CPU reads it: stored non-active bits plus the active
 +    /// priority bitmask in the low byte and bit 9 from `ie`.
 +    pub fn icfg(&self) -> u32 {
@@ -443,6 +794,9 @@ index 6b34cd7..d701241 100644
 +    }
 +
 +    fn mmio_read(&mut self, addr: u32, size: u8) -> Option<u64> {
++        if let Some(v) = self.br23_io_read(addr, size) {
++            return Some(v);
++        }
 +        if size != 4 {
 +            return None;
 +        }
@@ -475,6 +829,9 @@ index 6b34cd7..d701241 100644
 +    }
 +
 +    fn mmio_write(&mut self, addr: u32, size: u8, value: u64) -> bool {
++        if self.br23_io_write(addr, size, value) {
++            return true;
++        }
 +        if size != 4 {
 +            return false;
 +        }
@@ -1031,3 +1388,118 @@ index 6c7f6d0..a17c7a4 100644
  /// One of the ten comparisons the two conditional families share.
  ///
  /// They share more than the list: they share its *order*. The long-jump
+diff --git a/crates/pi32v2-emu/src/tests.rs b/crates/pi32v2-emu/src/tests.rs
+index 7aee521..cea5023 100644
+--- a/crates/pi32v2-emu/src/tests.rs
++++ b/crates/pi32v2-emu/src/tests.rs
+@@ -851,3 +851,110 @@ fn a_window_at_the_top_of_the_address_space_does_not_wrap() {
+     });
+     assert!(a.is_empty(), "{a:?}");
+ }
++
++// ───────────────────── local BR23 GPIO / P33 bridge model ─────────────────────
++
++fn br23_emu() -> Emu {
++    let mut emu = Emu::new();
++    emu.mem.map(GPIO_BASE, 0x100, Prot::ReadWrite);
++    emu
++}
++
++fn gpio_set(emu: &mut Emu, port: u32, offset: u32, value: u32) {
++    emu.mem
++        .write(GPIO_BASE + port * GPIO_STRIDE + offset, 4, value as u64);
++}
++
++fn gpio_in(emu: &mut Emu, port: u32) -> u32 {
++    emu.br23_io_read(GPIO_BASE + port * GPIO_STRIDE + GPIO_IN, 4)
++        .expect("GPIO IN window") as u32
++}
++
++fn p33_reg(emu: &mut Emu, cmd: u8, b1: u8, b2: u8) -> u8 {
++    emu.br23_io_write(P33_SPI_CON, 4, 0);
++    emu.br23_io_write(P33_SPI_CON, 4, 1);
++    for b in [cmd, b1, b2] {
++        emu.br23_io_write(P33_SPI_DAT, 4, b as u64);
++        emu.br23_io_write(P33_SPI_CON, 4, 0x11);
++        emu.br23_io_read(P33_SPI_DAT, 4).expect("P33 DAT window");
++    }
++    emu.br23_io_write(P33_SPI_CON, 4, 0);
++    emu.br23_io_read(P33_SPI_DAT, 4).expect("P33 DAT window") as u8
++}
++
++#[test]
++fn br23_gpio_in_reflects_outputs_and_injected_direct_keys() {
++    let mut emu = br23_emu();
++    // PA13 as an output: OUT bit13 high and DIR bit13 clear (0 = output).
++    gpio_set(&mut emu, 0, GPIO_OUT, 0x2000);
++    gpio_set(&mut emu, 0, GPIO_DIR, 0);
++    assert_eq!(gpio_in(&mut emu, 0) & 0x2000, 0x2000);
++
++    // PA15/PA2 are inputs (DIR bit = 1); injection bit=1 means HIGH.
++    gpio_set(&mut emu, 0, GPIO_DIR, (1 << PA15) | (1 << PA2) | (1 << PA11));
++    emu.key1 = 1 << 14;
++    emu.key2 = 1 << 1;
++    let a = gpio_in(&mut emu, 0);
++    assert_ne!(a & (1 << 15), 0, "PA15 high for key1 bit14");
++    assert_ne!(a & (1 << 2), 0, "PA2 high for key2 bit1");
++    assert_eq!(a & (1 << 11), 0, "PA11 low for key2 bit0 clear");
++    emu.key2 = 1;
++    assert_ne!(gpio_in(&mut emu, 0) & (1 << 11), 0, "key2 bit0 is PA11");
++}
++
++#[test]
++fn br23_gpio_matrix_column_goes_low_only_for_driven_row_and_pressed_key() {
++    let mut emu = br23_emu();
++    // PC0 is an input with pull-up; PB8 idles high (input with pull-up).
++    gpio_set(&mut emu, 2, GPIO_PU, 1 << PC0);
++    gpio_set(&mut emu, 2, GPIO_DIR, 1 << PC0);
++    gpio_set(&mut emu, 1, GPIO_PU, 1 << PB8);
++    gpio_set(&mut emu, 1, GPIO_DIR, 1 << PB8);
++    assert_ne!(gpio_in(&mut emu, 2) & 1, 0);
++    // Drive PB8 low (DIR=0, OUT=0); bit24 is the PB8/PC0 key.
++    gpio_set(&mut emu, 1, GPIO_OUT, 0);
++    gpio_set(&mut emu, 1, GPIO_DIR, 0);
++    assert_ne!(gpio_in(&mut emu, 2) & 1, 0, "column still high, no key");
++    emu.key1 = 1 << 24;
++    assert_eq!(gpio_in(&mut emu, 2) & 1, 0, "row driven low connects to PC0");
++    // Driving a different row leaves PC0 undriven.
++    gpio_set(&mut emu, 1, GPIO_DIR, 1 << PB8);
++    assert_ne!(gpio_in(&mut emu, 2) & 1, 0);
++}
++
++#[test]
++fn br23_p33_frame_reads_writes_and_sets_register_bits() {
++    let mut emu = br23_emu();
++    let _ = p33_reg(&mut emu, 0x00, 0x9c, 0x03); // write PR_PU
++    assert_eq!(p33_reg(&mut emu, 0x80, 0x9c, 0x5e), 0x03, "read PR_PU");
++    let _ = p33_reg(&mut emu, 0x20, 0x9c, 0x04); // OR 0x04
++    assert_eq!(p33_reg(&mut emu, 0x80, 0x9c, 0x5e), 0x07, "OR result");
++    let _ = p33_reg(&mut emu, 0x40, 0x9c, 0xfc); // AND 0xfc
++    assert_eq!(p33_reg(&mut emu, 0x80, 0x9c, 0x5e), 0x04, "AND result");
++    let _ = p33_reg(&mut emu, 0x60, 0x9c, 0x01); // XOR 0x01
++    assert_eq!(p33_reg(&mut emu, 0x80, 0x9c, 0x5e), 0x05, "XOR result");
++    // CON bit4 self-clears and bit1 (ready) reads as zero after a transfer.
++    emu.br23_io_write(P33_SPI_CON, 4, 0x11);
++    let con = emu.br23_io_read(P33_SPI_CON, 4).unwrap() as u32;
++    assert_eq!(con & 0x12, 0);
++}
++
++#[test]
++fn br23_p33_pr_in_computes_pr0_and_pr1_from_keys_and_rows() {
++    let mut emu = br23_emu();
++    p33_reg(&mut emu, 0x00, 0x9a, 0x03); // DIR input
++    p33_reg(&mut emu, 0x00, 0x9b, 0x03); // DIE
++    p33_reg(&mut emu, 0x00, 0x9c, 0x03); // PU
++    p33_reg(&mut emu, 0x00, 0x9d, 0x00); // PD
++    // PR0 follows key1 bit15; PR1 sits high through its pull-up unless a
++    // driven row (PB8 low) plus key1 bit29 pulls it low.
++    assert_eq!(emu.p33_pr_in_value(), 0x02);
++    emu.key1 = 1 << 15;
++    assert_eq!(emu.p33_pr_in_value(), 0x03);
++    // Drive PB8 low, press bit29 -> PR1 low, PR0 still high.
++    gpio_set(&mut emu, 1, GPIO_OUT, 0);
++    gpio_set(&mut emu, 1, GPIO_DIR, 0);
++    emu.key1 |= 1 << 29;
++    assert_eq!(emu.p33_pr_in_value(), 0x01);
++    assert_eq!(p33_reg(&mut emu, 0x80, 0x98, 0x5e), 0x01);
++}

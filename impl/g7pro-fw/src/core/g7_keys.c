@@ -4,6 +4,116 @@
  * IDs 1..7 = bits 0..6, ID8 = bit7, ID9..16 = bits 14..21,
  * ID17 = bit8, ID18 = bit10, ID19 = bit12|bit29, ID20 = bit13|bit30,
  * ID31 = bit9, ID32 = bit11; IDs 21..30 are invalid (always 0). */
+static int pin_is_high(uint32_t mask, uint32_t pin)
+{
+    return (mask & pin) != 0u;
+}
+
+void g7_keys_decode_scan(const g7_key_scan_snapshot_t *s, g7_key_scan_t *out)
+{
+    uint32_t key1 = 0u;
+
+    /* Pre-phase direct reads: PA15/PR0/PB2/PB1 high, PB11 low. */
+    if (pin_is_high(s->pre, G7_KEY_PIN_PA15)) {
+        key1 |= G7_KEY1_BIT(14);
+    }
+    if (pin_is_high(s->pre, G7_KEY_PIN_PR0)) {
+        key1 |= G7_KEY1_BIT(15);
+    }
+    if (pin_is_high(s->pre, G7_KEY_PIN_PB2)) {
+        key1 |= G7_KEY1_BIT(16);
+    }
+    if (pin_is_high(s->pre, G7_KEY_PIN_PB1)) {
+        key1 |= G7_KEY1_BIT(17);
+    }
+    if (!pin_is_high(s->pre, G7_KEY_PIN_PB11)) {
+        key1 |= G7_KEY1_BIT(18);
+    }
+
+    /* Phase 1 (PB8 driven low): PC0->24, PR1->29, PB9->30, PC7->21. */
+    if (!pin_is_high(s->phase[0], G7_KEY_PIN_PC0)) {
+        key1 |= G7_KEY1_BIT(24);
+    }
+    if (!pin_is_high(s->phase[0], G7_KEY_PIN_PR1)) {
+        key1 |= G7_KEY1_BIT(29);
+    }
+    if (!pin_is_high(s->phase[0], G7_KEY_PIN_PB9)) {
+        key1 |= G7_KEY1_BIT(30);
+    }
+    if (!pin_is_high(s->phase[0], G7_KEY_PIN_PC7)) {
+        key1 |= G7_KEY1_BIT(21);
+    }
+
+    /* Phase 2 (PA4 driven low): PC0->0, PR1->1, PB9->2, PC7->3. */
+    if (!pin_is_high(s->phase[1], G7_KEY_PIN_PC0)) {
+        key1 |= G7_KEY1_BIT(0);
+    }
+    if (!pin_is_high(s->phase[1], G7_KEY_PIN_PR1)) {
+        key1 |= G7_KEY1_BIT(1);
+    }
+    if (!pin_is_high(s->phase[1], G7_KEY_PIN_PB9)) {
+        key1 |= G7_KEY1_BIT(2);
+    }
+    if (!pin_is_high(s->phase[1], G7_KEY_PIN_PC7)) {
+        key1 |= G7_KEY1_BIT(3);
+    }
+
+    /* Phase 3 (PA5 driven low): PB9->19, PC7->20. */
+    if (!pin_is_high(s->phase[2], G7_KEY_PIN_PB9)) {
+        key1 |= G7_KEY1_BIT(19);
+    }
+    if (!pin_is_high(s->phase[2], G7_KEY_PIN_PC7)) {
+        key1 |= G7_KEY1_BIT(20);
+    }
+
+    /* Phase 4 (PA7 driven low): PC0->4, PR1->5, PB9/virtual->28, PC7->22. */
+    if (!pin_is_high(s->phase[3], G7_KEY_PIN_PC0)) {
+        key1 |= G7_KEY1_BIT(4);
+    }
+    if (!pin_is_high(s->phase[3], G7_KEY_PIN_PR1)) {
+        key1 |= G7_KEY1_BIT(5);
+    }
+    if (!pin_is_high(s->phase[3], G7_KEY_PIN_PB9) || s->extra_bit28 != 0u) {
+        key1 |= G7_KEY1_BIT(28);
+    }
+    if (!pin_is_high(s->phase[3], G7_KEY_PIN_PC7)) {
+        key1 |= G7_KEY1_BIT(22);
+    }
+
+    /* Phase 5 (PA13 driven low): PC0->8, PR1->10, PB9->9, PC7->11, PC1->6,
+     * PC2->7. */
+    if (!pin_is_high(s->phase[4], G7_KEY_PIN_PC0)) {
+        key1 |= G7_KEY1_BIT(8);
+    }
+    if (!pin_is_high(s->phase[4], G7_KEY_PIN_PR1)) {
+        key1 |= G7_KEY1_BIT(10);
+    }
+    if (!pin_is_high(s->phase[4], G7_KEY_PIN_PB9)) {
+        key1 |= G7_KEY1_BIT(9);
+    }
+    if (!pin_is_high(s->phase[4], G7_KEY_PIN_PC7)) {
+        key1 |= G7_KEY1_BIT(11);
+    }
+    if (!pin_is_high(s->phase[4], G7_KEY_PIN_PC1)) {
+        key1 |= G7_KEY1_BIT(6);
+    }
+    if (!pin_is_high(s->phase[4], G7_KEY_PIN_PC2)) {
+        key1 |= G7_KEY1_BIT(7);
+    }
+
+    /* Key2: PA11 high -> bit0, PA2 high -> bit1. */
+    uint32_t key2 = 0u;
+    if (pin_is_high(s->key2, G7_KEY_PIN_PA11)) {
+        key2 |= G7_KEY2_PA11;
+    }
+    if (pin_is_high(s->key2, G7_KEY_PIN_PA2)) {
+        key2 |= G7_KEY2_PA2;
+    }
+
+    out->key1 = key1;
+    out->key2 = key2;
+}
+
 static uint32_t id_source_bit(uint8_t id)
 {
     if (id >= 1 && id <= 7) {

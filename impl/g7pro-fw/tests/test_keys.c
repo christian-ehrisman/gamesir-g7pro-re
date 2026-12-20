@@ -142,6 +142,87 @@ int main(void)
     CHECK(G7_KEY1_R3 == G7_KEY1_BIT(7) && G7_ID_R3 == 8);
     CHECK(G7_KEY1_M == G7_KEY1_BIT(22));
 
+    /* Raw key-scan decoder (stock 0x1e08d00 phase scan).
+     * Snapshot bit=1 means pin HIGH. Idle: all sense/pressed pins high,
+     * PB11 high (Home not pressed), key2 low, no virtual trigger bit28. */
+    enum {
+        ALL_SENSE = G7_KEY_PIN_PC0 | G7_KEY_PIN_PR1 | G7_KEY_PIN_PB9 |
+                    G7_KEY_PIN_PC7 | G7_KEY_PIN_PC1 | G7_KEY_PIN_PC2,
+        PRE_IDLE  = G7_KEY_PIN_PB11
+    };
+    g7_key_scan_snapshot_t snap;
+    g7_key_scan_t scan;
+
+#define SNAP_IDLE() do { \
+        snap.pre = PRE_IDLE; \
+        for (int p = 0; p < 5; p++) snap.phase[p] = ALL_SENSE; \
+        snap.key2 = 0u; \
+        snap.extra_bit28 = 0u; \
+    } while (0)
+#define CHECK_SCAN(k1, k2) do { \
+        g7_keys_decode_scan(&snap, &scan); \
+        CHECK(scan.key1 == (k1)); \
+        CHECK(scan.key2 == (k2)); \
+    } while (0)
+
+    SNAP_IDLE();
+    CHECK_SCAN(0u, 0u);
+
+    /* Pre-phase direct reads: bits 14..17 high-active, bit18 low-active. */
+    SNAP_IDLE(); snap.pre |= G7_KEY_PIN_PA15; CHECK_SCAN(G7_KEY1_BIT(14), 0u);
+    SNAP_IDLE(); snap.pre |= G7_KEY_PIN_PR0;  CHECK_SCAN(G7_KEY1_BIT(15), 0u);
+    SNAP_IDLE(); snap.pre |= G7_KEY_PIN_PB2;  CHECK_SCAN(G7_KEY1_BIT(16), 0u);
+    SNAP_IDLE(); snap.pre |= G7_KEY_PIN_PB1;  CHECK_SCAN(G7_KEY1_BIT(17), 0u);
+    SNAP_IDLE(); snap.pre &= ~G7_KEY_PIN_PB11; CHECK_SCAN(G7_KEY1_BIT(18), 0u);
+
+    /* Phase 1 (PB8 low): PC0->24, PR1->29, PB9->30, PC7->21. */
+    SNAP_IDLE(); snap.phase[0] &= ~G7_KEY_PIN_PC0; CHECK_SCAN(G7_KEY1_BIT(24), 0u);
+    SNAP_IDLE(); snap.phase[0] &= ~G7_KEY_PIN_PR1; CHECK_SCAN(G7_KEY1_BIT(29), 0u);
+    SNAP_IDLE(); snap.phase[0] &= ~G7_KEY_PIN_PB9; CHECK_SCAN(G7_KEY1_BIT(30), 0u);
+    SNAP_IDLE(); snap.phase[0] &= ~G7_KEY_PIN_PC7; CHECK_SCAN(G7_KEY1_BIT(21), 0u);
+
+    /* Phase 2 (PA4 low): PC0->0, PR1->1, PB9->2, PC7->3. */
+    SNAP_IDLE(); snap.phase[1] &= ~G7_KEY_PIN_PC0; CHECK_SCAN(G7_KEY1_BIT(0), 0u);
+    SNAP_IDLE(); snap.phase[1] &= ~G7_KEY_PIN_PR1; CHECK_SCAN(G7_KEY1_BIT(1), 0u);
+    SNAP_IDLE(); snap.phase[1] &= ~G7_KEY_PIN_PB9; CHECK_SCAN(G7_KEY1_BIT(2), 0u);
+    SNAP_IDLE(); snap.phase[1] &= ~G7_KEY_PIN_PC7; CHECK_SCAN(G7_KEY1_BIT(3), 0u);
+
+    /* Phase 3 (PA5 low): PB9->19, PC7->20. */
+    SNAP_IDLE(); snap.phase[2] &= ~G7_KEY_PIN_PB9; CHECK_SCAN(G7_KEY1_BIT(19), 0u);
+    SNAP_IDLE(); snap.phase[2] &= ~G7_KEY_PIN_PC7; CHECK_SCAN(G7_KEY1_BIT(20), 0u);
+
+    /* Phase 4 (PA7 low): PC0->4, PR1->5, PB9->28, PC7->22. */
+    SNAP_IDLE(); snap.phase[3] &= ~G7_KEY_PIN_PC0; CHECK_SCAN(G7_KEY1_BIT(4), 0u);
+    SNAP_IDLE(); snap.phase[3] &= ~G7_KEY_PIN_PR1; CHECK_SCAN(G7_KEY1_BIT(5), 0u);
+    SNAP_IDLE(); snap.phase[3] &= ~G7_KEY_PIN_PB9; CHECK_SCAN(G7_KEY1_BIT(28), 0u);
+    SNAP_IDLE(); snap.phase[3] &= ~G7_KEY_PIN_PC7; CHECK_SCAN(G7_KEY1_BIT(22), 0u);
+    /* Virtual bit28 from trigger state ORed even when PB9 stays high. */
+    SNAP_IDLE(); snap.extra_bit28 = 1u; CHECK_SCAN(G7_KEY1_BIT(28), 0u);
+
+    /* Phase 5 (PA13 low): PC0->8, PR1->10, PB9->9, PC7->11, PC1->6, PC2->7. */
+    SNAP_IDLE(); snap.phase[4] &= ~G7_KEY_PIN_PC0; CHECK_SCAN(G7_KEY1_BIT(8), 0u);
+    SNAP_IDLE(); snap.phase[4] &= ~G7_KEY_PIN_PR1; CHECK_SCAN(G7_KEY1_BIT(10), 0u);
+    SNAP_IDLE(); snap.phase[4] &= ~G7_KEY_PIN_PB9; CHECK_SCAN(G7_KEY1_BIT(9), 0u);
+    SNAP_IDLE(); snap.phase[4] &= ~G7_KEY_PIN_PC7; CHECK_SCAN(G7_KEY1_BIT(11), 0u);
+    SNAP_IDLE(); snap.phase[4] &= ~G7_KEY_PIN_PC1; CHECK_SCAN(G7_KEY1_BIT(6), 0u);
+    SNAP_IDLE(); snap.phase[4] &= ~G7_KEY_PIN_PC2; CHECK_SCAN(G7_KEY1_BIT(7), 0u);
+
+    /* Key2: PA11/PA2 high-active. */
+    SNAP_IDLE(); snap.key2 = G7_KEY_PIN_PA11; CHECK_SCAN(0u, G7_KEY2_PA11);
+    SNAP_IDLE(); snap.key2 = G7_KEY_PIN_PA2;  CHECK_SCAN(0u, G7_KEY2_PA2);
+
+    /* All 25 defined key1 bits pressed: 0x717FCFFF, key2 both bits. */
+    snap.pre = G7_KEY_PIN_PA15 | G7_KEY_PIN_PR0 | G7_KEY_PIN_PB2 |
+               G7_KEY_PIN_PB1; /* PB11 low */
+    for (int p = 0; p < 5; p++) snap.phase[p] = 0u;
+    snap.key2 = G7_KEY_PIN_PA11 | G7_KEY_PIN_PA2;
+    snap.extra_bit28 = 0u;
+    CHECK_SCAN(0x717FCFFFu, 0x3u);
+    CHECK((scan.key1 & ~0x717FCFFFu) == 0u);
+
+#undef CHECK_SCAN
+#undef SNAP_IDLE
+
     printf("test_keys: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

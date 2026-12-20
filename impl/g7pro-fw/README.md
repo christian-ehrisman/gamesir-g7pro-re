@@ -19,7 +19,7 @@ ld/br23-g7pro.ld             full BR23 SDK section layout for G7 Pro
 src/target/startup.S         XIP entry at 0x01E000C0 (stock boot contract)
 src/target/crt_init.c        .ram_code/.data copy, .bss clear, boot_info_init
 src/target/app_main.c        main, inlined SDK setup, app_core task, power param
-src/target/board.c           PA5 PLED init + 1 Hz heartbeat (SDK GPIO/P33)
+src/target/board.c           PA5 PLED init + 5-phase key scan (SDK GPIO/P33)
 src/target/sdk_glue.c        LTO constants, log tags, btif/task tables, hooks
 src/target/sdk_wraps.c       --wrap shims: strip .ram_code alias on stored ptrs
 src/target/libc_shim.c       freestanding libc for pi32emu smoke builds only
@@ -93,12 +93,17 @@ on PATH after sourcing `scripts/env.sh`.
   wrapped `request_irq`/`xTaskCreate`; no flash/VM/BTIF writes on this path.
 - [x] Minimal board bring-up: PA5 PLED init from stock `pwm_led_init()`
   (`JL_PLED` CON3=0x50, P33 0xa6=2, SDK GPIO PA5 output high) and 1 Hz
-  heartbeat via `os_time_dly(100)`; verified in patched `pi32emu` (no traps
-  over 2M steps, PA5 OUT toggles 0x00/0x20).
-- [ ] Optional debug UART/log ring; live-unit pin confirmation (no flash
-  writes).
-- [ ] SDK-backed drivers: buttons, sticks (UART2 hjc723), Hall triggers (ADC),
-  IMU (I²C), rumble (MCPWM), LEDs (SPI1 RGB + PA5 PLED).
+  heartbeat; verified in patched `pi32emu` (no traps over 2M steps, PA5 OUT
+  toggles 0x00/0x20).
+- [x] Key-scan bring-up: stock 5-phase scan/P33 PR0/PR1/direct pins decoded in
+  `g7_keys_decode_scan()` (126 host checks), target scanner in `board.c`,
+  `pi32emu` `--key1/--key2` P33/GPIO model round-trips all defined key bits
+  (idle 0, all-pressed `0x717FCFFF`/`0x3` → logical `0xC00FFFFF`), debounce
+  and 100-scan PLED toggle verified, no traps.
+- [ ] Optional debug UART/log ring; live-unit pin/polarity confirmation (no
+  flash writes).
+- [ ] SDK-backed drivers: triggers (ADC), sticks (UART2 hjc723), IMU (I²C),
+  rumble (MCPWM), LEDs (SPI1 RGB), flash store, USB composite HID.
 - [ ] Flash store integration preserving VM/BTIF/key_mac; USB composite HID;
   Bluetooth Classic HID composite (gamepad/keyboard/mouse/consumer).
 - [ ] Package raw flash image / `.ufw` for the G7 Pro v2.55 layout and flash

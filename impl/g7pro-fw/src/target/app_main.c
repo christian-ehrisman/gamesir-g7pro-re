@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include "g7_board.h"
 #include "g7_input.h"
+#include "g7_keys.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -143,17 +144,44 @@ static void g7_setup_arch(void)
 
 static g7_profile_t g_profile;
 
+/* Key-scan state exported for emulator memory dumps / diagnostics. */
+volatile uint32_t g7_key1_raw;
+volatile uint32_t g7_key2_raw;
+volatile uint32_t g7_key1_changed;
+volatile uint32_t g7_key1_logical;
+volatile uint32_t g7_key_scan_count;
+volatile uint32_t g7_pled_state;
+
 static void g7_app_core_task(void *arg)
 {
+    g7_key_debounce_t key_db;
+
     (void)arg;
     g7_board_init();
     g7_profile_default(&g_profile);
+    g7_key_debounce_init(&key_db);
     g7_board_pled_set(1);
+    g7_pled_state = 1u;
     for (;;) {
-        os_time_dly(100);
-        g7_board_pled_set(0);
-        os_time_dly(100);
-        g7_board_pled_set(1);
+        uint32_t k1 = 0u;
+        uint32_t k2 = 0u;
+        uint32_t changed;
+
+        g7_board_key_scan(&k1, &k2);
+        g7_key1_raw = k1;
+        g7_key2_raw = k2;
+        changed = g7_key_debounce_step(&key_db, k1);
+        g7_key1_changed = changed;
+        g7_key1_logical = g7_keys_logical_mask(key_db.accepted);
+        g7_key_scan_count++;
+
+        /* ~1 Hz PLED heartbeat: scan runs once per 10 ms OS tick. */
+        if ((g7_key_scan_count % 100u) == 0u) {
+            uint32_t on = (g7_pled_state != 0u) ? 0u : 1u;
+            g7_pled_state = on;
+            g7_board_pled_set((int)on);
+        }
+        os_time_dly(1);
     }
 }
 

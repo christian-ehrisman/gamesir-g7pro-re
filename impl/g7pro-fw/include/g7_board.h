@@ -111,5 +111,9 @@
 void g7_board_init(void);
 void g7_board_pled_init(void);
 void g7_board_pled_set(int on);
+void g7_board_key_scan_init(void);
+/* Run one stock-equivalent key matrix scan; outputs raw key1/key2 words.
+ * Snapshot masks follow g7_keys.h (bit=1 means the sampled pin was HIGH). */
+void g7_board_key_scan(uint32_t *key1, uint32_t *key2);
 
 #endif /* G7_BOARD_H */
