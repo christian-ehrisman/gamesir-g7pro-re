@@ -115,5 +115,9 @@ void g7_board_key_scan_init(void);
 /* Run one stock-equivalent key matrix scan; outputs raw key1/key2 words.
  * Snapshot masks follow g7_keys.h (bit=1 means the sampled pin was HIGH). */
 void g7_board_key_scan(uint32_t *key1, uint32_t *key2);
+/* Early boot check for the stock UBOOT combo: Home (PB11 low) + Options
+ * (PC7 low while PA5 drives the scan row low). Configures only the pins it
+ * reads and returns 1 if all three samples see both keys held. */
+int g7_board_isp_combo(void);
 
 #endif /* G7_BOARD_H */

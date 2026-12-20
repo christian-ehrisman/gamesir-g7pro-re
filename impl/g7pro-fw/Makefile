@@ -26,6 +26,7 @@ TARGET    := $(BUILD_DIR)/g7pro
 
 CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
               src/target/sdk_glue.c src/target/sdk_stubs.c src/target/sdk_wraps.c \
+              src/target/g7_eeprom.c src/target/g7_log.c \
               src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c \
               src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c
 CROSS_ASM  := src/target/startup.S
@@ -46,8 +47,25 @@ SDK_CONFIG_NAMES := lib_btctrler_config lib_btstack_config lib_driver_config \
 SDK_CONFIG_OBJS  := $(patsubst %,$(BUILD_DIR)/sdkcfg/%.o,$(SDK_CONFIG_NAMES))
 
 # Non-config SDK source units from apps/hid/board/br23/Makefile that the
-# prebuilt btctrler/btstack archives expect the application to compile.
-SDK_UNIT_OBJS    := $(BUILD_DIR)/sdkcfg/adc_api.o
+# prebuilt btctrler/btstack archives expect the application to compile, plus
+# the hardware I2C low-level unit (not present in cpu.a/system.a).
+SDK_UNIT_OBJS    := $(BUILD_DIR)/sdkcfg/adc_api.o $(BUILD_DIR)/sdkcfg/iic_hw.o
+
+# Stage-1 CDC debug-log USB units.  Per-unit preinclude overrides the HID
+# board config's USB class/PC-off defaults (see
+# include/sdk_usb/g7_sdk_usb_preinclude.h).  descriptor.c is intentionally
+# not compiled: our strong hooks in src/sdk_usb/g7_usb.c override the weak
+# defaults in cpu.a(descriptor.c.o).
+USD_SDK_DIR        := $(SDK_DIR)/apps/common/device/usb
+SDK_USB_PREINCLUDE := include/sdk_usb/g7_sdk_usb_preinclude.h
+SDK_USB_OBJS       := $(BUILD_DIR)/sdk_usb/usb_config.o \
+                      $(BUILD_DIR)/sdk_usb/usb_device.o \
+                      $(BUILD_DIR)/sdk_usb/user_setup.o \
+                      $(BUILD_DIR)/sdk_usb/g7_cdc.o \
+                      $(BUILD_DIR)/sdk_usb/g7_usb.o
+# Emulator-only g7_usb.o skips the unmodeled USB SIE init (G7_EMU_BUILD).
+EMU_SDK_USB_OBJS   := $(filter-out $(BUILD_DIR)/sdk_usb/g7_usb.o,$(SDK_USB_OBJS)) \
+                      $(BUILD_DIR)/sdk_usb_emu/g7_usb.o
 
 SDK_INCLUDE_DIRS := \
     include_lib include_lib/driver include_lib/driver/device \
@@ -95,6 +113,8 @@ SDK_DEFINES := -DSUPPORT_MS_EXTENSIONS -DCONFIG_RELEASE_ENABLE -DCONFIG_CPU_BR23
     -DTCFG_APP_BT_EN=1 -DUSB_PC_NO_APP_MODE -D__SHELL__
 
 CORE_HEADERS := include/g7_input.h include/g7_hal.h include/g7_board.h \
+                include/g7_boot.h include/g7_eeprom.h include/g7_log.h \
+                include/g7_usb.h \
                 include/g7_keys.h include/g7_hid.h include/g7_trigger.h \
                 include/g7_action.h include/g7_store.h
 
@@ -145,9 +165,12 @@ emu-fw: $(BUILD_DIR)/g7pro-emu.elf
 emu-test: $(BUILD_DIR)/g7pro-emu.elf
 	$(PYTHON) tools/emu_smoke.py --nm $(TOOLCHAIN_BIN)/pi32v2-nm \
 		$(BUILD_DIR)/g7pro-emu.elf $(PI32EMU)
+	$(PYTHON) tools/emu_smoke.py --nm $(TOOLCHAIN_BIN)/pi32v2-nm \
+		--key1 0x717FCFFF --steps 100000 --expect-isp-reason 1 \
+		$(BUILD_DIR)/g7pro-emu.elf $(PI32EMU)
 
-$(BUILD_DIR)/g7pro-emu.elf: $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.ld
-	$(LD_PI32) $(LDFLAGS_PI32) -Map=$(BUILD_DIR)/g7pro-emu.map $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) \
+$(BUILD_DIR)/g7pro-emu.elf: $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(EMU_SDK_USB_OBJS) ld/br23-g7pro.ld
+	$(LD_PI32) $(LDFLAGS_PI32) -Map=$(BUILD_DIR)/g7pro-emu.map $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(EMU_SDK_USB_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
 
@@ -162,6 +185,34 @@ $(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(JL_LINUX_INC)/str
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
 
+$(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb/usb_config.o: $(USD_SDK_DIR)/usb_config.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb/usb_device.o: $(USD_SDK_DIR)/device/usb_device.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb/user_setup.o: $(USD_SDK_DIR)/device/user_setup.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb/g7_cdc.o: src/sdk_usb/g7_cdc.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb/g7_usb.o: src/sdk_usb/g7_usb.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb_emu/g7_usb.o: src/sdk_usb/g7_usb.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -DG7_EMU_BUILD=1 -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+
 $(BUILD_DIR)/%.o: src/%.S | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_PI32) -c $< -o $@
@@ -170,8 +221,8 @@ $(BUILD_DIR)/%.o: src/%.c $(CORE_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_PI32) -c $< -o $@
 
-$(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.ld
-	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) \
+$(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) ld/br23-g7pro.ld
+	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
 
@@ -180,10 +231,10 @@ $(TARGET).bin: $(TARGET).elf
 
 # Prove the full Bluetooth controller + host stack links and fits in the
 # app slot (not entered yet; Stage 2 will call btstack_init from app_main).
-bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.ld
+bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) ld/br23-g7pro.ld
 	@mkdir -p $(BUILD_DIR)
 	$(LD_PI32) $(LDFLAGS_PI32) -u btstack_init \
-		-Map=$(BUILD_DIR)/g7pro-bt.map $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) \
+		-Map=$(BUILD_DIR)/g7pro-bt.map $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $(BUILD_DIR)/g7pro-bt.elf
 	$(SIZE) $(BUILD_DIR)/g7pro-bt.elf
 	$(TOOLCHAIN_BIN)/pi32v2-nm -g --defined-only $(BUILD_DIR)/g7pro-bt.elf | \

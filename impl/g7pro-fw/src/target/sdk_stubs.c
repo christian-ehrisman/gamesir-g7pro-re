@@ -17,6 +17,14 @@ void app_load_common_code(void)
 {
 }
 
+/* apps/common/device/usb/device/user_setup.c calls this efuse hook to decide
+ * whether to report the probed USB host type.  We do not use host-type
+ * quirks in Stage 1; return "disabled". */
+int efuse_get_host_type_check_en(void)
+{
+    return 0;
+}
+
 uint16_t update_result_get(void)
 {
     return 0u; /* UPDATA_NON */

@@ -12,11 +12,18 @@ With a locally patched `pi32emu` (see below) the image boots through `_start` �
 CRT → `main`/`os_init`/`g7_setup_arch` → `task_create(app_core)` → `os_start`
 into the full interrupt-driven FreeRTOS scheduler: tick IRQ 3, deferred
 `swi 0` soft IRQ 60, `vPortMMUSWHandler`/`pvPortSwitch` context switches,
-`sys_timer_task`, `g7_app_core_task` and IDLE0 all execute cleanly over 2M
-emulated steps with no traps. Board bring-up now also initializes the
-stock-matched PA5 PLED path and the 5-phase key-matrix scan; `g7_app_core_task`
-scans keys once per OS tick, debounces them and toggles the PLED heartbeat
-every 100 scans (verified in the same emulator runs).
+`sys_timer_task`, `g7_app_core_task` and IDLE0 all execute cleanly with no
+traps. Board bring-up now includes the stock-matched PA5 PLED path, the
+5-phase key-matrix scan, and the complete Stage-1 hardware smoke image:
+crash-loop/combo safety nets (`.g7_noinit` guard + early Home+Options UBOOT
+entry), read-only 24C64 I²C EEPROM probe/sensor read/full dump, CDC ACM USB
+debug log (VID `0x3537`, PID `0x01AB`) and a 4 KiB ring/command console.
+`g7_app_core_task` scans keys once per OS tick, debounces them, logs key
+changes and toggles the PLED heartbeat every 100 scans; the `g7_log` task
+flushes queued lines once the host opens CDC. All of this is emulator-tested
+at 4M steps (`ticks=409, irqs=1616, scans=399`, guard cleared, EEPROM ABSENT,
+log ring intact); live hardware verification is the only remaining Stage-1
+step.
 
 ## Build
 
@@ -32,15 +39,23 @@ cd impl/g7pro-fw && make emu-fw   # build/g7pro-emu.elf for pi32emu
 
 `fw` links:
 
-- clean-room objects: `src/target/{startup.S,crt_init.c,sdk_glue.c,sdk_stubs.c,sdk_wraps.c,app_main.c,board.c}`
+- clean-room objects: `src/target/{startup.S,crt_init.c,sdk_glue.c,sdk_stubs.c,sdk_wraps.c,app_main.c,board.c,g7_eeprom.c,g7_log.c}`
   and the host-tested core modules `src/core/g7_*.c`
 - real SDK units compiled from `fw-AC63_BT_SDK`: the 8
-  `apps/hid/config/*.c` files (`build/sdkcfg/*.o`) and
-  `cpu/br23/adc_api.c`. Config uses the defines/includes from
+  `apps/hid/config/*.c` files (`build/sdkcfg/*.o`), `cpu/br23/adc_api.c` and
+  `cpu/br23/iic_hw.c`. Config uses the defines/includes from
   `apps/hid/board/br23/Makefile` plus
   `toolchains/jl-toolchain-linux/pi32v2/include`; clang 23 needs
   `-Wno-implicit-int -Wno-incompatible-pointer-types` and
   `_ABS(x)=__builtin_abs(x)` for `adc_api.c`.
+- Stage-1 USB CDC SDK units (`build/sdk_usb/*.o`, compiled with the
+  per-unit preinclude `include/sdk_usb/g7_sdk_usb_preinclude.h`):
+  `apps/common/device/usb/{usb_config.c,device/usb_device.c,device/user_setup.c}`,
+  our Apache-2.0-adapted `src/sdk_usb/g7_cdc.c`, and `src/sdk_usb/g7_usb.c`
+  (strong descriptor/string hooks + wrappers). The emulator links a separate
+  `build/sdk_usb_emu/g7_usb.o` compiled with `-DG7_EMU_BUILD=1` so
+  `g7_usb_start()` skips unmodeled USB SIE MMIO; the flashable target never
+  defines that macro.
 - `cpu/br23/liba/system.a`, `cpu.a`, `btctrler.a`, `btstack.a`, `update.a`,
   `crypto_toolbox_Osize.a`, and
   `toolchains/jl-toolchain/pi32v2/lib/clang/23/lib/pi32v2/libclang_rt.builtins.a`.
@@ -50,33 +65,59 @@ cd impl/g7pro-fw && make emu-fw   # build/g7pro-emu.elf for pi32emu
 - linker script `ld/br23-g7pro.ld` (section layout from SDK `cpu/br23/sdk.ld`,
   Apache-2.0), `--gc-sections --strip-debug --wrap=request_irq --wrap=xTaskCreate`.
 
-Current ELF layout (`pi32v2-size`: text 46,752 / data 840 / bss 30,696;
-`build/g7pro.bin` 47,592 bytes, sha256
-`5c135e4e913f47384b5a864cbefd5ae3e3b0dd742e9a30089ba6874d485bad2a`;
-`emu-fw` text 46,944 / data 840 / bss 30,696):
+Current ELF layout (`pi32v2-size`: text 55,684 / data 836 / bss 44,592;
+`build/g7pro.bin` 56,520 bytes, sha256
+`77b86f6f546e256ecca3af4d40a1d7d5a48b06dff60fdb8444fbbb50dc5a4996`;
+`emu-fw` text 49,456 / data 840 / bss 34,960):
 
 | section | size | VMA | LMA / notes |
 |---|---:|---|---|
-| `.text` | `0x5784` | `0x01e000c0` | XIP app slot, stock entry |
-| `.ram_code` | `0x36f0` | `0x02000000` alias | loaded from `0x01e05844`; copied to physical SRAM `0x0` |
-| `.data` | `0x2d0` | `0x36f0` | loaded from `0x01e08f30` |
-| `.irq_stack` | `0x848` | `0x39c0` | `stack_magic`, 0x800 supervisor stack `0x39d0..0x41d0` (`_cpu0_sstack_end`), `stack_magic0`, `boot_info` `0x41e0` |
-| `.bss` | `0x47a0` | `0x4220..0x89c0` | zeroed by CRT; `irq_lock_cnt` at `0x4220`, `sys_timer_sem` `0x4294`; key-scan exports at `0x48a8..0x48bc` |
+| `.text` | `0x9aa4` | `0x01e000c0` | XIP app slot, stock entry |
+| `.ram_code` | `0x3810` | `0x02000000` alias | copied to physical SRAM `0x0`; includes `g7_enter_isp` at `0x020013e6` |
+| `.data` | `0x344` | `0x3810` | initialized data |
+| `.irq_stack` | `0x848` | `0x3b54` | `stack_magic`, 0x800 supervisor stack, `stack_magic0`, `boot_info` |
+| `.bss` | `0x9fe8` | `0x43a8..0xe390` | zeroed by CRT; includes `g7_eeprom_dump_buf` `0x4aa8` (8 KiB), `g7_log_ring` `0x6ac0` (4 KiB), `stack_mem` `0xcf50` |
+| `.g7_noinit` | `0x28` | `0xd780..0xd7a8` | NOLOAD `.g7_noinit` outside `_bss_start.._bss_end`; `g7_nv` guard state, followed immediately by `HEAP_BEGIN=0xd7a8` |
 | `.mmu_tlb` | `0x1200` | `0x2c000` | `ram1`, NOLOAD |
-| heap | `0x89c0..0x2bdc0` | ~142 KiB | ends before IRQ/MaskROM area |
+| heap | `0xd7a8..0x2bdc0` | ~120 KiB | ends before IRQ/MaskROM area (`HEAP_END=0x2bdc0`) |
 
-`pi32v2-size` reports text 46,752, data 840, bss 30,696; `build/g7pro.bin` is
-47,592 bytes, sha256
-`5c135e4e913f47384b5a864cbefd5ae3e3b0dd742e9a30089ba6874d485bad2a`.
-Earlier bring-up commit `c423f3e` was smaller (text 36,468, bin 37,188 B
-sha256 `bbc4f2c8…`); growth is the compiled SDK config + `adc_api` units.
+Earlier commits were smaller (`c423f3e` text 36,468 / bin 37,188 B; `848ee93`
+text 46,752 / bin 47,592 B); growth is the compiled SDK config + `adc_api`,
+Stage-1 safety nets, EEPROM driver, USB CDC units and log ring/task.
 
-(`build/g7pro-emu.elf` adds `libc_shim.c`: text 46,944, data 840, bss 30,696.
-Current key-scan exports: `g7_key1_raw=0x4c20`, `g7_key2_raw=0x4c24`,
-`g7_key1_changed=0x4c28`, `g7_key1_logical=0x4c2c`,
-`g7_key_scan_count=0x4c30`, `g7_pled_state=0x4c34`; `xTickCount=0x3a04`,
-`highCurrentTCB=0x3a0c`, `CurrentTCB=0x3a10`, `irq_lock_cnt=0x4320`,
-`g7_app_core_task=0x01e06f98`.)
+(`build/g7pro-emu.elf` adds `libc_shim.c` and the `G7_EMU_BUILD` USB object:
+text 49,456, data 840, bss 34,960. Current key-scan exports:
+`g7_key1_raw=0x4a78`, `g7_key2_raw=0x4a7c`, `g7_key1_changed=0x4a80`,
+`g7_key1_logical=0x4a84`, `g7_key_scan_count=0x4a88`,
+`g7_pled_state=0x4a8c`; `g7_log_ring=0x4aac`, `g7_log_head=0x5d98`,
+`g7_log_tail=0x5d9c`, `g7_log_dropped=0x5aac`, `g7_eeprom_status=0x5ab8`,
+`g7_usb_started=0x5cc0`, `g7_usb_rc=0x5cc4`, `g7_boot_count=0x5ce4`,
+`xTickCount=0x3ae4`, `g7_app_core_task=0x01e0713a`; resolve symbols from the
+ELF in tooling instead of hard-coding.)
+
+### SDK allocator / stack-MMU runtime (decoded while debugging scheduling)
+
+Disassembled `system.a` members `vmalloc.c.o`, `pmalloc.c.o`,
+`heap_mmu.c.o`, `sbrk.c.o`, `tasks.c.o`, `port.c.o` to explain the scheduler
+bring-up:
+
+- SDK memory is divided into `stack_mem` (`0xaf5c` globals in the stock
+  layout: `v_mems.0/1/2` pointers, `physics_mem`), `HEAP_BEGIN..HEAP_END`
+  (`0xb228..0x2bdc0` in stock) and `HEAP1_BEGIN..HEAP1_END`
+  (`0x2d200..0x2ff80`); `memory_init()` fills a 480-bit free bitmap at
+  `stack_mem` using `bitset`/`bitclr` and sets up virtual-memory blocks.
+- `vmalloc_`/`vmalloc_v2`/`vfree_v2`/`vcopy_` allocate/move memory through
+  the BR23 MMU TLB (`mmu_tlb` at `0x2c000`, `0x1200` bytes mapped into the
+  RAM1 window used by FreeRTOS task switching). `xTaskCreate` allocates a TCB
+  plus task stack through this allocator; `pvPortSwitch` relocates the
+  outgoing task's live stack (up to 1280 bytes) with a `vfree_v2` +
+  `vmalloc_v2` + `vcopy_` sequence (~700 emulated instructions).
+- The earlier allocator assertions/loops were **not** an allocator bug:
+  pi32emu misdecoded the vendor post-increment halfword store
+  `d0 ed b3 80` (`h[r11++=2] = r8`) as `lh.z r8, [r11++=3]`, so `vmalloc_`
+  never wrote its bitmap entry and corrupted its bookkeeping. Fixed by
+  pi32emu finding-16 handler below; after that fix and the `TICK_DIV` change
+  the scheduler and `g7_log` task both make steady progress.
 
 ## Startup / CRT / IRQ contract
 
@@ -231,7 +272,7 @@ hardware behavior). Encodings actually present in our ELF: `e1 04`
 Upstream baseline: `f672701` ("Restructure the README, and pin the sweep counts
 it had wrong"). Local patch saved at `probes/pi32emu-br23-irq.patch` (modified
 files: `crates/pi32v2-emu/src/{lib.rs,regs.rs,semext.rs,elf.rs,tests.rs}` and
-`crates/pi32v2-emu-cli/src/main.rs`; 6 files, +1255/-3 lines).
+`crates/pi32v2-emu-cli/src/main.rs`; 6 files, +1401/-4 lines).
 
 Apply/build:
 
@@ -243,7 +284,7 @@ cd cache/pi32emu-src
 RUSTC=/opt/homebrew/Cellar/rust/1.100.1/bin/rustc \
   /opt/homebrew/Cellar/rust/1.100.1/bin/cargo build --release -p pi32v2-emu-cli
 RUSTC=/opt/homebrew/Cellar/rust/1.100.1/bin/rustc \
-  /opt/homebrew/Cellar/rust/1.100.1/bin/cargo test -p pi32v2-emu --lib   # 97 passed
+  /opt/homebrew/Cellar/rust/1.100.1/bin/cargo test -p pi32v2-emu --lib   # 98 passed
 ```
 
 What the patch adds:
@@ -253,11 +294,40 @@ What the patch adds:
   MMIO read/write for TTMR, ICFG bank, IPND, ILAT, IPMASK; SWI/CLI/STI/RTI;
   user/supervisor stack switch and gate8 save/restore on entry/`rti`
   (`lib.rs`).
+- **Scheduler tick period (`TICK_DIV=100`, was 1000).** The SDK programs
+  `TTMR_PRD = clk/100 - 1` (960,000 cycles / 10 ms); the emulator counts one
+  cycle per instruction, so it divides the period by `TICK_DIV`. At 1000 a
+  tick was only ~959 instructions, smaller than `pvPortSwitch`'s ~700-
+  instruction stack relocation. `os_time_dly(1)` therefore expired *during*
+  every context switch and the tick ISR woke the higher-priority `g7_log`
+  task (priority 5) before lower-priority `app_core` (priority 1) executed a
+  single instruction (`g7_log_head` grew to 0x208 while `g7_key_scan_count`
+  stayed 0). At `TICK_DIV=100` a tick is ~9,600 instructions — still ~7 M
+  emulated instructions/s, 300 scans reachable in ~4M steps — and both tasks
+  make steady progress. This is an emulator time-scale fix only; firmware
+  priorities are unchanged and the real 10 ms tick is untouched.
 - Special-register offsets `RETE=0x104`, `RETX=0x108`, `SR4=0x110` alongside
   `RETI`, `RETS`, `PSR`, `ICFG`, `USP`, `SSP` (`regs.rs`).
 - `special_stack_list()` for the short special-register stack-list encodings,
   with push/`psr` flag-clear semantics (`semext.rs`); tried after `stack_list`
   for group 0.
+- **Finding-16 derived fix: `postinc_halfword()`** in `semext.rs`, dispatched
+  before `if_block()`. It implements the eight 4-byte post-increment halfword
+  rows `hw0 & 0x1ff8 == 0x0dd0` (group 7 `0xedd0..=0xedd7`; `0xfdd0` is a
+  conditional branch and is excluded): signed 2-bit high displacement at
+  weight 256 in `hw0[1:0]` (bit0 `+256`, bit1 `-512`), half selector `hw0`
+  bit2 (loads sign-extend, stores write `rA.h`), store bit `hw1` bit0, low
+  displacement `(hw1 & 0x0e) + (((hw1 >> 8) & 0xf) << 4)`; the access uses
+  the *old* `rB` address and then `rB += imm`. Semantics were checked against
+  `llvm-mc`. Added two `DEFECTS` entries for spec lines
+  `pi32v2_ins_loadstore.sinc:275` (`d0 ed 01 00`: spec `lh.z r0, [r0++=0x1]`,
+  vendor `h[r0++=0] = r0`) and `:320` (`d4 ed 01 00`: spec
+  `lh.s r0, [r0++=0x1]`, vendor `h[r0++=0] = r0.h`), plus regression test
+  `semext::tests::the_postincrement_halfword_family_accesses_then_advances`
+  (includes the firmware witness `d0 ed b3 80` → `h[r11++=2] = r8`). The
+  firmware hit this row inside `vmalloc_` (see allocator section above); the
+  old decode turned the bitmap store into a load and caused the allocator
+  assertion/scheduling failure that blocked `g7_app_core_task`.
 - ELF LMA loading (`elf.rs`) and `--regs` diagnostics extended with
   `usp/ssp/icfg/ipmask/ilat/pending/irqs/tick` (CLI `--regs`).
 - Local BR23 P33 SPI-bridge and GPIO input model (`lib.rs`): 3-byte P33
@@ -269,12 +339,14 @@ What the patch adds:
   output latches, direct key-pin injection and matrix rows/columns.
 - CLI `--key1 <hex>` / `--key2 <hex>` inject raw stock key1/key2 scan words
   (bit=1 pressed) into the pin model; `--regs` prints P33 `pr_in/pr_dir/.../clk`.
-- 4 new lib unit tests for the GPIO/P33 model (97 total with the IRQ/tick and
-  special-stack tests).
+- 5 new lib unit tests for the GPIO/P33 model plus the finding-16 regression
+  (98 total with the IRQ/tick and special-stack tests).
 - Earlier local-only fixes also carried in the same patch: derived immediate
   precedence, derived stack ops, indexed-word shift-add, memory
   `bitset`/`bitclr`, SPI0 fake flash shim, Timer0 pending shim, `0x101000`
   clock-ready shim, PC masking for `0xfe00_0000`/`0x0200_0000`, `--grow`.
+- Temporary debug example `crates/pi32v2-emu-cli/examples/dbg.rs` used while
+  tracing the scheduler was removed before committing the patch.
 
 The stock binaries in `toolchains/pi32v2/` lack these fixes; use
 `cache/pi32emu-src/target/release/pi32emu` for firmware verification.
@@ -377,6 +449,118 @@ polarity (PA15/PR0/PB2/PB1 high = pressed bit, PB11 low = pressed bit), while
 stock configures those pins as pull-up inputs; physical polarity/wiring still
 needs live-unit confirmation.
 
+## Stage-1 hardware smoke image (safety nets + EEPROM + USB CDC log)
+
+All Stage-1 pieces are compiled into both `g7pro.elf` and `g7pro-emu.elf`;
+nothing here has touched flash yet. Before the first live write the packer
+requires stock backup sha256 `e158b1b4…bc16` and only rewrites slot B.
+
+### Safety nets (`src/target/app_main.c`, `include/g7_boot.h`)
+
+- **Crash-loop guard:** `struct g7_noinit g7_nv` lives in `.g7_noinit`
+  (`0xd780..0xd7a8`), a NOLOAD range outside `_bss_start.._bss_end` so the CRT
+  zero loop never clears it across a reset; `HEAP_BEGIN` starts immediately
+  after it. Magic `0x67375001`; on random power-on RAM the struct is reset
+  (`boots=0`, `run=0`) and then `boots++`/`run++`. Reaching
+  `G7_STABLE_SCANS=300` scans (~3 s at the 10 ms tick) calls
+  `g7_guard_mark_stable()` (`run=0`, `g7_guard_cleared=1`, crumb 8). Three
+  boots that fail to reach stability (`run >= 3`) clear `run`, record crumb
+  `0xEE` and call `g7_request_isp(G7_ISP_REASON_CRASH_LOOP=2)`. `rst_src` is
+  read from P33 `P3_RST_SRC` (`0x12`) on every boot; a 16-byte breadcrumb
+  ring (`g7_nv.last[]`) plus 8-byte `early[]` tracks init stages.
+- **Early UBOOT combo:** right after `port_init()` and before clocks/RTOS,
+  `g7_board_isp_combo()` configures only PB11 (Home, pull-up input), PC7
+  (Options, pull-up input), the other scan rows high-Z and PA5 driven low
+  (Options scan row), settles, then samples three times; both PB11 and PC7
+  must read low every sample. On success it clears `run`, records crumb
+  `0xB0` and calls `g7_request_isp(G7_ISP_REASON_COMBO=1)`.
+- **ISP entry:** `g7_enter_isp()` is in `.volatile_ram_code`
+  (`0x020013e6`, physical SRAM) because `hw_mmu_disable()` turns the flash
+  mapping off and later code must still execute: `local_irq_disable`,
+  `ram_protect_close`, `hw_mmu_disable`, `nvram_set_boot_state(2)` (MaskROM
+  USB UBOOT state), `PWR_CON [0x1e0000] |= 1<<4` soft reset, then spin.
+  Reasons exported in `g7_isp_reason`: 0 none, 1 combo, 2 crash loop, 3 CDC
+  `boot` command.
+- **CDC `boot` command:** queued console command in `g7_log.c` logs
+  `cmd: entering UBOOT` then calls `g7_request_isp(G7_ISP_REASON_BOOT_CMD)`.
+
+### Read-only 24C64 EEPROM (`src/target/g7_eeprom.c`, `include/g7_eeprom.h`)
+
+- Hardware I²C config matches stock `0x1e07ffa`: SDK `hw_iic_cfg[]` with
+  `port='C'` (PB4 SCL / PB6 SDA), baudrate `G7_I2C_HZ=480000`, `hdrive=1`,
+  `io_filter=0`, `io_pu=0`, `role=IIC_MASTER`. The real SDK unit
+  `cpu/br23/iic_hw.c` is compiled and supplies `hw_iic_init/start/stop`.
+- Register helpers use `JL_IIC` at `0x1e2400` (`con0`, `buf`, `baud`,
+  `con1`) with bounded waits: `G7_IIC_SPIN=20000` on `CON0` bit15
+  `PND`, clearance via bit14, NACK/Ack checks; every timeout increments
+  `g7_iic_timeouts`. There is **no write transaction** in this module.
+- Boot path `g7_eeprom_boot_read()`: `hw_iic_init(0)` (`init_rc`), pure probe
+  START + 8-bit write address `0xA0` + STOP (no data byte, so a 24C64 does not
+  program anything), then if present random-read 3 bytes at EEPROM `0x1840`
+  (stock sensor record) with repeated START. `status` values: 0 uninit,
+  1 OK, 2 init err, 3 ABSENT, 4 read err; exports
+  `g7_eeprom_status/init_rc/present/sensor_ok/sensor_word/sensor_sentinel`
+  (sentinel requires `sensor[1]==0x6a && sensor[2]==0xa6`) and
+  `g7_eeprom_sensor[3]`. On-demand `g7_eeprom_dump_all()` reads all 8 KiB in
+  32-byte chunks into `g7_eeprom_dump_buf` and updates
+  `g7_eeprom_dump_ok/len`; the CDC console `eeprom` command calls it.
+- Emulator behavior (no I²C peripheral model): `hw_iic_init` returns 0,
+  the first pending wait times out (`timeouts=1`), probe fails, `status=3`
+  ABSENT, `present=0`, sensor not read, dump not run. This is the expected
+  negative-path test; physical bus/chip presence needs the live unit.
+
+### USB CDC debug log (`src/sdk_usb/`, `include/sdk_usb/`, `src/target/g7_log.c`)
+
+- Per-unit preinclude `include/sdk_usb/g7_sdk_usb_preinclude.h` includes
+  `board_config.h` first (locking the HID demo's other settings), then
+  overrides `TCFG_PC_ENABLE=1`, `USB_DEVICE_CLASS_CONFIG=0x10` (CDC),
+  `TCFG_APP_PC_EN=TCFG_PC_ENABLE`, `TCFG_OTG_USB_DEV_EN=0`, and includes
+  `usb_common_def.h` / `usb_std_class_def.h`. `sdk_stubs.c` defines
+  `efuse_get_host_type_check_en()` returning 0 for SDK `user_setup.c`.
+- Compiled SDK USB units with that preinclude: `usb_config.c`,
+  `device/usb_device.c`, `device/user_setup.c`. `src/sdk_usb/g7_cdc.c` is an
+  Apache-2.0 adaptation of SDK `cdc.c` with two fixes: initialize bulk
+  endpoints once per bus reset on `SET_CONTROL_LINE_STATE` (Linux raises DTR
+  on every open and the SDK's unconditional re-init dropped the in-flight
+  packet) and clear port-open state on reset; it adds `g7_cdc_port_open()`.
+- Strong descriptor/string hooks in `src/sdk_usb/g7_usb.c` override weak
+  SDK defaults: VID `0x3537`, PID `0x01AB` (log-only identity), bcdUSB
+  `0x0200`, class/subclass/protocol 0/0/0 at device level (CDC at interface),
+  `bMaxPacketSize0=64`, strings `GameSir` / `G7 Pro debug log` /
+  `G7PRO000001`, language `0x0409`, `0xEE` OS descriptor `MSFT100` vendor
+  code 1. Endpoints follow SDK CDC layout: EP `0x82` interrupt IN,
+  bulk OUT `0x02`, bulk IN `0x83`.
+- `app_core` calls `usb_device_mode(0, CDC_CLASS)` via `g7_usb_start()` after
+  RTOS start and records `g7_usb_started=1` / `g7_usb_rc`. Wrappers
+  `g7_usb_port_open/tx_ready/read/write` keep SDK headers out of target C.
+  The log task checks `g7_usb_port_open()` (which sets `g7_usb_open_seen`)
+  before **any** USB register access, so the emulator never touches
+  unmodeled USB SIE MMIO. The emulator-only `g7_usb.o` (`-DG7_EMU_BUILD=1`)
+  makes `g7_usb_start()` return `rc=0, started=1` without calling the SDK;
+  flashable `g7pro.elf` does not define it.
+- `g7_log.c`: 4 KiB ring (`g7_log_ring`) of timestamped lines
+  (`jiffies_msec()` -> `"%5u.%03u "`), `G7_LOG_LINE=96` bytes (kept under
+  pi32emu's 128-byte derived stack-offset limit; note `g7_log` computes
+  `sp+128` only as an address, accesses stay below 128), CRLF terminated,
+  truncated lines, interrupt-protected enqueue that drops whole oldest lines
+  when full (`g7_log_dropped`). Priority-5 task `g7_log` (384 words, created
+  by `os_task_create(... "g7_log")`, `sys_timer_add` fallback) wakes every
+  tick, and when CDC is open drains up to 2×64 B per call, polls commands,
+  and reports dropped lines once the ring empties. Ring exports:
+  `g7_log_head/tail/dropped/rx`, `g7_log_task_created/rc/ticks`,
+  `g7_log_flush_calls`.
+- Console commands: `help`, `boot` (ISP reason 3), `reset`
+  (`p33_soft_reset`), `eeprom` (dump all 8 KiB into buffer), `dump <addr>
+  <len>` (bounded 256 B, 16 B/line). Startup logs boot/guard/EEPROM/USB
+  lines; key changes log two lines per event (raw/changed and
+  accepted/logical) to stay under 96 B; guard stable clear logs once.
+- Emulator result at 4M steps: `g7_log_task_created=1`, `task_rc=0`,
+  `task_ticks=flush_calls=403`, ring `head=0x208 tail=0 dropped=0`; ring
+  bytes contain the expected startup, key and `guard: stable after 300
+  scans` lines; `g7_usb_started=1`, `g7_usb_rc=0`, `g7_usb_open_seen=0`
+  (no host DTR in emulator). Target-side USB enumeration, descriptors and
+  live CDC console behavior are only verified once flashed and connected.
+
 ### Emulator smoke test (current)
 
 `src/target/libc_shim.c` (providing memory/string helpers plus no-op
@@ -389,55 +573,73 @@ Automated smoke (recommended):
 scripts/g7.sh emu-test     # or: make -C impl/g7pro-fw emu-test
 ```
 
-`tools/emu_smoke.py` reads symbol addresses with `pi32v2-nm`, runs patched
-`cache/pi32emu-src/target/release/pi32emu` at 1M steps with
-`--key1 0x717fcfff --key2 0x3`, and asserts: exit 0/no trap, `irqs > 0`,
-`xTickCount >= 100`, raw key words match injection, scan count > 0, debounced
-logical mask non-zero, PLED heartbeat matches `scans // 100` parity. Latest
-run: `ticks=849, irqs=941, scans=257, logical=0xc00fffff, PLED=1`.
+`tools/emu_smoke.py` resolves symbol addresses from the ELF with
+`pi32v2-nm`, runs the patched `cache/pi32emu-src/target/release/pi32emu` for
+**4,000,000 steps** by default with `--key1 0x717fcfff --key2 0x3`, and
+asserts:
+
+- exit 0 / no trap, `irqs > 0`, `xTickCount >= 300`, raw key words match
+  injection, scan count > 0, debounced logical mask `0xc00fffff`, PLED
+  heartbeat parity;
+- guard/boot: `g7_boot_count == 1`, `g7_boot_rst_src == 0x0`,
+  `g7_guard_magic == 0x67375001`, `g7_guard_cleared == 1` after 300 scans,
+  `g7_isp_reason == 0`; the separate combo run (`--steps 100000
+  --expect-isp-reason 1`) injects Home+Options and asserts ISP reason 1;
+- EEPROM negative path: `status == 3` (ABSENT), `init_rc == 0`, `present ==
+  0`, `sensor_ok/sensor_word/sensor_sentinel == 0`, `dump_ok/dump_len == 0`,
+  `iic_timeouts >= 1`;
+- USB/log: `g7_usb_started == 1`, `g7_usb_rc == 0`, `g7_usb_open_seen == 0`,
+  `g7_log_head > 0`, `g7_log_tail == 0`, `g7_log_dropped == 0`, log task
+  created with `rc == 0` and `task_ticks > 0`, `flush_calls > 0`, and the
+  full 4 KiB ring contains the required lines:
+  `g7pro Stage-1 bring-up`,
+  `boot: rst_src=0x0 boots=1 run=1`,
+  `guard: magic=0x67375001 cleared=0`,
+  `eeprom: status=3 init_rc=0 present=0 timeouts=`,
+  `eeprom: sensor=00 00 00 sentinel=0`,
+  `usb: started=1 rc=0 open=0`,
+  `keys: raw1=716bcfff raw2=3 changed=00000000`,
+  `keys: accepted=716bcfff logical=c00fafff`,
+  `guard: stable after 300 scans`.
+
+Latest normal run at 4M steps: `ticks=409, irqs=1616, scans=399`,
+`key1_changed=0`, `boot_rst=0x0`, `log_head=520`, `log_task_ticks=403`,
+`flush_calls=403`, `dropped=0`. Combo run passes with `reason=1`.
 
 Manual run (addresses are resolved from the current ELF, see fields above):
 
 ```sh
+T=toolchains/jl-toolchain/pi32v2/bin
 ./cache/pi32emu-src/target/release/pi32emu impl/g7pro-fw/build/g7pro-emu.elf \
-    --steps 1000000 --grow --regs --key1 0x717FCFFF --key2 0x3 \
-    --mem 0x3a04:0x10 --mem 0x4c20:0x18 --mem 0x1e5000:0x20 \
+    --steps 4000000 --grow --regs --key1 0x717FCFFF --key2 0x3 \
+    --mem 0x3ae0:0x18 --mem 0x4a78:0x1c --mem 0x5ab0:0x18 \
+    --mem 0x5cc0:0x18 --mem 0x5d98:0x40 --mem 0x1e5000:0x20 \
     --mem 0x1e5200:0x10 --mem 0x1e3e00:0x10
 ```
 
-Observed clean runs after board bring-up (no traps):
-
-- **300k steps**: 248 IRQs, `icfg=0x01090500` (sampled inside
-  `local_irq_disable` at `pc=0x1438`), `ipmask=0`, `ilat=0`, `pending=0`,
-  `tick=0x1 pending=false`, `xTickCount=0xef` (239), user idle stack
-  (`sp=0x20158c`, `usp=0x201590`,
-  `CurrentTCB == highCurrentTCB == 0x20f1b0`), PLED `CON3=0x50`, PA5 high
-  (`PORTA.OUT=0x20`).
-- **1M steps**: 951 `xPortSysTickHandler` entries; 20 `vPortMMUSWHandler`
-  (`0x1468`) + 20 `pvPortSwitch` entries (`0x149e`) = 20 context switches;
-  first `g7_app_core_task` at trace line 62767; its alternating
-  `os_time_dly(100)` calls occur at lines 62934, 163247, 263005, 362721,
-  462490, 562204, 661975, 761662, 861453, 961143 (~100 ticks / ~99.8k steps
-  apart), confirming delayed wakeups through the tick/switch path; 971 IRQs,
-  `xTickCount=0x3b4` (948), PLED `CON3=0x50`, PA5 low, sampled in
-  `local_irq_disable` (`pc=0x2d96`, `ipmask=6`).
-- **2M steps**: 2004 IRQs, `xTickCount=0x7a9` (1961), no trap, `pc=0x23b6`,
-  `ipmask=0`, PLED `CON3=0x50`, PA5 low (`PORTA.OUT=0x00`).
-- First tick sequence verified in trace: first `xPortSysTickHandler` entry at
-  trace line 57196; first deferred soft IRQ 60 delivered at line 61707 after
-  the tick `rti` returned to user (`vPortMMUSWHandler` `0x1468`, `pvPortSwitch`
-  `0x149e` at line 61717, 20 each across 1M steps).
+(Symbol VAs shift with recompiles; refresh them via
+`$T/pi32v2-nm impl/g7pro-fw/build/g7pro-emu.elf | grep <name>`.)
 
 Trace format: `<8hex addr>  <len>  <text>`; `.ram_code` executes at physical
-`0x0000xxxx`, XIP at `0x01e0xxxx`. Trace a run with:
-`./cache/pi32emu-src/target/release/pi32emu impl/g7pro-fw/build/g7pro-emu.elf --steps 1000000 --grow --trace > /tmp/tr_1m.txt 2>/dev/null`.
+`0x0000xxxx`, XIP at `0x01e0xxxx`. Earlier 1M/2M-step runs before the
+`TICK_DIV=100` fix and `g7_log` task validated the tick IRQ 3 / `swi 0` soft
+IRQ 60 delivery path, 20 context switches over 1M steps, and `app_core`
+wakeups roughly 100 ticks apart; those traces are superseded by the current
+4M-step smoke output above.
 
 ## Next steps
 
-1. Add an optional debug UART/log ring after confirming SDK UART/overlay pins;
-   keep host tests green.
-2. Confirm board map (PA5 PLED, key-scan polarities) on the live unit
-   non-invasively when hardware work is requested.
-3. Port drivers incrementally: triggers (ADC), sticks (UART2 hjc723),
-   IMU (I²C), rumble (MCPWM), SPI1 RGB, flash store, USB composite HID,
-   Bluetooth Classic HID composite.
+1. **Live Stage-1 hardware verification (needs user + USB-C connection):**
+   verify backup sha256 `e158b1b4…bc16`, `scripts/g7.sh pack`, verify
+   `build/g7pro-slot.bin`, write SPI `0x86000` via UBOOT (`scripts/g7.sh
+   vm-write` or cpc), then confirm on the live unit: PA5 PLED heartbeat, key
+   raw/logical masks and pin polarity, Home+Options combo → UBOOT, crash-loop
+   guard across resets, 24C64 EEPROM probe/sensor record/dump, and USB CDC
+   enumeration (`3537:01ab`) + log console (`help`, `eeprom`, `dump`).
+2. Stage-2: Bluetooth Classic composite HID (unified Report IDs `0x01`
+   gamepad, `0x02` consumer, `0x03` keyboard, `0x09` mouse) on
+   Windows/macOS/iOS; stateful QMK engine; drivers (`hjc_stick`,
+   `hall_trigger`, IMU, rumble, RGB, flash store); WebHID/WebSerial config
+   page.
+3. Keep the stock dongle as fallback until the custom controller BT HID path
+   is verified on both OSes.

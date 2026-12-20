@@ -78,7 +78,9 @@ ported; borrow Apache-2.0 c2 drivers/patterns where useful (`hjc_stick.c`,
 
 ## 2. Flash safety before the first hardware write
 
-**Status: not implemented yet — required before any write.**
+**Status: Stage-1 safety nets, read-only EEPROM probe/dump and USB CDC log
+implemented and emulator-verified; live-unit verification pending first
+authorized flash.**
 
 Facts already confirmed:
 
@@ -95,27 +97,43 @@ Facts already confirmed:
 
 Checklist:
 
-- [ ] Earliest-possible combo check → `nvram_set_boot_state(2)` + soft reset,
-  right after `port_init()` and before clocks/RTOS.
-- [ ] Crash-loop guard in `.noinit` RAM: magic-tagged counter at the start of
+- [x] Earliest-possible combo check → `nvram_set_boot_state(2)` + soft reset,
+  right after `port_init()` and before clocks/RTOS. Implemented in
+  `g7_board_isp_combo()`/`g7_request_isp()` (`src/target/board.c`,
+  `app_main.c`); emulator combo run passes with `g7_isp_reason=1`. Hardware
+  polarity still to confirm.
+- [x] Crash-loop guard in `.noinit` RAM: magic-tagged counter at the start of
   `setup_arch()`, cleared once the app is alive ~3 s; ≥3 failed boots → UBOOT.
-- [ ] USB CDC `boot` command (via `gp_log`-style CDC interface).
-- [ ] Dump the 24C64 I²C EEPROM (stock reads `0x1840`) before any I²C writes.
+  Implemented as `.g7_noinit` (`g7_nv`, magic `0x67375001`, breadcrumbs),
+  stable clear at 300 scans; emulator asserts `boots=1 run=1` then
+  `guard_cleared=1`.
+- [x] USB CDC `boot` command (via `gp_log`-style CDC interface). Implemented
+  in `src/sdk_usb/` (VID `3537`, PID `01ab`, CDC ACM) + `g7_log.c` command
+  console (`help`, `boot`, `reset`, `eeprom`, `dump`); emulator verifies USB
+  start path and ring, live enumeration/console pending flash.
+- [x] Dump the 24C64 I²C EEPROM (stock reads `0x1840`) before any I²C writes.
+  Read-only `src/target/g7_eeprom.c`: probe, 3-byte sensor record `0x1840`
+  read, on-demand 8 KiB dump into `g7_eeprom_dump_buf` via `eeprom` command;
+  no write path exists. Emulator covers the ABSENT negative path; chip
+  presence/dump data needs live hardware.
 - [ ] Keep the RP2040/Arduino USB_KEY recovery sketch handy/outside git.
 - [ ] Verify backup hash `e158b1b4…bc16` before any write; never write flash
-  without it.
+  without it. (Packer/tooling checks it; no live write yet.)
 
 ## 3. Stop `pi32emu` peripheral expansion; thin hardware vertical slice
 
 **Status: emulator expansion paused, smoke test automated; offline packer done
-and verified (see below); Stage-1 hardware smoke image is next.**
+and verified; Stage-1 hardware smoke image built and emulator-tested (live
+flash pending user).**
 
 - [x] `make -C impl/g7pro-fw emu-test` (tool: `impl/g7pro-fw/tools/emu_smoke.py`)
-  builds `g7pro-emu.elf`, runs the patched `pi32emu`, and asserts exit 0
-  (no trap), `irqs > 0`, `xTickCount >= 100`, raw key1/key2 match injected
-  words, scan count > 0, debounced logical mask non-zero, and PLED heartbeat
-  phase. Current 1M-step run: `ticks=849, irqs=941, scans=257,
-  logical=0xc00fffff, PLED=1`.
+  builds `g7pro-emu.elf`, runs the patched `pi32emu` for 4M steps, and
+  asserts exit 0 (no trap), `irqs > 0`, `xTickCount >= 300`, raw key1/key2
+  match injected words, scan count > 0, debounced logical mask
+  `0xc00fffff`, PLED heartbeat phase, guard/boot state, EEPROM negative path,
+  USB start path and required 4 KiB log-ring lines; a second combo run asserts
+  `g7_isp_reason=1`. Current run: `ticks=409, irqs=1616, scans=399,
+  log_head=520, log_task_ticks=403, dropped=0`.
 - [x] **Offline packer done:** `impl/g7pro-fw/tools/g7image.py` (clean-room
   adaptation of `c2-open-firmware/fw-re/mkufw.py` + `jl.py`, Apache-2.0)
   replaces `app.bin` inside active slot B in place, keeping all stock offsets
@@ -132,8 +150,8 @@ and verified (see below); Stage-1 hardware smoke image is next.**
     `dcrc=crc16(plain stream)`, `off=crc16(encrypted stream)`, `size=0x68797`).
   - Verified: stock `verify` passes, stock roundtrip with its own `app.bin`
     is **byte-identical** (`1048576` bytes), packing current
-    `build/g7pro.bin` (47,592 B) verifies every CRC and app sha256
-    `5c135e4e…bad2a`, all bytes outside `[0x86000,0xee7b7)` are identical to
+    `build/g7pro.bin` (56,520 B) verifies every CRC and app sha256
+    `77b86f6f…4996`, all bytes outside `[0x86000,0xee7b7)` are identical to
     the stock backup, and a second roundtrip of the packed image is
     byte-identical. Negative checks: oversized app, wrong stock sha256, and
     a 1-byte corruption are all rejected.
@@ -144,7 +162,10 @@ and verified (see below); Stage-1 hardware smoke image is next.**
     `e158b1b4…bc16`).
 - [ ] Stage-1 hardware smoke image: safety nets (§2) + PA5 PLED + USB CDC debug
   log + raw GPIO/P33 button printout (confirm pins/polarities/key2/extra
-  paddles, dump EEPROM).
+  paddles, dump EEPROM). **Built and emulator-tested** (`build/g7pro.bin`
+  56,520 B sha256 `77b86f6f…4996`; `build/g7pro-slot.bin` 427,959 B; safety
+  nets, read-only EEPROM, CDC log/ring console all present); awaiting
+  authorized flash + live verification.
 - [ ] Stage-2: Bluetooth Classic Composite HID (buttons → keyboard + mouse +
   consumer + gamepad) on Windows/macOS/iOS before rumble/RGB/IMU/Hall curves;
   then bolt on `hjc_stick`, `hall_trigger`, QMK engine.

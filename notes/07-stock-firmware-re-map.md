@@ -2281,6 +2281,42 @@ Vendor-verified from `btstack` loop `0x1e0fefe` (event `0x400002` ->
   role) vs compiled-in shared code; the beacon/pairing path is a lead, not yet
   proven on the controller hardware.
 
+### Runtime/allocator bring-up cross-reference
+
+Detailed decoding of the BR23 SDK allocator/stack-MMU runtime (`vmalloc_`,
+`pmalloc`, `mmu_tlb` at `0x2c000`, `HEAP_BEGIN..HEAP_END`, `pvPortSwitch`
+stack relocation) and the two pi32emu fixes needed for it (finding-16
+post-increment halfword store decode; `TICK_DIV=100` tick compression) are in
+`notes/08-sdk-target-bringup.md` § "SDK allocator / stack-MMU runtime" and
+§ "Patched local `pi32emu`". Stock allocator layout: `v_mems.0/1/2`
+`0xaf5c/0xaf60/0xae84`, `physics_mem` `0xaf64`, `stack_mem` `0xae90`,
+`HEAP_BEGIN` `0xb228`, `HEAP_END` `0x2bdc0`, `mmu_tlb` `0x2c000` (0x1200),
+`HEAP1_BEGIN/END` `0x2d200/0x2ff80`.
+
+### Stage-1 clean-room implementation cross-reference
+
+- Safety nets: `.g7_noinit` guard `g7_nv` (`0xd780..0xd7a8`, magic
+  `0x67375001`, breadcrumbs, 3-boot crash-loop → ISP, stable clear at 300
+  scans), early Home+Options combo right after `port_init()`, ISP entry in
+  `.volatile_ram_code` at `0x020013e6` (`nvram_set_boot_state(2)` + PWR_CON
+  soft reset), CDC `boot` command (reason 3). Guard sits before
+  `HEAP_BEGIN=0xd7a8`.
+- Read-only 24C64: `hw_iic_cfg[]` port `'C'` (PB4 SCL/PB6 SDA), 480 kHz,
+  `hdrive=1`, `io_fn` off, master; uses SDK `cpu/br23/iic_hw.c` + bounded
+  register waits; probe (START+0xA0+STOP, no data byte), 3-byte read at
+  EEPROM `0x1840`, sentinel `{id<=0xc,0x6a,0xa6}`, on-demand 8 KiB dump; no
+  I²C write path.
+- USB CDC debug log: VID `0x3537` PID `0x01ab` (log-only), bcdUSB 0x0200,
+  CDC at interface class, strings `GameSir` / `G7 Pro debug log` /
+  `G7PRO000001`, `MSFT100` OS descriptor; SDK USB config/device/user_setup
+  units + adapted `g7_cdc.c` (endpoint init once per reset, open-state reset);
+  4 KiB ring + 96-byte lines, priority-5 `g7_log` task, bounded 128 B/flush,
+  console `help/boot/reset/eeprom/dump`. Emulator skips SDK USB init via
+  `-DG7_EMU_BUILD=1`; flashable image uses real USB path.
+- Verified only in patched emulator so far (`scripts/g7.sh emu-test`, 4M
+  steps, both normal and combo runs); live flash/EEPROM/USB enumeration
+  pending user authorization and backup-hash check (`e158b1b4…bc16`).
+
 ## 5. Confirmed vs inferred vs open
 
 **Confirmed (direct static evidence):**

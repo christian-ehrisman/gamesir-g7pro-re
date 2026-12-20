@@ -341,6 +341,9 @@ SECTIONS {
     CLOCK_BSS_START = .; *(.clock_bss) CLOCK_BSS_SIZE = ABSOLUTE(. - CLOCK_BSS_START);
     *(.debug_bss) *(.power_bss) *(.uart_bss) *(.sd_var)
     driver_bss_end = .;
+    . = ALIGN(4);
+    /* USB CDC debug log buffers (SDK usb_config.c / g7_cdc.c). */
+    *(.usb_ep0) *(.usb_msd_dma) *(.usb_config_var) *(.cdc_var)
     . = ALIGN(32);
     NVRAM_DATA_START = .; *(.non_volatile_ram) NVRAM_DATA_SIZE = ABSOLUTE(. - NVRAM_DATA_START);
     . = ALIGN(4);
@@ -351,6 +354,13 @@ SECTIONS {
     _cpu_store_end = .;
     _prp_store_begin = .;
     _prp_store_end = .;
+    /* Crash-loop guard state: NOLOAD RAM outside _bss_start.._bss_end so the
+     * C runtime does not clear it across a reset (same idea as the C2
+     * receiver's .dg_noinit). Heap starts after it via RAM_USED. */
+    . = ALIGN(4);
+    _g7_noinit_begin = .;
+    *(.g7_noinit)
+    _g7_noinit_end = .;
     overlay_begin = .;
     overlay_end = .;
     RAM_USED = .;

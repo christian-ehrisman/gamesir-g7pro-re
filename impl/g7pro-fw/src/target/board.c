@@ -355,6 +355,32 @@ void g7_board_key_scan(uint32_t *key1, uint32_t *key2)
         *key2 = scan.key2;
 }
 
+int g7_board_isp_combo(void)
+{
+    /* Stock UBOOT combo (0x1e0c190..0x1e0c1ee): key1 & (Home|Options) both
+     * active. Home is PB11 low through its pull-up; Options is PC7 low only
+     * when the PA5 scan row is driven low. Keep the other scan rows high-Z
+     * and settle the pull-ups before sampling. */
+    pin_input_pu(g7_portb, G7_BIT(11));
+    pin_input_pu(g7_portc, G7_BIT(7));
+    pin_input_nopull(g7_portb, G7_BIT(8));
+    pin_input_nopull(g7_porta, G7_BIT(4));
+    pin_input_nopull(g7_porta, G7_BIT(7));
+    pin_input_nopull(g7_porta, G7_BIT(13));
+    pin_output_low(g7_porta, G7_BIT(5));
+    for (volatile int i = 0; i < 2000; i++) {
+    }
+    for (int n = 0; n < 3; n++) {
+        if (pin_level(g7_portb, G7_BIT(11)) ||
+            pin_level(g7_portc, G7_BIT(7))) {
+            return 0;
+        }
+        for (volatile int i = 0; i < 200; i++) {
+        }
+    }
+    return 1;
+}
+
 void g7_board_init(void)
 {
     g7_board_pled_init();

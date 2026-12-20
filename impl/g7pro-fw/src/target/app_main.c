@@ -8,8 +8,12 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "g7_board.h"
+#include "g7_boot.h"
+#include "g7_eeprom.h"
 #include "g7_input.h"
 #include "g7_keys.h"
+#include "g7_log.h"
+#include "g7_usb.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -34,6 +38,24 @@ extern void clk_init_osc_cap(u8 sel_l, u8 sel_r);
 extern void clk_voltage_init(u8 mode, u8 sys_dvdd, u8 pwr_mode, u8 vdc13);
 extern void power_init(const void *param);
 extern void request_irq(u8 index, u8 priority, void (*handler)(void), u8 cpu_id);
+extern u8 p33_rx_1byte(u16 addr);
+
+/* Back to the MaskROM USB bootloader (4c4a:2342), as stock and the SDK's
+ * go_mask_usb_updata(): boot state UPGRADE_USB_SOFT_KEY (2), then a soft
+ * reset with PWR_CON bit 4. Runs from SRAM because the flash mapping is off
+ * by the time hw_mmu_disable() returns. */
+extern void local_irq_disable(void);
+extern void ram_protect_close(void);
+extern void hw_mmu_disable(void);
+extern void nvram_set_boot_state(u32 state);
+
+#define G7_P3_RST_SRC          0x0012u
+#define G7_CLOCK_PWR_CON       (*(volatile u32 *)0x001e0000u)
+#define G7_PWR_CON_RESET_BIT   (1u << 4)
+
+#define G7_GUARD_MAGIC         0x67375001u
+#define G7_GUARD_LIMIT         3u
+#define G7_STABLE_SCANS        300u   /* ~3 s at the 10 ms scan tick */
 
 /* BR23 clock/power constants (asm/clock.h, asm/power/p33.h, power_interface.h). */
 #define G7_CLOCK_MODE_ADAPTIVE      0u
@@ -118,18 +140,116 @@ static void g7_irq_global_enable(void)
     __asm__ volatile("sti" ::: "memory");
 }
 
+/* ---- Crash-loop / combo safety nets (Stage-1 hardware bring-up) ----
+ * g7_nv lives in .g7_noinit, a NOLOAD RAM range outside _bss_start.._bss_end:
+ * the C runtime does not clear it across a watchdog/soft reset, while a
+ * power cycle normally leaves random RAM that fails the magic check. Three
+ * boots in a row that do not reach G7_STABLE_SCANS scans enter the UBOOT
+ * bootloader instead of repeating a crash forever. */
+struct g7_noinit {
+    u32 magic;
+    u32 run;
+    u32 boots;
+    u32 rst_src;
+    u8 last[16];
+    u8 early[8];
+};
+
+static volatile struct g7_noinit g7_nv __attribute__((section(".g7_noinit")));
+
+/* Exported for diagnostics and the emulator smoke test. */
+volatile u32 g7_boot_run;
+volatile u32 g7_boot_count;
+volatile u32 g7_boot_rst_src;
+volatile u32 g7_guard_cleared;
+volatile u32 g7_isp_reason;
+
+static void g7_crumb(int n)
+{
+    g7_nv.last[g7_nv.boots & 15u] = (u8)n;
+}
+
+__attribute__((section(".volatile_ram_code"), noinline, used))
+static void g7_enter_isp(void)
+{
+    local_irq_disable();
+    ram_protect_close();
+    hw_mmu_disable();
+    nvram_set_boot_state(2u);
+    G7_CLOCK_PWR_CON |= G7_PWR_CON_RESET_BIT;
+    for (;;) {
+        __asm__ volatile("nop");
+    }
+}
+
+void g7_request_isp(uint32_t reason)
+{
+    g7_isp_reason = reason;
+    g7_enter_isp();
+}
+
+static void g7_guard_boot(void)
+{
+    if (g7_nv.magic != G7_GUARD_MAGIC) {   /* power-on: RAM is random */
+        g7_nv.magic = G7_GUARD_MAGIC;
+        g7_nv.run = 0;
+        g7_nv.boots = 0;
+        g7_nv.rst_src = 0;
+        for (unsigned i = 0; i < 16; i++) {
+            g7_nv.last[i] = 0;
+        }
+        for (unsigned i = 0; i < 8; i++) {
+            g7_nv.early[i] = 0;
+        }
+    }
+    g7_nv.boots++;
+    g7_nv.rst_src = p33_rx_1byte(G7_P3_RST_SRC);
+    g7_boot_rst_src = g7_nv.rst_src;
+    g7_boot_count = g7_nv.boots;
+    g7_crumb(1);
+    g7_nv.run++;
+    g7_boot_run = g7_nv.run;
+    if (g7_nv.run >= G7_GUARD_LIMIT) {
+        g7_nv.run = 0;
+        g7_boot_run = 0;
+        g7_crumb(0xEE);
+        g7_request_isp(G7_ISP_REASON_CRASH_LOOP);
+    }
+}
+
+static void g7_guard_mark_stable(void)
+{
+    g7_nv.run = 0;
+    g7_boot_run = 0;
+    g7_guard_cleared = 1u;
+    g7_crumb(8);
+}
+
 static void g7_setup_arch(void)
 {
+    /* Guard first, before watchdog/clocks/voltages (as the C2/dongle
+     * reference): a reset loop in later init then ends in the bootloader. */
+    g7_guard_boot();
+
     memory_init();
     g7_stack_magic_fill();
     wdt_close();
     port_init();
+
+    /* Stock UBOOT combo: Home + Options held at power-up. */
+    if (g7_board_isp_combo()) {
+        g7_nv.run = 0;
+        g7_boot_run = 0;
+        g7_crumb(0xB0);
+        g7_request_isp(G7_ISP_REASON_COMBO);
+    }
 
     clk_init_osc_ldos(3u);
     clk_init_osc_cap(0x0au, 0x0au);
     clk_voltage_init(G7_CLOCK_MODE_ADAPTIVE, G7_SYSVDD_VOL_SEL_126V,
                      G7_PWR_LDO15, G7_VDC13_VOL_SEL_140V);
     clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000u, 96000000u);
+    g7_crumb(2);
 
     /* Match stock setup_arch order: tick/sys timers (sys_timer_init sets up
      * usr_timer_head list) before any usr_timer_add from power_init. */
@@ -140,6 +260,7 @@ static void g7_setup_arch(void)
     (void)__crc16_mutex_init();
     power_init(&g7_power_param);
     g7_irq_global_enable();
+    g7_crumb(4);
 }
 
 static g7_profile_t g_profile;
@@ -158,10 +279,34 @@ static void g7_app_core_task(void *arg)
 
     (void)arg;
     g7_board_init();
+    g7_crumb(3);
     g7_profile_default(&g_profile);
     g7_key_debounce_init(&key_db);
     g7_board_pled_set(1);
     g7_pled_state = 1u;
+    /* Read-only 24C64 probe + stock sensor record at 0x1840.  Bounded waits
+     * make this a quick no-op when no EEPROM answers on the bus. */
+    g7_eeprom_boot_read();
+    /* Stage-1 diagnostics: CDC-only USB log device, then the log task.  The
+     * log task never touches USB registers until the host opens the port. */
+    (void)g7_usb_start();
+    g7_log_init();
+    g7_log("g7pro Stage-1 bring-up");
+    g7_log("boot: rst_src=0x%x boots=%u run=%u",
+           (unsigned)g7_boot_rst_src, (unsigned)g7_boot_count,
+           (unsigned)g7_boot_run);
+    g7_log("guard: magic=0x%x cleared=%u",
+           (unsigned)g7_nv.magic, (unsigned)g7_guard_cleared);
+    g7_log("eeprom: status=%u init_rc=%u present=%u timeouts=%u",
+           (unsigned)g7_eeprom_status, (unsigned)g7_eeprom_init_rc,
+           (unsigned)g7_eeprom_present, (unsigned)g7_iic_timeouts);
+    g7_log("eeprom: sensor=%02x %02x %02x sentinel=%u",
+           (unsigned)g7_eeprom_sensor[0], (unsigned)g7_eeprom_sensor[1],
+           (unsigned)g7_eeprom_sensor[2],
+           (unsigned)g7_eeprom_sensor_sentinel);
+    g7_log("usb: started=%u rc=%d open=%d",
+           (unsigned)g7_usb_started, (int)g7_usb_rc, g7_usb_port_open());
+    uint32_t prev_k2 = 0xFFFFFFFFu;
     for (;;) {
         uint32_t k1 = 0u;
         uint32_t k2 = 0u;
@@ -174,6 +319,17 @@ static void g7_app_core_task(void *arg)
         g7_key1_changed = changed;
         g7_key1_logical = g7_keys_logical_mask(key_db.accepted);
         g7_key_scan_count++;
+        if (changed != 0u || k2 != prev_k2) {
+            g7_log("keys: raw1=%08x raw2=%x changed=%08x",
+                   (unsigned)k1, (unsigned)k2, (unsigned)changed);
+            g7_log("keys: accepted=%08x logical=%08x",
+                   (unsigned)key_db.accepted, (unsigned)g7_key1_logical);
+            prev_k2 = k2;
+        }
+        if (!g7_guard_cleared && g7_key_scan_count >= G7_STABLE_SCANS) {
+            g7_guard_mark_stable();
+            g7_log("guard: stable after %u scans", (unsigned)g7_key_scan_count);
+        }
 
         /* ~1 Hz PLED heartbeat: scan runs once per 10 ms OS tick. */
         if ((g7_key_scan_count % 100u) == 0u) {
