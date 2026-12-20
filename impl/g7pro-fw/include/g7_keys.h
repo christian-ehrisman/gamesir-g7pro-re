@@ -1,0 +1,113 @@
+#ifndef G7_KEYS_H
+#define G7_KEYS_H
+
+#include <stdint.h>
+
+/* Electrical key-scan words and logical input mapping, recovered from stock
+ * controller v2.55 (notes/07-stock-firmware-re-map.md §4.2):
+ *   key1 = dword at 0xf980+0x5d8 (phases 1..5 + pre-phase direct reads)
+ *   key2 = dword at 0xf980+0x5e4 (bit0 = PA11 high, bit1 = PA2 high)
+ *
+ * Polarity: bits 0..11, 19..24, 28..30 are set when the scanned pin is low
+ * (pull-up matrix); bits 14..17 are set when PA15/PR0/PB2/PB1 are high and
+ * bit18 when PB11 is low.
+ *
+ * Confirmed physical labels from the stock power-on log handler (PS-style
+ * names used by GameSir's shared firmware):
+ *   bit4  = L1 (LB)          bit5  = R1 (RB)
+ *   bit14 = Cross            bit15 = Circle
+ *   bit16 = Square           bit17 = Triangle
+ *   bit18 = Home/PS          bit19 = Share (View)
+ *   bit20 = Options (Menu)
+ *   bits 0..3 map to the D-pad via the stock hat table (up/down/left/right).
+ * Heights 6,7,21,8,9,10,11 and key2 bits are extra button / paddle inputs;
+ * their exact physical labels are still being confirmed. */
+
+#define G7_KEY1_BIT(n) (1u << (n))
+
+#define G7_KEY1_DPAD_UP     G7_KEY1_BIT(0)
+#define G7_KEY1_DPAD_DOWN   G7_KEY1_BIT(1)
+#define G7_KEY1_DPAD_LEFT   G7_KEY1_BIT(2)
+#define G7_KEY1_DPAD_RIGHT  G7_KEY1_BIT(3)
+#define G7_KEY1_L1          G7_KEY1_BIT(4)
+#define G7_KEY1_R1          G7_KEY1_BIT(5)
+#define G7_KEY1_TRIGGER1    G7_KEY1_BIT(12)   /* virtual analog full-press */
+#define G7_KEY1_TRIGGER2    G7_KEY1_BIT(13)
+#define G7_KEY1_CROSS       G7_KEY1_BIT(14)
+#define G7_KEY1_CIRCLE      G7_KEY1_BIT(15)
+#define G7_KEY1_SQUARE      G7_KEY1_BIT(16)
+#define G7_KEY1_TRIANGLE    G7_KEY1_BIT(17)
+#define G7_KEY1_HOME        G7_KEY1_BIT(18)
+#define G7_KEY1_SHARE       G7_KEY1_BIT(19)
+#define G7_KEY1_OPTIONS     G7_KEY1_BIT(20)
+#define G7_KEY1_ENDSTOP1    G7_KEY1_BIT(29)   /* PR1 low, phase 1 */
+#define G7_KEY1_ENDSTOP2    G7_KEY1_BIT(30)   /* PB9 low, phase 1 */
+
+#define G7_KEY2_PA11        (1u << 0)
+#define G7_KEY2_PA2         (1u << 1)
+
+/* Logical input IDs 1..32 (bit index = id - 1 in g7_logical_mask_t). */
+enum {
+    G7_ID_DPAD_UP = 1,
+    G7_ID_DPAD_DOWN,
+    G7_ID_DPAD_LEFT,
+    G7_ID_DPAD_RIGHT,
+    G7_ID_L1,
+    G7_ID_R1,
+    G7_ID_7,
+    G7_ID_8,
+    G7_ID_CROSS,
+    G7_ID_CIRCLE,
+    G7_ID_SQUARE,
+    G7_ID_TRIANGLE,
+    G7_ID_HOME,
+    G7_ID_SHARE,
+    G7_ID_OPTIONS,
+    G7_ID_16,
+    G7_ID_17,
+    G7_ID_18,
+    G7_ID_TRIGGER1,
+    G7_ID_TRIGGER2,
+    G7_ID_31 = 31,
+    G7_ID_32 = 32,
+    G7_ID_COUNT = 32
+};
+
+#define G7_ID_BIT(id) (1u << ((id) - 1u))
+
+/* Raw (level) logical state: IDs 1..32 from key1 (stock table 1, 0x1e1b82c). */
+uint32_t g7_keys_logical_mask(uint32_t key1);
+
+/* Newly-pressed (edge) logical state: stock table 2 (0x1e1b890) tests
+ * key1 & changed, where changed is the debounce tracker's edge word. */
+uint32_t g7_keys_edge_mask(uint32_t key1, uint32_t changed);
+
+/* Stock hat table 0x1e595a0: 4-bit dpad mask (bits 0..3) -> HID hat value
+ * 0..7, 0xF = neutral. */
+uint8_t g7_keys_hat(uint8_t dpad_mask);
+
+/* Debounce / edge tracker matching stock 0x1e16e18 state:
+ *   timer        = b[0xf980+0x98]
+ *   changed      = dword[0xf980+0x5d4]
+ *   accepted     = dword[0xf980+0x5dc] (previous accepted key1)
+ *   prev_sample  = dword[0xf980+0x5e0] (previous sample used for XOR)
+ *   bit14_level  = b[0xf980+0x25fe] (Cross level)
+ *   bit14_sticky = b[0xf980+0x25ff] (Cross newly-pressed sticky edge)
+ *   combo_flag   = b[0xf980+0x2d] (toggled when bits 7+19 newly pressed together) */
+typedef struct {
+    uint8_t  timer;
+    uint8_t  bit14_level;
+    uint8_t  bit14_sticky;
+    uint8_t  combo_flag;
+    uint32_t changed;
+    uint32_t accepted;
+    uint32_t prev_sample;
+} g7_key_debounce_t;
+
+void g7_key_debounce_init(g7_key_debounce_t *st);
+
+/* Advance one joypad tick with the current key1 sample; returns the `changed`
+ * edge word for that tick (also stored in st->changed). */
+uint32_t g7_key_debounce_step(g7_key_debounce_t *st, uint32_t key1);
+
+#endif /* G7_KEYS_H */

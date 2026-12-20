@@ -16,11 +16,14 @@ src/startup.S            XIP entry at 0x01E000C0
 src/main.c               bring-up skeleton
 src/hal_stub.c           placeholder target HAL
 src/core/g7_input.c      profile/remap + HID output mapping (host-testable)
+src/core/g7_keys.c       key scan mapping, hat table, debounce tracker
 include/g7_board.h       recovered pin/channel map (motors, RGB SPI1, UART2, I2C, ADC)
 include/g7_input.h       logical inputs, bindings, output report struct
+include/g7_keys.h        key1/key2 electrical map, logical IDs, debounce state
 include/g7_hal.h         HAL boundary (time/input/store/log)
 tests/test_input.c       host unit tests (ASan/UBSan)
 tests/test_board.c       board-map constant checks
+tests/test_keys.c        key mapping / debounce tests
 ```
 
 ## Host tests (fast, no hardware)
