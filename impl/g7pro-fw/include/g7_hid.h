@@ -1,0 +1,74 @@
+#ifndef G7_HID_H
+#define G7_HID_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "g7_input.h"
+
+/* HID report descriptors and report encoders.
+ *
+ * The descriptor bytes match the stock controller v2.55 defaults (see
+ * notes/07-stock-firmware-re-map.md §4.9):
+ *   - plain gamepad: 78 B, no report ID, 10-byte input report
+ *     (17 buttons + hat + six 8-bit axes)
+ *   - composite: 214 B, report IDs 3 (keyboard), 2 (consumer), 9 (mouse),
+ *     16/18 (vendor in), 15 (vendor out)
+ * They are functional interface definitions; keep the report encoders in
+ * sync with them (host tests assert the sizes). */
+
+#define G7_HID_DESC_GAMEPAD_LEN    78u
+#define G7_HID_DESC_COMPOSITE_LEN  214u
+
+extern const uint8_t g7_hid_desc_gamepad[G7_HID_DESC_GAMEPAD_LEN];
+extern const uint8_t g7_hid_desc_composite[G7_HID_DESC_COMPOSITE_LEN];
+
+/* HID class descriptors (bDescriptorType 0x21), report lengths patched. */
+#define G7_HID_CLASS_DESC_LEN      9u
+extern const uint8_t g7_hid_class_desc_gamepad[G7_HID_CLASS_DESC_LEN];
+extern const uint8_t g7_hid_class_desc_composite[G7_HID_CLASS_DESC_LEN];
+
+/* Report IDs used in the composite descriptor. */
+#define G7_HID_RID_KEYBOARD  3u
+#define G7_HID_RID_CONSUMER  2u
+#define G7_HID_RID_MOUSE     9u
+#define G7_HID_RID_VENDOR_IN1 16u
+#define G7_HID_RID_VENDOR_IN2 18u
+#define G7_HID_RID_VENDOR_OUT 15u
+
+/* Total report sizes including the report-ID byte where applicable. */
+#define G7_HID_GAMEPAD_RPT_LEN   10u
+#define G7_HID_KEYBOARD_RPT_LEN  13u  /* RID + mod + reserved + 10 keys */
+#define G7_HID_CONSUMER_RPT_LEN  5u   /* RID + two u16 usages */
+#define G7_HID_MOUSE_RPT_LEN     8u   /* RID + buttons + dx + dy + wheel + pad */
+
+/* HID gamepad button bit numbers (usage 1..17) used by the encoder. */
+#define G7_HID_BTN_A       1u
+#define G7_HID_BTN_B       2u
+#define G7_HID_BTN_X       3u
+#define G7_HID_BTN_Y       4u
+#define G7_HID_BTN_LB      5u
+#define G7_HID_BTN_RB      6u
+#define G7_HID_BTN_VIEW    7u
+#define G7_HID_BTN_MENU    8u
+#define G7_HID_BTN_LS      9u
+#define G7_HID_BTN_RS      10u
+#define G7_HID_BTN_HOME    11u
+#define G7_HID_BTN_SHARE   12u
+#define G7_HID_BTN_L4      13u
+#define G7_HID_BTN_R4      14u
+#define G7_HID_BTN_L5      15u
+#define G7_HID_BTN_R5      16u
+#define G7_HID_BTN_M       17u
+#define G7_HID_BTN_COUNT   17u
+
+/* Plain gamepad report (10 bytes, no report ID). Axes are -2048..2047
+ * mapped to 1..255 centered at 128; Y axes are inverted to HID direction.
+ * Byte order: X=lx, Y=ly, Z=lt, Rz=rt, Rx=rx, Ry=ry. */
+void g7_hid_gamepad_report(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RPT_LEN]);
+
+/* Composite reports (each includes its report ID in buf[0]). */
+void g7_hid_keyboard_report(const g7_output_t *out, uint8_t buf[G7_HID_KEYBOARD_RPT_LEN]);
+void g7_hid_consumer_report(const g7_output_t *out, uint8_t buf[G7_HID_CONSUMER_RPT_LEN]);
+void g7_hid_mouse_report(const g7_output_t *out, uint8_t buf[G7_HID_MOUSE_RPT_LEN]);
+
+#endif /* G7_HID_H */

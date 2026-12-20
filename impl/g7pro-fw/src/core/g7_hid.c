@@ -1,0 +1,189 @@
+#include "g7_hid.h"
+
+/* Stock v2.55 default gamepad report descriptor (file offset 0x2f521). */
+const uint8_t g7_hid_desc_gamepad[G7_HID_DESC_GAMEPAD_LEN] = {
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x15, 0x00, 0x25, 0x01, 0x35, 0x00,
+    0x45, 0x01, 0x75, 0x01, 0x95, 0x11, 0x05, 0x09, 0x19, 0x01, 0x29, 0x11,
+    0x81, 0x02, 0x95, 0x07, 0x81, 0x01, 0x05, 0x01, 0x25, 0x07, 0x46, 0x3B,
+    0x01, 0x75, 0x04, 0x95, 0x01, 0x65, 0x14, 0x09, 0x39, 0x81, 0x42, 0x65,
+    0x00, 0x95, 0x01, 0x81, 0x01, 0x26, 0xFF, 0x00, 0x46, 0xFF, 0x00, 0x09,
+    0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x09, 0x33, 0x09, 0x34, 0x75,
+    0x08, 0x95, 0x06, 0x81, 0x02, 0xC0,
+};
+
+/* Stock v2.55 composite keyboard/consumer/mouse/vendor descriptor
+ * (file offset 0x2fdd5). */
+const uint8_t g7_hid_desc_composite[G7_HID_DESC_COMPOSITE_LEN] = {
+    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x03, 0x05, 0x07, 0x19, 0xE0,
+    0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x01, 0x05, 0x07, 0x19, 0x00, 0x2A, 0xFF,
+    0x00, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x0A, 0x81, 0x00,
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03,
+    0x91, 0x02, 0x95, 0x05, 0x91, 0x01, 0xC0, 0x06, 0x0C, 0x00, 0x09, 0x01,
+    0xA1, 0x01, 0x85, 0x02, 0x19, 0x00, 0x2B, 0xFF, 0xFF, 0x00, 0x00, 0x15,
+    0x00, 0x27, 0xFF, 0xFF, 0x00, 0x00, 0x75, 0x10, 0x95, 0x02, 0x81, 0x00,
+    0xC0, 0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x09, 0x09, 0x01, 0xA1,
+    0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95,
+    0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01, 0x05,
+    0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F, 0x75,
+    0x10, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75,
+    0x08, 0x95, 0x01, 0x81, 0x06, 0x95, 0x01, 0x81, 0x03, 0xC0, 0xC0, 0x06,
+    0xF0, 0xFF, 0x09, 0x40, 0xA1, 0x01, 0x06, 0x00, 0xFF, 0x09, 0x00, 0x85,
+    0x10, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x35, 0x00, 0x46, 0xFF, 0x00, 0x75,
+    0x08, 0x95, 0x3F, 0x81, 0x02, 0x85, 0x12, 0x09, 0x21, 0x95, 0x3F, 0x81,
+    0x02, 0x85, 0x0F, 0x09, 0x22, 0x95, 0x3F, 0x91, 0x02, 0xC0,
+};
+
+const uint8_t g7_hid_class_desc_gamepad[G7_HID_CLASS_DESC_LEN] = {
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x4E, 0x00,
+};
+
+const uint8_t g7_hid_class_desc_composite[G7_HID_CLASS_DESC_LEN] = {
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0xD6, 0x00,
+};
+
+/* HID usage number (1..17) -> internal G7_BTN_* bit index. */
+static const uint8_t hid_button_source[G7_HID_BTN_COUNT] = {
+    G7_BTN_A,      /* 1 */
+    G7_BTN_B,      /* 2 */
+    G7_BTN_X,      /* 3 */
+    G7_BTN_Y,      /* 4 */
+    G7_BTN_LB,     /* 5 */
+    G7_BTN_RB,     /* 6 */
+    G7_BTN_VIEW,   /* 7 */
+    G7_BTN_MENU,   /* 8 */
+    G7_BTN_LS,     /* 9 */
+    G7_BTN_RS,     /* 10 */
+    G7_BTN_HOME,   /* 11 */
+    G7_BTN_SHARE,  /* 12 */
+    G7_BTN_L4,     /* 13 */
+    G7_BTN_R4,     /* 14 */
+    G7_BTN_L5,     /* 15 */
+    G7_BTN_R5,     /* 16 */
+    G7_BTN_M,      /* 17 */
+};
+
+/* Signed stick -2048..2047 -> 1..255 centered at 128. */
+static int8_t axis_center(int16_t v)
+{
+    int s = (int)v / 16;
+    if (s > 127) {
+        s = 127;
+    }
+    if (s < -127) {
+        s = -127;
+    }
+    return (int8_t)s;
+}
+
+static uint8_t axis_u8(int16_t v)
+{
+    return (uint8_t)(128 + axis_center(v));
+}
+
+static uint8_t axis_u8_inverted(int16_t v)
+{
+    return (uint8_t)(128 - axis_center(v));
+}
+
+static uint8_t dpad_hat(uint32_t buttons)
+{
+    int up = (buttons & G7_BIT(G7_BTN_DPAD_UP)) != 0;
+    int down = (buttons & G7_BIT(G7_BTN_DPAD_DOWN)) != 0;
+    int left = (buttons & G7_BIT(G7_BTN_DPAD_LEFT)) != 0;
+    int right = (buttons & G7_BIT(G7_BTN_DPAD_RIGHT)) != 0;
+
+    if (up && right) {
+        return 1;
+    }
+    if (right && down) {
+        return 3;
+    }
+    if (down && left) {
+        return 5;
+    }
+    if (left && up) {
+        return 7;
+    }
+    if (up) {
+        return 0;
+    }
+    if (right) {
+        return 2;
+    }
+    if (down) {
+        return 4;
+    }
+    if (left) {
+        return 6;
+    }
+    return 8; /* neutral */
+}
+
+void g7_hid_gamepad_report(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RPT_LEN])
+{
+    for (unsigned i = 0; i < G7_HID_GAMEPAD_RPT_LEN; i++) {
+        buf[i] = 0;
+    }
+
+    uint32_t buttons = out->gamepad_buttons;
+    for (unsigned i = 0; i < G7_HID_BTN_COUNT; i++) {
+        if ((buttons & G7_BIT(hid_button_source[i])) != 0) {
+            /* HID buttons are LSB-first: button n is bit n-1. */
+            buf[i >> 3] |= (uint8_t)(1u << (i & 7u));
+        }
+    }
+
+    /* Hat occupies the low nibble of byte 3. */
+    buf[3] = (uint8_t)(dpad_hat(buttons) & 0x0Fu);
+
+    /* X, Y, Z, Rz, Rx, Ry */
+    buf[4] = axis_u8(out->lx);
+    buf[5] = axis_u8_inverted(out->ly);
+    buf[6] = out->lt;
+    buf[7] = out->rt;
+    buf[8] = axis_u8(out->rx);
+    buf[9] = axis_u8_inverted(out->ry);
+}
+
+void g7_hid_keyboard_report(const g7_output_t *out, uint8_t buf[G7_HID_KEYBOARD_RPT_LEN])
+{
+    for (unsigned i = 0; i < G7_HID_KEYBOARD_RPT_LEN; i++) {
+        buf[i] = 0;
+    }
+    buf[0] = G7_HID_RID_KEYBOARD;
+    buf[1] = out->kbd_modifiers;
+    /* 10 key slots at buf[3..12]; g7_output_t currently carries up to 6. */
+    unsigned n = out->kbd_key_count;
+    if (n > 10) {
+        n = 10;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        buf[3 + i] = out->kbd_keys[i];
+    }
+}
+
+void g7_hid_consumer_report(const g7_output_t *out, uint8_t buf[G7_HID_CONSUMER_RPT_LEN])
+{
+    uint16_t u0 = (out->consumer_count > 0) ? out->consumer[0] : 0;
+    uint16_t u1 = (out->consumer_count > 1) ? out->consumer[1] : 0;
+    buf[0] = G7_HID_RID_CONSUMER;
+    buf[1] = (uint8_t)(u0 & 0xFFu);
+    buf[2] = (uint8_t)(u0 >> 8);
+    buf[3] = (uint8_t)(u1 & 0xFFu);
+    buf[4] = (uint8_t)(u1 >> 8);
+}
+
+void g7_hid_mouse_report(const g7_output_t *out, uint8_t buf[G7_HID_MOUSE_RPT_LEN])
+{
+    uint16_t dx = (uint16_t)out->mouse_dx;
+    uint16_t dy = (uint16_t)out->mouse_dy;
+    buf[0] = G7_HID_RID_MOUSE;
+    buf[1] = (uint8_t)(out->mouse_buttons & 0x1Fu);
+    buf[2] = (uint8_t)(dx & 0xFFu);
+    buf[3] = (uint8_t)(dx >> 8);
+    buf[4] = (uint8_t)(dy & 0xFFu);
+    buf[5] = (uint8_t)(dy >> 8);
+    buf[6] = (uint8_t)out->wheel;
+    buf[7] = 0;
+}

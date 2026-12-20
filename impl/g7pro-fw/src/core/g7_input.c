@@ -75,6 +75,19 @@ void g7_map_input(const g7_profile_t *profile, const g7_input_t *in, g7_output_t
         case G7_TARGET_MOUSE:
             out->mouse_buttons |= (uint8_t)b->code;
             break;
+        case G7_TARGET_CONSUMER:
+            if (b->code != 0 && out->consumer_count < 2) {
+                int dup = 0;
+                for (unsigned j = 0; j < out->consumer_count; j++) {
+                    if (out->consumer[j] == b->code) {
+                        dup = 1;
+                    }
+                }
+                if (!dup) {
+                    out->consumer[out->consumer_count++] = (uint16_t)b->code;
+                }
+            }
+            break;
         default:
             break;
         }

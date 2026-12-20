@@ -19,7 +19,7 @@ HOST_CC  ?= cc
 BUILD_DIR := build
 TARGET    := $(BUILD_DIR)/g7pro
 
-CROSS_SRCS := src/main.c src/hal_stub.c src/core/g7_input.c src/core/g7_keys.c
+CROSS_SRCS := src/main.c src/hal_stub.c src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c
 CROSS_ASM  := src/startup.S
 CROSS_OBJS := $(patsubst src/%.S,$(BUILD_DIR)/%.o,$(CROSS_ASM)) \
               $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CROSS_SRCS))
@@ -45,7 +45,7 @@ $(BUILD_DIR)/%.o: src/%.S | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_PI32) -c $< -o $@
 
-$(BUILD_DIR)/%.o: src/%.c include/g7_input.h include/g7_hal.h include/g7_board.h include/g7_keys.h | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/%.c include/g7_input.h include/g7_hal.h include/g7_board.h include/g7_keys.h include/g7_hid.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_PI32) -c $< -o $@
 
@@ -63,6 +63,8 @@ test: | $(BUILD_DIR)
 	./$(BUILD_DIR)/test_board
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_keys.c src/core/g7_keys.c -o $(BUILD_DIR)/test_keys
 	./$(BUILD_DIR)/test_keys
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_hid.c src/core/g7_hid.c src/core/g7_input.c -o $(BUILD_DIR)/test_hid
+	./$(BUILD_DIR)/test_hid
 
 disasm: $(TARGET).elf
 	$(OBJDUMP) -h -d $(TARGET).elf | head -120

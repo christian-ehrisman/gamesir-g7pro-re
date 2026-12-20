@@ -41,7 +41,8 @@ typedef enum {
     G7_TARGET_GAMEPAD,    /* code = G7_BTN_* */
     G7_TARGET_KEYBOARD,   /* code = HID keyboard usage */
     G7_TARGET_MOUSE,      /* code = 1 << button index */
-    G7_TARGET_LAYER       /* code = layer number (reserved for engine) */
+    G7_TARGET_LAYER,      /* code = layer number (reserved for engine) */
+    G7_TARGET_CONSUMER    /* code = HID consumer usage (0x0C page) */
 } g7_target_kind_t;
 
 typedef struct {
@@ -61,6 +62,8 @@ typedef struct {
     uint8_t  mouse_buttons;   /* 5-button mask */
     int16_t  mouse_dx, mouse_dy;
     int8_t   wheel;
+    uint16_t consumer[2];     /* HID consumer page usages */
+    uint8_t  consumer_count;
     int16_t  lx, ly, rx, ry;
     uint8_t  lt, rt;
 } g7_output_t;
