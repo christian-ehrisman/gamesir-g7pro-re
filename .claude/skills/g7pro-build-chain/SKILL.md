@@ -22,6 +22,11 @@ consistent and safe.
   sha256 `e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16`.
 - Official recovery/update mode: hold **Xbox/Logo + Menu** while plugging
   USB-C → USB `4c4a:2342` "BR23 UBOOT1.00" mass storage.
+- Active slot B layout: dirhead `0x86000` (ENC `0xFFFF`), `app_area_head`
+  `0x86020` (SFC key `0x4317`, stream `0x68797` B through `0xee7b6`),
+  `app.bin` at `0x860e0` / offset `0xC0` (XIP `0x1E000C0`), stock app
+  391,684 B; `cfg_tool.bin` at `0xe5ae4`; chained `tone` area at
+  `0xe5e68` and `eq_cfg_hw.bin` at `0xee5d8` preserved by the packer.
 
 ## Preflight
 
@@ -44,6 +49,8 @@ If `scripts/setup-env.sh` reports missing modules or the VM isn't built, run
 | Emulator smoke assertions | `scripts/g7.sh emu-test` (= `make -C impl/g7pro-fw emu-test`, uses patched `cache/pi32emu-src/target/release/pi32emu`) |
 | Full BT stack link check | `scripts/g7.sh bt-link-check` (= `make -C impl/g7pro-fw bt-link-check`) |
 | Cross-build ELF + raw bin | `scripts/g7.sh build` |
+| Pack slot-B flash image | `scripts/g7.sh pack` → `build/g7pro-flash.bin` (1 MiB) + `build/g7pro-slot.bin` (write at SPI `0x86000`) |
+| Offline packer check | `scripts/g7.sh image-check` (stock verify + byte-identical roundtrip + pack + verify) |
 | Disassemble/stats raw firmware | `scripts/g7.sh disasm [file]` |
 | Run pi32v2 emulator | `scripts/g7.sh emu impl/g7pro-fw/build/g7pro.elf --steps 100 --regs` |
 | Raw compiler flags | `-target pi32v2 -mcpu=r3 -Os -flto` + `pi32v2-ld.lld -T ld/br23-g7pro.ld` |

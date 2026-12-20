@@ -17,6 +17,8 @@ Usage: scripts/g7.sh <command> [args]
   emu-test              Build emu image and run pi32emu smoke assertions
   bt-link-check         Link-check full btstack+btctrler stack against app slot
   build                 Cross-build impl/g7pro-fw (ELF + raw bin)
+  pack                  Pack build/g7pro.bin into slot B (g7pro-flash.bin + g7pro-slot.bin)
+  image-check           Offline packer checks: stock verify, byte-identical roundtrip, pack+verify
   clean                 Clean impl/g7pro-fw build output
   disasm [file]         pi32d stats + pi32fw info on raw firmware (default: stock app.bin)
   emu [args...]         Run pi32emu (e.g. emu impl/g7pro-fw/build/g7pro.elf --steps 100)
@@ -65,6 +67,12 @@ case "$cmd" in
         ;;
     build)
         make -C "$ROOT/impl/g7pro-fw" fw
+        ;;
+    pack)
+        make -C "$ROOT/impl/g7pro-fw" pack
+        ;;
+    image-check)
+        make -C "$ROOT/impl/g7pro-fw" image-check
         ;;
     clean)
         make -C "$ROOT/impl/g7pro-fw" clean

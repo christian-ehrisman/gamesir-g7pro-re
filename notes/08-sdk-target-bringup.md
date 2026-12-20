@@ -25,6 +25,8 @@ scripts/g7.sh build          # = make -C impl/g7pro-fw fw
 scripts/g7.sh test           # host ASan/UBSan suite
 scripts/g7.sh emu-test       # build emu image + pi32emu smoke assertions
 scripts/g7.sh bt-link-check  # link full btstack/btctrler stack, check size
+scripts/g7.sh pack           # pack build/g7pro.bin into stock slot B
+scripts/g7.sh image-check    # stock verify + byte-identical roundtrip + pack + verify
 cd impl/g7pro-fw && make emu-fw   # build/g7pro-emu.elf for pi32emu
 ```
 

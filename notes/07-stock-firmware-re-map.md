@@ -1059,17 +1059,28 @@ PMU LDO15 init (not PLED).
     `uboot.boot` at `0x100c0` (3748 B), `isd_config.ini` at `0x10f64`
     (113 B).
   - `0x11000..0x77b5b`: inactive slot A (directory head zeroed).
-  - Active **slot B**: directory head `0x86020` (`off=0x1e000c0`,
-    `size=0x5fe48`, `flags=0x83`, `idx=0`), subentry headers
-    `0x86040..0x860df` (`app.bin`, `cfg_tool.bin`, `VM`, `PRCT`, `BTIF`);
-    `app.bin` `0x860e0..0xe5ae3` (SFC-encrypted, size `0x5fa04`, dcrc
+  - Active **slot B**: directory header `0x86000` (32 B, ENC key `0xFFFF`,
+    all-`0xFF` name; `dcrc=crc16(plain stream)=0x99bf`,
+    `off=crc16(encrypted stream)=0xbdef`, `size=0x68797`); SFC-encrypted
+    stream (chip key `0x4317`, stream starts at `0x86020`, length
+    `0x68797` = `0x86020..0xee7b6`) begins with `app_area_head` at
+    `0x86020` (`off=0x1e000c0`, `size=0x5fe48`, `flags=0x83`, `idx=0`,
+    `dcrc=0xb710` over plain `[32:0x5fe48]`), subentry headers
+    `0x86040..0x860df` (`app.bin`, `cfg_tool.bin`, `VM`, `PRCT`, `BTIF`;
+    inline offsets relative to `0x86020`, VM/PRCT/BTIF absolute flash
+    addresses); `app.bin` `0x860e0..0xe5ae3` (size `0x5fa04`, dcrc
     `0xe60c`); `cfg_tool.bin` `0xe5ae4..0xe5e67` (900 B, dcrc `0x823a`);
-    chained `tone` header `0xe5e68`, data `0xe5e88` size `0x8770`
-    (ends `0xee7b7`).
+    chained `tone` **area** head at `0xe5e68` (`flags=0x83`,
+    `size=0x8770`, dcrc `0xd526` over `[32:size]`, ends `0xee5d8`), 27
+    subentry headers `0xe5e88..0xe61e7` (`index.idx` + 26 `.wtg`, offsets
+    relative to `0xe5e68`); then chained inline `eq_cfg_hw.bin` at
+    `0xee5d8` (`flags=0x82`, `idx=1`, `off=0x20`, size field `0x1df`,
+    447 stored bytes at `0xee5f8`, dcrc `0x24c`), ending the SFC stream
+    at `0xee7b7` (exclusive).
   - `0xfc000..0xfdfff` VM (8 KiB, first 101 B used);
     `0xfe000..0xfefff` BTIF (4 KiB, 20 B non-FF);
     `0xff000..0xfffff` `key_mac` reservation (all `0xff`); gaps
-    `0x77b5c..0x85fff`, `0xee7b8..0xfbfff` are `0xff`.
+    `0x77b5c..0x85fff`, `0xee7b7..0xfbfff` are `0xff`.
   - Preserve during custom-flash writes: triple UBOOT headers, active
     header/uboot/config, slot B directory headers, VM/BTIF/key_mac.
     Packaged `00_flash.bin` (432,128 B, `EOFFSET=1`) is a compact factory

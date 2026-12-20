@@ -127,9 +127,12 @@ HOST_CFLAGS := -std=gnu11 -O1 -g -Wall -Wextra -Werror \
 # (probes/pi32emu-br23-irq.patch, built in cache/pi32emu-src).
 PI32EMU ?= $(ROOT)/cache/pi32emu-src/target/release/pi32emu
 PYTHON  ?= python3
+STOCK_FLASH ?= $(ROOT)/binaries/g7pro-official/backups/controller-v255-full-flash.bin
+STOCK_SHA256 ?= e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16
+IMAGE_TOOL := $(PYTHON) tools/g7image.py
 
 .DEFAULT_GOAL := all
-.PHONY: all test fw emu-fw emu-test bt-link-check info disasm clean
+.PHONY: all test fw emu-fw emu-test bt-link-check pack image-check info disasm clean
 
 all: fw test
 
@@ -185,6 +188,25 @@ bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) ld/br23-g7pro.l
 	$(SIZE) $(BUILD_DIR)/g7pro-bt.elf
 	$(TOOLCHAIN_BIN)/pi32v2-nm -g --defined-only $(BUILD_DIR)/g7pro-bt.elf | \
 		grep -E ' (btstack_init|btctrler_task_init|bredr_controller_init|le_controller_init)$$'
+
+# Build the offline flash image: keep the stock boot chain/headers/VM/PRCT/
+# BTIF/tone intact and replace only the active slot B's app.bin (dirhead at
+# 0x86000 + 0x68797-byte SFC stream at 0x86020), recomputing its CRCs.
+# Outputs:
+#   build/g7pro-flash.bin   full 1 MiB image (for offline verify/archive)
+#   build/g7pro-slot.bin    dirhead+stream (write at SPI 0x86000 with UBOOT)
+pack: $(TARGET).bin
+	@test -f "$(STOCK_FLASH)" || { echo "missing stock backup: $(STOCK_FLASH)" >&2; exit 1; }
+	$(IMAGE_TOOL) pack "$(STOCK_FLASH)" $(TARGET).bin $(BUILD_DIR)/g7pro-flash.bin \
+		--area-out $(BUILD_DIR)/g7pro-slot.bin --expect-sha256 $(STOCK_SHA256)
+
+image-check: $(TARGET).bin
+	@test -f "$(STOCK_FLASH)" || { echo "missing stock backup: $(STOCK_FLASH)" >&2; exit 1; }
+	$(IMAGE_TOOL) verify "$(STOCK_FLASH)"
+	$(IMAGE_TOOL) roundtrip "$(STOCK_FLASH)"
+	$(IMAGE_TOOL) pack "$(STOCK_FLASH)" $(TARGET).bin $(BUILD_DIR)/g7pro-flash.bin \
+		--area-out $(BUILD_DIR)/g7pro-slot.bin --expect-sha256 $(STOCK_SHA256)
+	$(IMAGE_TOOL) verify $(BUILD_DIR)/g7pro-flash.bin $(TARGET).bin
 
 test: | $(BUILD_DIR)
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_input.c src/core/g7_input.c -o $(BUILD_DIR)/test_input

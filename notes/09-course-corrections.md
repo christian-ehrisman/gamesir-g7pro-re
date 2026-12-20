@@ -10,7 +10,7 @@ the repo state at the last commit; update them as work lands.
   23.1.7** (or decide to fall back to the JieLi Linux toolchain).
 - [x] **2. Stop investing in `pi32emu` peripheral models** after the key-scan
   commit; automate the existing smoke test instead.
-- [ ] **3. Build and verify the flash packer offline** before any hardware
+- [x] **3. Build and verify the flash packer offline** before any hardware
   write (`mkimage.py` adaptation, stock extract → rebuild byte-identical).
 - [ ] **4. First hardware flash = safety nets + USB CDC log + raw button/EEPROM
   dump** (Stage-1 smoke image). Needs user physical action.
@@ -107,7 +107,8 @@ Checklist:
 
 ## 3. Stop `pi32emu` peripheral expansion; thin hardware vertical slice
 
-**Status: emulator expansion paused, smoke test automated; packer next.**
+**Status: emulator expansion paused, smoke test automated; offline packer done
+and verified (see below); Stage-1 hardware smoke image is next.**
 
 - [x] `make -C impl/g7pro-fw emu-test` (tool: `impl/g7pro-fw/tools/emu_smoke.py`)
   builds `g7pro-emu.elf`, runs the patched `pi32emu`, and asserts exit 0
@@ -115,14 +116,32 @@ Checklist:
   words, scan count > 0, debounced logical mask non-zero, and PLED heartbeat
   phase. Current 1M-step run: `ticks=849, irqs=941, scans=257,
   logical=0xc00fffff, PLED=1`.
-- [ ] Offline packer: adapt `third_party/c2-open-firmware/firmware/mkimage.py`
-  + `fw-re/jl.py` for G7 Pro. Candidate layout: app-slot-only replacement of
-  active slot B at absolute `0x86020`, chip key `0x4317`, SFC area base = area
-  start, preserving triple JLFS header/entries/uboot/isd, `dir_head2`,
-  VM/PRCT/BTIF/key_mac and the stock tone block at `0xe5e68`.
-  Verification required before hardware: decode stock slot B → rebuild →
-  byte-identical; then pack current `build/g7pro.bin` and validate area/app
-  CRCs and decrypt round-trip against the backup.
+- [x] **Offline packer done:** `impl/g7pro-fw/tools/g7image.py` (clean-room
+  adaptation of `c2-open-firmware/fw-re/mkufw.py` + `jl.py`, Apache-2.0)
+  replaces `app.bin` inside active slot B in place, keeping all stock offsets
+  and data (boot chain, triple headers, top entries, cfg_tool.bin at
+  `0x5fac4`, VM/PRCT/BTIF, `tone` area, `eq_cfg_hw.bin`) intact. What it
+  updates:
+  - `app.bin` sub-entry: new `size`/`dcrc`; leftover old app space up to
+    `cfg_tool.bin` padded with `0xFF`; app offset stays `0xC0` (XIP
+    `0x1E000C0`).
+  - `app_area_head` dcrc = crc16(plain area bytes `[32:0x5fe48]`).
+  - whole slot-B SFC stream re-encrypted (key `0x4317` from area start
+    `0x86020`, `0x68797` bytes covering app area + chained `tone` area +
+    `eq_cfg_hw.bin`) and dirhead at `0x86000` re-encoded (key `0xFFFF`,
+    `dcrc=crc16(plain stream)`, `off=crc16(encrypted stream)`, `size=0x68797`).
+  - Verified: stock `verify` passes, stock roundtrip with its own `app.bin`
+    is **byte-identical** (`1048576` bytes), packing current
+    `build/g7pro.bin` (47,592 B) verifies every CRC and app sha256
+    `5c135e4e…bad2a`, all bytes outside `[0x86000,0xee7b7)` are identical to
+    the stock backup, and a second roundtrip of the packed image is
+    byte-identical. Negative checks: oversized app, wrong stock sha256, and
+    a 1-byte corruption are all rejected.
+  - Entry points: `scripts/g7.sh image-check` (stock verify + roundtrip +
+    pack + verify), `scripts/g7.sh pack` → `build/g7pro-flash.bin` (full
+    1 MiB) and `build/g7pro-slot.bin` (427,959 B = dirhead+stream, to write
+    at SPI `0x86000` via UBOOT; also requires stock backup sha256
+    `e158b1b4…bc16`).
 - [ ] Stage-1 hardware smoke image: safety nets (§2) + PA5 PLED + USB CDC debug
   log + raw GPIO/P33 button printout (confirm pins/polarities/key2/extra
   paddles, dump EEPROM).
