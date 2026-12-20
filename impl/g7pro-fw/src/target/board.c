@@ -59,6 +59,7 @@ extern unsigned int gpio_write(unsigned int gpio, unsigned int value);
 static volatile u32 *const g7_porta = (volatile u32 *)G7_PORT_BASE(G7_PORT_A);
 static volatile u32 *const g7_portb = (volatile u32 *)G7_PORT_BASE(G7_PORT_B);
 static volatile u32 *const g7_portc = (volatile u32 *)G7_PORT_BASE(G7_PORT_C);
+static volatile u32 *const g7_portd = (volatile u32 *)G7_PORT_BASE(G7_PORT_D);
 
 /* Our board map packs (port, pin) as (port << 4) | pin; SDK IO_PORTx_nn uses
  * port * 16 + pin, so pin bytes are directly usable as SDK GPIO numbers. */
@@ -228,8 +229,27 @@ static void g7_key_phase(u8 phase)
 
 void g7_board_key_scan_init(void)
 {
-    /* Stock board init 0x1e0beaa..0x1e0c088, key-scan pins only (PA5 is
-     * owned by the PLED driver and is reconfigured per scan phase). */
+    /* Stock board init 0x1e0beaa..0x1e0c0b8.  All pins are configured to
+     * match stock final state; PA5 is owned by the PLED driver and is
+     * reconfigured per scan phase.  PA14 output high is included because
+     * stock keeps it high from board init and the live face-button pins
+     * (PA15/PR0/PB2/PB1) were stuck high without the rest of this setup. */
+    /* Board/face-button common and pedestal/dock control outputs. */
+    pin_output_high(g7_porta, G7_BIT(14)); /* PA14: stock OUT=1 */
+    pin_output_low(g7_porta, G7_BIT(6));   /* PA6: stock OUT=0 */
+    pin_output_low(g7_portd, G7_BIT(5));   /* PD5: stock OUT=0 */
+    /* PA1: stock board init calls 0x1e07900(1), which clears PORTA.OUT
+     * bit1 -> output LOW (high only in sleep/pre-reset/wake paths). */
+    pin_output_low(g7_porta, G7_BIT(1));
+    pin_input_pu(g7_portb, G7_BIT(5));     /* PB5 */
+    pin_input_nopull(g7_porta, G7_BIT(8)); /* PA8 dock detect */
+    pin_input_nopull(g7_portc, G7_BIT(3)); /* PC3 */
+    pin_analog(g7_portb, G7_BIT(3));       /* PB3  ADC */
+    pin_analog(g7_portb, G7_BIT(10));      /* PB10 ADC */
+    pin_analog(g7_porta, G7_BIT(12));      /* PA12 ADC */
+    pin_analog(g7_portc, G7_BIT(4));       /* PC4  ADC/RGB */
+    pin_analog(g7_porta, G7_BIT(10));      /* PA10 ADC */
+    /* Key-scan inputs. */
     pin_input_pu(g7_porta, G7_BIT(15));  /* PA15 */
     pin_input_pu(g7_portb, G7_BIT(1));   /* PB1 */
     pin_input_pu(g7_portb, G7_BIT(2));   /* PB2 */

@@ -47,4 +47,7 @@ int g7_eeprom_read(uint16_t addr, uint8_t *buf, uint16_t len);
  * 0 on success, negative on error; updates g7_eeprom_dump_ok/len. */
 int g7_eeprom_dump_all(void);
 
+/* Re-run init + probe + sensor read and log live I2C diagnostics. */
+void g7_iic_diag(void);
+
 #endif /* G7_EEPROM_H */

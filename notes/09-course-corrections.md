@@ -12,8 +12,9 @@ the repo state at the last commit; update them as work lands.
   commit; automate the existing smoke test instead.
 - [x] **3. Build and verify the flash packer offline** before any hardware
   write (`mkimage.py` adaptation, stock extract → rebuild byte-identical).
-- [ ] **4. First hardware flash = safety nets + USB CDC log + raw button/EEPROM
-  dump** (Stage-1 smoke image). Needs user physical action.
+- [x] **4. First hardware flash = safety nets + USB CDC log + raw button/EEPROM
+  dump** (Stage-1 smoke image). Flashed 2026-12-19 via UBOOT slot B;
+  live CDC `3537:01ab`, EEPROM present (`02 6a a6`), PA1 root cause found.
 - [ ] **5. BT Classic composite HID** (keyboard/mouse/consumer/gamepad), then
   the reusable drivers (`hjc_stick`, `hall_trigger`) and the stateful QMK engine.
 
@@ -78,9 +79,11 @@ ported; borrow Apache-2.0 c2 drivers/patterns where useful (`hjc_stick.c`,
 
 ## 2. Flash safety before the first hardware write
 
-**Status: Stage-1 safety nets, read-only EEPROM probe/dump and USB CDC log
-implemented and emulator-verified; live-unit verification pending first
-authorized flash.**
+**Status: Stage-1 image flashed and running live (2026-12-19); safety nets,
+USB CDC console, PA1 polarity fix and read-only EEPROM confirmed on hardware.
+Remaining live checks: face-button press capture, combo → UBOOT, crash-loop
+guard across resets, `reset`/`boot` commands, PLED heartbeat visual, flash
+readback.**
 
 Facts already confirmed:
 
@@ -109,22 +112,25 @@ Checklist:
   `guard_cleared=1`.
 - [x] USB CDC `boot` command (via `gp_log`-style CDC interface). Implemented
   in `src/sdk_usb/` (VID `3537`, PID `01ab`, CDC ACM) + `g7_log.c` command
-  console (`help`, `boot`, `reset`, `eeprom`, `dump`); emulator verifies USB
-  start path and ring, live enumeration/console pending flash.
+  console (`help`, `boot`, `reset`, `eeprom`, `eedump`, `dump`, `pins`,
+  `reprobe`, `iicdiag`, `pa1`); emulator verifies USB start path and ring;
+  live unit enumerates as `3537:01ab` and console commands work.
 - [x] Dump the 24C64 I²C EEPROM (stock reads `0x1840`) before any I²C writes.
   Read-only `src/target/g7_eeprom.c`: probe, 3-byte sensor record `0x1840`
   read, on-demand 8 KiB dump into `g7_eeprom_dump_buf` via `eeprom` command;
-  no write path exists. Emulator covers the ABSENT negative path; chip
-  presence/dump data needs live hardware.
+  no write path exists. Emulator covers the ABSENT negative path; live unit
+  reports `status=1 init_rc=0 present=1 timeouts=0`, sensor `02 6a a6`,
+  `eedump 0x1840 16` = `02 6a a6 ff ...` (PA1 must be low; see notes/08).
 - [ ] Keep the RP2040/Arduino USB_KEY recovery sketch handy/outside git.
 - [ ] Verify backup hash `e158b1b4…bc16` before any write; never write flash
-  without it. (Packer/tooling checks it; no live write yet.)
+  without it. (Packer/tooling checks it; first live write at SPI `0x86000`
+  used sha256-verified `g7pro-slot.bin`, chip key `0x4317`.)
 
 ## 3. Stop `pi32emu` peripheral expansion; thin hardware vertical slice
 
 **Status: emulator expansion paused, smoke test automated; offline packer done
-and verified; Stage-1 hardware smoke image built and emulator-tested (live
-flash pending user).**
+and verified; Stage-1 hardware smoke image flashed and live-verified for USB
+CDC, PA1 polarity, EEPROM and idle keys.**
 
 - [x] `make -C impl/g7pro-fw emu-test` (tool: `impl/g7pro-fw/tools/emu_smoke.py`)
   builds `g7pro-emu.elf`, runs the patched `pi32emu` for 4M steps, and
@@ -164,8 +170,9 @@ flash pending user).**
   log + raw GPIO/P33 button printout (confirm pins/polarities/key2/extra
   paddles, dump EEPROM). **Built and emulator-tested** (`build/g7pro.bin`
   56,520 B sha256 `77b86f6f…4996`; `build/g7pro-slot.bin` 427,959 B; safety
-  nets, read-only EEPROM, CDC log/ring console all present); awaiting
-  authorized flash + live verification.
+  nets, read-only EEPROM, CDC log/ring console all present); **flashed
+  2026-12-19**, live CDC `3537:01ab`, boot log/EEPROM/PA1 verified; button
+  press, combo, reset/boot, guard and readback checks in notes/08.
 - [ ] Stage-2: Bluetooth Classic Composite HID (buttons → keyboard + mouse +
   consumer + gamepad) on Windows/macOS/iOS before rumble/RGB/IMU/Hall curves;
   then bolt on `hjc_stick`, `hall_trigger`, QMK engine.

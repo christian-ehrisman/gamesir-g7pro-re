@@ -13,7 +13,9 @@
  *   boot                      -> reset into MaskROM USB UBOOT
  *   reset                     -> p33 soft reset
  *   eeprom                    -> dump the whole 24C64 into g7_eeprom_dump_buf
- *   dump <addr> <len>         -> bounded hex dump (max 256 B, 16 B/line)
+ *   eedump <addr> <len>       -> bounded EEPROM hex dump (max 256 B, 16 B/line)
+ *   dump <addr> <len>         -> bounded RAM/flash hex dump (max 256 B, 16 B/line)
+ *   pins                      -> raw PORTA..D and P33 PR register dump
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -177,25 +179,46 @@ static int g7_parse_hex(const char **pp, u32 *out)
     return 1;
 }
 
-static void g7_log_dump(const char *args)
+static void g7_log_hex_lines(const char *tag, u32 addr, const u8 *buf, u32 len)
+{
+    u32 off = 0;
+    while (off < len) {
+        u32 n = len - off;
+        if (n > 16u) {
+            n = 16u;
+        }
+        char hex[3 * 16 + 1];
+        for (u32 i = 0; i < n; i++) {
+            static const char hd[] = "0123456789abcdef";
+            hex[3 * i] = hd[buf[off + i] >> 4];
+            hex[3 * i + 1] = hd[buf[off + i] & 0x0Fu];
+            hex[3 * i + 2] = ' ';
+        }
+        hex[3 * n - 1] = '\0';
+        g7_log("%s %04x: %s", tag, (unsigned)(addr + off), hex);
+        off += n;
+    }
+}
+
+static void g7_log_eedump(const char *args)
 {
     const char *p = args;
     u32 addr = 0;
     u32 len = 0;
     if (!g7_parse_hex(&p, &addr) || !g7_parse_hex(&p, &len)) {
-        g7_log("dump: usage: dump <addr> <len>");
+        g7_log("eedump: usage: eedump <addr> <len>");
         return;
     }
     if (len == 0u) {
-        g7_log("dump: zero length");
+        g7_log("eedump: zero length");
         return;
     }
     if (g7_eeprom_present == 0u) {
-        g7_log("dump: no EEPROM (status=%u)", (unsigned)g7_eeprom_status);
+        g7_log("eedump: no EEPROM (status=%u)", (unsigned)g7_eeprom_status);
         return;
     }
     if (addr >= G7_EEPROM_SIZE) {
-        g7_log("dump: addr %x outside 0..1fff", (unsigned)addr);
+        g7_log("eedump: addr %x outside 0..1fff", (unsigned)addr);
         return;
     }
     if (len > G7_EEPROM_SIZE - addr) {
@@ -214,21 +237,89 @@ static void g7_log_dump(const char *args)
         }
         int rc = g7_eeprom_read((u16)(addr + off), buf, (u16)n);
         if (rc != 0) {
-            g7_log("dump: read error rc=%d at %04x", rc,
+            g7_log("eedump: read error rc=%d at %04x", rc,
                    (unsigned)(addr + off));
             return;
         }
-        char hex[3 * 16 + 1];
-        for (u32 i = 0; i < n; i++) {
-            static const char hd[] = "0123456789abcdef";
-            hex[3 * i] = hd[buf[i] >> 4];
-            hex[3 * i + 1] = hd[buf[i] & 0x0Fu];
-            hex[3 * i + 2] = ' ';
-        }
-        hex[3 * n - 1] = '\0';
-        g7_log("dump %04x: %s", (unsigned)(addr + off), hex);
+        g7_log_hex_lines("ee", addr + off, buf, n);
         off += n;
     }
+}
+
+static void g7_log_dump_ram(const char *args)
+{
+    const char *p = args;
+    u32 addr = 0;
+    u32 len = 0;
+    if (!g7_parse_hex(&p, &addr) || !g7_parse_hex(&p, &len)) {
+        g7_log("dump: usage: dump <addr> <len>");
+        return;
+    }
+    if (len == 0u) {
+        g7_log("dump: zero length");
+        return;
+    }
+    if (addr >= 0x200000u) {
+        g7_log("dump: addr %x outside mapped space", (unsigned)addr);
+        return;
+    }
+    if (len > 0x200000u - addr) {
+        len = 0x200000u - addr;
+    }
+    if (len > 256u) {
+        len = 256u;
+    }
+    u8 buf[16];
+    u32 off = 0;
+    while (off < len) {
+        u32 n = len - off;
+        if (n > sizeof(buf)) {
+            n = sizeof(buf);
+        }
+        const volatile u8 *src = (const volatile u8 *)(uintptr_t)(addr + off);
+        for (u32 i = 0; i < n; i++) {
+            buf[i] = src[i];
+        }
+        g7_log_hex_lines("ram", addr + off, buf, n);
+        off += n;
+    }
+}
+
+extern u8 p33_rx_1byte(u16 addr);
+
+static void g7_log_pins(void)
+{
+    static const char names[4] = { 'A', 'B', 'C', 'D' };
+    for (u32 port = 0; port < 4u; port++) {
+        const volatile u32 *p =
+            (const volatile u32 *)(uintptr_t)(0x001E5000u + port * 0x40u);
+        g7_log("io%c: out=%08x in=%08x dir=%08x die=%08x pu=%08x pd=%08x",
+               names[port], (unsigned)p[0], (unsigned)p[1], (unsigned)p[2],
+               (unsigned)p[3], (unsigned)p[4], (unsigned)p[5]);
+    }
+    g7_log("pr: in=%02x dir=%02x die=%02x pu=%02x pd=%02x",
+           (unsigned)p33_rx_1byte(0x8098u), (unsigned)p33_rx_1byte(0x809Au),
+           (unsigned)p33_rx_1byte(0x809Bu), (unsigned)p33_rx_1byte(0x809Cu),
+           (unsigned)p33_rx_1byte(0x809Du));
+}
+
+static void g7_log_pa1(const char *args)
+{
+    const char *p = args;
+    u32 v = 0;
+    if (!g7_parse_hex(&p, &v) || v > 1u) {
+        g7_log("pa1: usage: pa1 <0|1>");
+        return;
+    }
+    volatile u32 *porta = (volatile u32 *)0x001E5000u;
+    if (v) {
+        porta[0] |= 0x2u;
+    } else {
+        porta[0] &= ~0x2u;
+    }
+    g7_log("pa1: set=%u out=%08x in=%08x dir=%08x die=%08x",
+           (unsigned)v, (unsigned)porta[0], (unsigned)porta[1],
+           (unsigned)porta[2], (unsigned)porta[3]);
 }
 
 static void g7_log_command(char *cmd)
@@ -241,7 +332,7 @@ static void g7_log_command(char *cmd)
         return;
     }
     if (g7_strcmp(c, "help") == 0) {
-        g7_log("cmds: help | boot | reset | eeprom | dump <addr> <len>");
+        g7_log("cmds: help | boot | reset | pins | eeprom | eedump | dump | reprobe | iicdiag | pa1");
     } else if (g7_strcmp(c, "boot") == 0) {
         g7_log("cmd: entering UBOOT");
         g7_request_isp(G7_ISP_REASON_BOOT_CMD);
@@ -253,9 +344,28 @@ static void g7_log_command(char *cmd)
         g7_log("eeprom: rc=%d ok=%u len=%u status=%u", rc,
                (unsigned)g7_eeprom_dump_ok, (unsigned)g7_eeprom_dump_len,
                (unsigned)g7_eeprom_status);
+    } else if (g7_strcmp(c, "pins") == 0) {
+        g7_log_pins();
+    } else if (g7_strcmp(c, "reprobe") == 0) {
+        g7_eeprom_boot_read();
+        g7_log("reprobe: status=%u init_rc=%u present=%u timeouts=%u",
+               (unsigned)g7_eeprom_status, (unsigned)g7_eeprom_init_rc,
+               (unsigned)g7_eeprom_present, (unsigned)g7_iic_timeouts);
+        g7_log("reprobe: sensor=%02x %02x %02x sentinel=%u",
+               (unsigned)g7_eeprom_sensor[0], (unsigned)g7_eeprom_sensor[1],
+               (unsigned)g7_eeprom_sensor[2],
+               (unsigned)g7_eeprom_sensor_sentinel);
+    } else if (g7_strcmp(c, "iicdiag") == 0) {
+        g7_iic_diag();
+    } else if (g7_strncmp(c, "pa1", 3) == 0 &&
+               (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
+        g7_log_pa1(c + 3);
+    } else if (g7_strncmp(c, "eedump", 6) == 0 &&
+               (c[6] == ' ' || c[6] == '\t' || c[6] == '\0')) {
+        g7_log_eedump(c + 6);
     } else if (g7_strncmp(c, "dump", 4) == 0 &&
                (c[4] == ' ' || c[4] == '\t' || c[4] == '\0')) {
-        g7_log_dump(c + 4);
+        g7_log_dump_ram(c + 4);
     } else {
         g7_log("cmd: unknown \"%s\" (try help)", c);
     }

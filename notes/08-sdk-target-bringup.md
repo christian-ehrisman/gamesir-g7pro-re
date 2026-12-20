@@ -627,6 +627,69 @@ IRQ 60 delivery path, 20 context switches over 1M steps, and `app_core`
 wakeups roughly 100 ticks apart; those traces are superseded by the current
 4M-step smoke output above.
 
+## Live Stage-1 verification (first flash, 2026-12-19)
+
+Flash: `scripts/g7.sh vm-write impl/g7pro-fw/build/g7pro-slot.bin 0x86000`
+(chip key `0x4317`, flash ID `0xcd7114`; backup sha256 verified by packer).
+Device re-enumerated as CDC `3537:01ab` "G7 Pro debug log"
+(`/dev/cu.usbmodemG7PRO0000011`). Capture via `probes/g7_cdc.py`.
+
+Boot log (`live-after-pa1.txt`):
+
+```
+boot: rst_src=0x40 boots=3 run=1
+guard: magic=0x67375001 cleared=0
+eeprom: status=1 init_rc=0 present=1 timeouts=0
+eeprom: sensor=02 6a a6 sentinel=1
+usb: started=1 rc=0 open=0
+keys: raw1=00000000 raw2=0 changed=00000000
+keys: accepted=00000000 logical=00000000
+guard: stable after 300 scans      (at 3.090 s)
+```
+
+- **PA1 root cause (confirmed live):** stock board init calls
+  `0x1e07900(1)` at `0x1e0c0b0`; that helper *clears* `PORTA.OUT` bit 1, so
+  PA1 is **output LOW** after init and is only driven high in
+  sleep/pre-reset/wake paths. Earlier bring-up drove PA1 high, which broke
+  both the EEPROM bus (PB4 SCL/PB6 SDA pulled low, `PORTB.IN` `0xa76` →
+  `0xa26`) and face-button reads (bits 14..17 idle high). `board.c` now uses
+  `pin_output_low(g7_porta, G7_BIT(1))`.
+- **Live PA1 toggle (no reflash, `live-pa1-toggle.txt`):** `pa1 1` →
+  `out=00004002`, `keys raw1=0003c000 changed=0003c000`,
+  `accepted=0003c000 logical=00000f00`, `ioB in=00000a26`; `pa1 0` →
+  `out=00004020`, `raw1=0 changed=0003c000 accepted=0 logical=0`,
+  `ioB in=00000a76`. RAM dump after `pa1 1`: `4a8c: 00 c0 03 00 ... 0f 00 00`
+  (`g7_key1_raw=0x3c000`, `g7_key1_logical=0xf00`); after `pa1 0` it clears.
+- **Face buttons active-high confirmed:** with PA1 low, bits 14..17
+  (`PA15/PR0/PB2/PB1`) are idle low and high = pressed, matching the stock
+  scan decoder and emulator model; `logical` maps IDs 9..12 to `0xf00`.
+  The earlier scan-time pin discrepancy was PA1 high, not a decoder bug.
+- **EEPROM live:** `status=1 init_rc=0 present=1 timeouts=0`,
+  sensor record `02 6a a6`, `sentinel=1`; `reprobe` repeats identically;
+  `eedump 0x1840 16` returns `02 6a a6 ff ...` (rest erased). No writes.
+- **`iicdiag` live:** `clk_lsb=32000000 con0=000020c9 buf=000000ff
+  baud=00000000 con1=00008000`; `iomap0=0000000f iomap1=00080000`;
+  `pb out=00000000 in=00000a76 dir=0000ffff die=0000fa76 pu=00000826
+  pd=00000000` (two lines after shortening); forced PU readback stays
+  `00000a76`. Raw address probe: IE=0 `before=000020c9 n=165 after=0000a041
+  clr=00002041`; IE=1 `before=000021c1 n=176 after=0000a141 clr=00002141`;
+  stop `con0=2041/2141 con1=00008000`. Note `BAUD` register reads 0 yet the
+  EEPROM answers, so `hw_iic_init` timing is working; left untouched.
+- **`pins` live:** `ioA out=00004020 in=00008000 dir=00009f9d die=0000e966
+  pu=00008020 pd=00000824`; `ioB out=0 in=00000a76 dir=0000ffff
+  die=0000fa76 pu=00000826 pd=0`; `ioC out=0 in=0000008f dir=0000ffff
+  die=0000ff8f pu=00000006 pd=0`; `ioD out=00000018 in=00000004
+  dir=0000ffc4 die=0000ffff pu=00000016 pd=0`; `pr in=03 dir=03 die=03
+  pu=03 pd=00`.
+- **Live RAM dumps:** `0x4a88` guard_cleared=1, raw1/raw2/changed/logical=0,
+  scan_count=`0x2e5b`, pled_state=1; `0x7dd0` boot_run=0 boot_count=3
+  rst_src=0x40; `0xd780` magic=`0x67375001` boots=3 rst_src=0x40
+  last[0]=0x08 (stable) early=0.
+- Console commands verified live (USART CDC open drains ring): `help`,
+  `pins`, `eeprom`, `eedump <addr> <len>`, `dump <addr> <len>`, `reprobe`,
+  `iicdiag`, `pa1 <0|1>`. `boot`, `reset` and combo/crash-loop checks still
+  need destructive/reboot tests.
+
 ## Next steps
 
 1. **Live Stage-1 hardware verification (needs user + USB-C connection):**

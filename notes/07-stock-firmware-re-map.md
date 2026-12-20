@@ -603,10 +603,13 @@ PMU LDO15 init (not PLED).
   (`PORTA.IN & 0x8000`, `0x1e08b76(0)!=0`, `PORTB.IN & 0x4`, `PORTB.IN & 0x2`);
   bit 18 is set when PB11 reads **low** (`PORTB.IN & 0x800 == 0`). All five
   are configured as digital inputs with pull-up (`DIR=in, PU=1, PD=0, DIE=1`).
-  Consumers treat key1 bit=1 as pressed; the external wiring polarity is not
-  yet hardware-measured. Key2 bits are active-high. (Power-on debug names
-  below are PS-style shared labels; physical G7 Pro mapping is in the table
-  below.)
+  Consumers treat key1 bit=1 as pressed; live hardware confirms active-high
+  (PA15/PR0/PB2/PB1 idle low, high = pressed when PA1 is low; driving PA1
+  high forces `raw1=0x3c000`/`logical=0xf00` and pulls I2C PB4/PB6 low —
+  see notes/08 live section; `0x1e07900(1)` clears PORTA.OUT bit1 so PA1
+  is output LOW after board init). Key2 bits are active-high. (Power-on
+  debug names below are PS-style shared labels; physical G7 Pro mapping is
+  in the table below.)
 
 - **Physical/labeled key mapping (decoded/cross-checked):**
   | item | key1/key2 | meaning |
