@@ -33,7 +33,7 @@ CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
 CROSS_ASM  := src/target/startup.S
 CROSS_OBJS := $(patsubst src/%.S,$(BUILD_DIR)/%.o,$(CROSS_ASM)) \
               $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CROSS_SRCS))
-EMU_OBJS   := $(CROSS_OBJS) $(BUILD_DIR)/target/libc_shim.o
+EMU_OBJS   := $(CROSS_OBJS) $(BUILD_DIR)/target/g7_bt_emu.o $(BUILD_DIR)/target/libc_shim.o
 
 # Real SDK configuration/board units from fw-AC63_BT_SDK/apps/hid (Apache-2.0).
 # Compiling these instead of hand-copying constants means the prebuilt SDK
@@ -43,9 +43,14 @@ EMU_OBJS   := $(CROSS_OBJS) $(BUILD_DIR)/target/libc_shim.o
 # toolchain's pi32v2/include supplies the libc headers clang 23 does not ship.
 SDK_CONFIG_DIR   := $(SDK_DIR)/apps/hid/config
 SDK_CONFIG_NAMES := lib_btctrler_config lib_btstack_config lib_driver_config \
-                    lib_media_config lib_profile_config lib_system_config \
+                    lib_media_config lib_system_config \
                     lib_update_config log_config
 SDK_CONFIG_OBJS  := $(patsubst %,$(BUILD_DIR)/sdkcfg/%.o,$(SDK_CONFIG_NAMES))
+
+# Stage-2 local Classic-BT adaptations (Apache-2.0 SDK sources adapted for
+# the G7 Pro: HID user transport, EDR app glue, SDP/pool config, g7_bt.c).
+SDK_BT_NAMES     := g7_edr_hid_user g7_comm_edr g7_profile_config g7_bt
+SDK_BT_OBJS      := $(patsubst %,$(BUILD_DIR)/sdk_bt/%.o,$(SDK_BT_NAMES))
 
 # Stage-2 Bluetooth Classic configuration preinclude (BLE off, EDR HID/PNP on).
 # Applied to every SDK config unit and local sdk_bt unit; shared with the USB
@@ -123,7 +128,8 @@ CORE_HEADERS := include/g7_input.h include/g7_hal.h include/g7_board.h \
                 include/g7_boot.h include/g7_eeprom.h include/g7_log.h \
                 include/g7_usb.h \
                 include/g7_keys.h include/g7_hid.h include/g7_trigger.h \
-                include/g7_action.h include/g7_store.h include/g7_engine.h
+                include/g7_action.h include/g7_store.h include/g7_engine.h \
+                include/g7_bt.h
 
 CFLAGS_PI32 := -target pi32v2 -mcpu=r3 -Os -flto -ffunction-sections -fdata-sections \
                -fno-builtin -fno-stack-protector -Wall -Wextra -Iinclude
@@ -193,6 +199,10 @@ $(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(SDK_BT_PREINCLUDE
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
+$(BUILD_DIR)/sdk_bt/%.o: src/sdk_bt/%.c $(SDK_BT_PREINCLUDE) $(CORE_HEADERS) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
+
 $(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
@@ -229,8 +239,8 @@ $(BUILD_DIR)/%.o: src/%.c $(CORE_HEADERS) | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_PI32) -c $< -o $@
 
-$(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) ld/br23-g7pro.ld
-	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) \
+$(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) $(SDK_BT_OBJS) ld/br23-g7pro.ld
+	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) $(SDK_BT_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
 
@@ -239,10 +249,10 @@ $(TARGET).bin: $(TARGET).elf
 
 # Prove the full Bluetooth controller + host stack links and fits in the
 # app slot (not entered yet; Stage 2 will call btstack_init from app_main).
-bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) ld/br23-g7pro.ld
+bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) $(SDK_BT_OBJS) ld/br23-g7pro.ld
 	@mkdir -p $(BUILD_DIR)
 	$(LD_PI32) $(LDFLAGS_PI32) -u btstack_init \
-		-Map=$(BUILD_DIR)/g7pro-bt.map $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) \
+		-Map=$(BUILD_DIR)/g7pro-bt.map $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) $(SDK_BT_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $(BUILD_DIR)/g7pro-bt.elf
 	$(SIZE) $(BUILD_DIR)/g7pro-bt.elf
 	$(TOOLCHAIN_BIN)/pi32v2-nm -g --defined-only $(BUILD_DIR)/g7pro-bt.elf | \

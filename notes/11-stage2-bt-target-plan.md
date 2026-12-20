@@ -1,11 +1,20 @@
 # Stage-2 Classic BT composite HID — target integration plan
 
-Status: Slice A done (preinclude, Makefile preinclude wiring, linker
-`.sys_event.*.handler` KEEP, `sdk_glue.c` `sys_event` stack 512 + `update`
-task). Slices B/C not yet implemented. Host core committed at `58a25cc`
-(`g7_hid` unified Report IDs + `g7_engine` QMK-style engine). This note is the
-durable handoff for the target-side work so it does not need to live in chat
-context.
+Status: Slices A and B done. Slice A: preinclude, Makefile preinclude
+wiring, linker `.sys_event.*.handler` KEEP, `sdk_glue.c` `sys_event` stack 512
++ `update` task. Slice B: `src/sdk_bt/*` (HID user transport, EDR glue,
+SDP/pool config, `g7_bt.c`), `include/g7_bt.h`, `src/target/g7_bt_emu.c`,
+Makefile `SDK_BT_OBJS` wiring; `build`, `bt-link-check` (143,296 text), and
+`emu-test` green. Slice C (app_main engine/report send wiring + console) not
+yet implemented. Host core committed at `58a25cc` (`g7_hid` unified Report IDs
++ `g7_engine` QMK-style engine). This note is the durable handoff for the
+target-side work so it does not need to live in chat context.
+
+Slice B notes: `hid_diy_set_sendbuf_size(u16)` returns `int` (nonzero ok, 0
+refused); `syscfg_read()` returns bytes read (6 = ok). Until Slice C calls
+`g7_bt_start`/`g7_bt_send`, `make fw`'s link keeps only the `SYS_EVENT_HANDLER`
+and dead-code-eliminates most of `g7_bt.c` + the BT stack; `bt-link-check`
+(`-u btstack_init`) is the full-stack size check.
 
 ## Goal
 
