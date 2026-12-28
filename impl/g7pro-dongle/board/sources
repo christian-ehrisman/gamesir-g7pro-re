@@ -1,0 +1,4 @@
+# c2-open-firmware firmware/src files this receiver builds (its app is board/dg_*.c)
+core/gp_log.c
+# from impl/g7pro-fw, copied in by build.py: the controller's own HID descriptor
+core/g7_hid.c

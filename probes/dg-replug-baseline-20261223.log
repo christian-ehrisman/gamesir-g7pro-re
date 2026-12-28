@@ -1,0 +1,76 @@
+ 269.852 CTL  4423.729 bt: link down reason=08
+ 276.802 DGL     0.223 boot: G7 Pro receiver (rst src 01, boot 1 of the crash-loop guard's 3)
+ 276.803 DGL     0.461 bt: stack starting as "G7 Pro receiver", paired
+ 276.803 DGL     0.461 bt: status event 3 value 170
+ 276.803 DGL     0.461 bt: init ok, own address xx:xx:xx:xx:xx:xx (library order (redacted))
+ 276.803 DGL     0.463 lk: start: library index 0 has key d4a0
+ 276.803 DGL     0.463 lk: start: ours is the same
+ 276.803 DGL     0.463 bt: connectable
+ 276.803 DGL     0.719 usb: host on the cable
+ 276.803 DGL     1.222 usb: set up by a host
+ 276.803 DGL     1.230 usb: the host opened the HID interface
+ 278.152 DGL     2.896 bt: status event 5 value 170
+ 278.172 DGL     2.914 bt: hci event 03 value 00
+ 278.502 DGL     3.249 bt: status event 6 value 0
+ 278.542 DGL     3.249 bt: status event 29 value 0
+ 278.543 DGL     3.259 bt rx #1 ch 0042 len 12: a1 01 00 00 00 08 80 80 00 00 80 80 
+ 278.543 DGL     3.264 bt rx #2 ch 0042 len 6: a1 02 00 00 00 00 
+ 278.543 DGL     3.265 bt rx #3 ch 0042 len 14: a1 03 00 00 00 00 00 00 00 00 00 00 00 00 
+ 278.643 DGL     3.380 bt: status event 8 value 170
+ 279.572 DGL     4.300 usb: id 0, ready 1, IN csr 0000, sent 4, replaced 0, flushed 0, queue drops 0, refused 0
+ 279.573 DGL     4.300 usb: device state 4, bus resets 1, device descriptor built 2 times
+ 279.781 CTL  4433.431 bthost: switch=dongle raw=0 auto role=dongle switches=1
+ 279.781 CTL  4433.432 bthost: zero-key puts ignored=0 repages=1 window=on
+ 279.781 CTL  4433.432 bthost: slot 0 role=host seq=13
+ 279.782 CTL  4433.432 bthost: slot 1 role=dongle seq=19
+ 279.782 CTL  4433.433 bt: ready=1 conn=1 acl=1 busy=0
+ 279.782 CTL  4433.434 bt: sent=8 errs=0 last=0 events=14
+ 279.782 CTL  4433.434 bt: retry=0 drop=0 unstick=0 step=0xc
+ 279.782 CTL  4433.434 bt: sniff actual=0 slots (n=0) neg=0 in=0 out=0 off=0 upd=0 state=0
+ 279.782 CTL  4433.435 bt: tx lat ms <3:6 <6:2 <12:0 <25:0 <50:0 >=50:0 max=4
+ 279.782 CTL  4433.435 bt: tx gap ms <3:3 <6:1 <12:2 <25:0 <50:0 >=50:1
+ 279.782 CTL  4433.436 bt: mac=xx:xx:xx:xx:xx:xx name=GameSir G7 Pro
+ 279.782 CTL  4433.437 sev: total=14 bt=14
+ 279.782 CTL  4433.438 sev[6]: 006d0010 48434900
+ 279.782 CTL  4433.438 sev[7]: 00090010 434f4e00
+ 279.782 CTL  4433.438 sev[8]: 00050010 48434900
+ 279.782 CTL  4433.438 sev[9]: 00050010 434f4e00
+ 279.782 CTL  4433.439 sev[10]: 00030010 48434900
+ 279.782 CTL  4433.439 sev[11]: 00060010 434f4e00
+ 279.782 CTL  4433.440 sev[12]: 001d0010 434f4e00
+ 279.782 CTL  4433.440 sev[13]: 00080010 434f4e00
+ 279.782 CTL  4433.440 task[0]: systimer prio=7 stk=128 rc=1
+ 279.782 CTL  4433.441 task[1]: app_core prio=1 stk=1024 rc=1
+ 279.782 CTL  4433.441 task[2]: IDLE0 prio=0 stk=256 rc=1
+ 279.782 CTL  4433.441 task[3]: g7_log prio=5 stk=384 rc=1
+ 279.782 CTL  4433.442 task[4]: sys_even prio=7 stk=512 rc=1
+ 279.782 CTL  4433.442 task[5]: btctrler prio=4 stk=512 rc=1
+ 279.782 CTL  4433.444 task[6]: btstack prio=3 stk=768 rc=1
+ 279.782 CTL  4433.444 tq: total=373 fail=0
+ 279.782 CTL  4433.444 tq[365]: btct 74637462 type=02400001 rc=0
+ 279.782 CTL  4433.445 tq[366]: btct 74637462 type=02400001 rc=0
+ 279.782 CTL  4433.445 tq[367]: btst 74737462 type=01400001 rc=0
+ 279.782 CTL  4433.446 tq[368]: btst 74737462 type=02400001 rc=0
+ 279.782 CTL  4433.446 tq[369]: btst 74737462 type=000000ff rc=0
+ 279.782 CTL  4433.446 tq[370]: btct 74637462 type=03400003 rc=0
+ 279.782 CTL  4433.447 tq[371]: btst 74737462 type=03300010 rc=0
+ 279.782 CTL  4433.447 tq[372]: btst 74737462 type=03300010 rc=0
+ 279.782 CTL  4433.448 out: n=0
+ 279.782 CTL  4433.448 ctrl: n=0 cid_fixups=0 hid_hold=0
+ 279.782 CTL  4433.448 lk: get=4 hit=4 put=2 del=0 zero_put=0
+ 279.782 CTL  4433.448 lkee: loaded=2 load_rc=0 dirty=0 saves=2 errs=0 last_rc=0; ee writes=2 errs=0 refuse
+ 279.782 CTL  4433.450 lk[0] id=0 role=0 xx:xx:xx:xx:xx:xx
+ 279.782 CTL  4433.451 lk[1] id=0 role=1 xx:xx:xx:xx:xx:xx
+ 279.782 CTL  4433.451 mutex: uncreated pends=289 last=00005228
+ 279.782 CTL  4433.452 btctrler: entered=1 pend in/out=176/175 last=00400003; btstack pend in/out=124/123 l
+ 279.782 CTL  4433.452 irq[0]: idx=3 prio=1 cpu=0 fn=01e17b92
+ 279.782 CTL  4433.453 irq[1]: idx=0 prio=2 cpu=0 fn=01e1b026
+ 279.782 CTL  4433.453 irq[2]: idx=1 prio=2 cpu=0 fn=01e1b026
+ 279.782 CTL  4433.454 irq[3]: idx=5 prio=1 cpu=0 fn=01e18664
+ 279.782 CTL  4433.454 irq[4]: idx=3 prio=1 cpu=0 fn=01e17b92
+ 279.782 CTL  4433.454 irq[5]: idx=60 prio=0 cpu=0 fn=0000152c
+ 279.782 CTL  4433.455 irq[6]: idx=9 prio=3 cpu=0 fn=01e2628c
+ 279.782 CTL  4433.456 irq[7]: idx=20 prio=3 cpu=0 fn=01e22f6c
+ 279.782 CTL  4433.457 irq[8]: idx=27 prio=2 cpu=0 fn=01e0a98a
+ 279.782 CTL  4433.457 irq[9]: idx=28 prio=2 cpu=0 fn=01e0e55e
+ 279.782 CTL  4433.458 btq: total=0 msg=0 evt=0 cb=0 user=0 other=0 rc=22
