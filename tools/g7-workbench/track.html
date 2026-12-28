@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>G7 gyro tracking test</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0e1014; color: #d8dde6;
+               font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #panel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+           max-width: 640px; width: calc(100vw - 48px); background: #171a21ee; border: 1px solid #2a2f3a;
+           border-radius: 12px; padding: 22px 26px; }
+  #panel h1 { font-size: 18px; margin: 0 0 8px; }
+  #panel ol { margin: 8px 0 14px; padding-left: 20px; }
+  #panel button { font: inherit; padding: 8px 16px; border-radius: 8px; border: 0;
+                  background: #3b82f6; color: white; cursor: pointer; }
+  #panel table { border-collapse: collapse; width: 100%; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  #panel td, #panel th { padding: 3px 6px; text-align: right; border-bottom: 1px solid #262b35; }
+  #panel td:first-child, #panel th:first-child { text-align: left; }
+  #hud { position: fixed; left: 16px; top: 12px; font-variant-numeric: tabular-nums; color: #9aa3b2; }
+  #hud b { color: #e8ecf3; }
+  .muted { color: #8a93a3; font-size: 12.5px; }
+  code { background: #232834; padding: 1px 5px; border-radius: 4px; }
+  #settings { border-top: 1px solid #2a2f3a; margin: 10px 0 14px; padding-top: 10px; }
+  .srow { display: flex; align-items: center; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
+  .srow .lbl { width: 96px; color: #9aa3b2; }
+  #panel button.chip { background: #232834; color: #c9d1dd; padding: 5px 11px; border: 1px solid #343b49; }
+  #panel button.chip.on { background: #1d4ed8; color: white; border-color: #3b82f6; }
+  #panel button.chip:disabled { opacity: .45; cursor: default; }
+  #panel button.small { padding: 5px 11px; background: #232834; border: 1px solid #343b49; color: #c9d1dd; }
+  .ok { color: #22c55e; } .warn { color: #eab308; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="panel">
+  <h1>Gyro tracking test</h1>
+  <div id="intro">
+    <p>A ring moves across the screen. Keep the crosshair on its center with gyro aim, as smoothly as you can.</p>
+    <ol>
+      <li>Hold the controller the way you normally play.</li>
+      <li>Click <b>Start</b>. The mouse pointer disappears; the crosshair is your aim.</li>
+      <li>First, aim into the ring that appears and hold it there for 2 seconds: that checks the
+          aim works. Then the test begins.</li>
+      <li>Each part starts after a 3-second countdown and shows its name at the top.</li>
+      <li>Press <b>Esc</b> any time to stop.</li>
+    </ol>
+    <div id="settings">
+      <div class="srow"><span class="lbl">Sensitivity</span><span id="sensChips"></span></div>
+      <div class="srow"><span class="lbl">Acceleration</span><span id="accChips"></span></div>
+      <div class="srow"><label><input type="checkbox" id="compare"> Compare: run a short test once for each
+        selected setting (pick several above)</label></div>
+      <p class="muted" id="wbstat">Looking for the workbench tab…</p>
+    </div>
+    <p class="muted" id="seqdesc"></p>
+    <button id="start">Start</button>
+  </div>
+  <div id="result" hidden></div>
+</div>
+<script>
+/* Tracking test for gyro aim (notes/19).  Units are "hand degrees": the
+ * gyro mouse sends p1*0.4 counts per degree (CPD, 10 at p1=25) before boost
+ * and tightening, and one degree is drawn as PPD pixels.  Pointer Lock with
+ * unadjustedMovement gives the raw HID counts (no macOS acceleration).
+ *
+ * URL: track.html?seq=h:60:12,c:90:15&cpd=10&ppd=20&amp=15
+ * Keep sweeps at or below ~0.5 Hz (speed / (2*pi*amp)): faster than that measures
+ * the hand, not the firmware (first run, 120 deg/s at 15 deg = 1.3 Hz, gain 0.35).
+ *   segment = pattern:speed(deg/s):seconds[:amplitude deg]
+ *   patterns: h/v sine, hs/vs constant-speed sweeps, c circle, e figure 8,
+ *             r smooth random, f flicks (jumps every 1.2 s), hold (still)
+ * Results are POSTed to /track-result (scripts/g7-ui.sh saves them). */
+const Q = new URLSearchParams(location.search);
+const CPD = +(Q.get('cpd') || 10), PPD = +(Q.get('ppd') || 20), AMP = +(Q.get('amp') || 15);
+const SEQ = (Q.get('seq') || 'hold:0:6,h:45:12:20,h:90:12:30,v:45:12:20,v:90:12:30,c:60:15:25,c:90:15:30,f:0:15:20')
+  .split(',').map(s => { const p = s.split(':');
+    return { pat: p[0], speed: +(p[1] || 0), secs: +(p[2] || 10), amp: +(p[3] || AMP) }; });
+const NAMES = { h: 'left-right', v: 'up-down', hs: 'left-right sweeps', vs: 'up-down sweeps',
+  c: 'circle', e: 'figure 8', r: 'wandering', f: 'jumps (flicks)', hold: 'stay still on the ring' };
+// Compare rounds use a shorter list (about 1 minute per setting).
+const CSEQ = (Q.get('cseq') || 'h:45:10:20,v:45:10:20,c:60:12:25,f:0:12:20')
+  .split(',').map(s => { const p = s.split(':');
+    return { pat: p[0], speed: +(p[1] || 0), secs: +(p[2] || 10), amp: +(p[3] || AMP) }; });
+const COUNTDOWN = 3;
+// Presets.  Sensitivity p1/10 = "x" (p1*0.4 counts per hand degree);
+// acceleration = p2 % extra gain reached at p5 deg/s (0 = linear).
+const SENS = [25, 32, 40];
+const ACCS = [{ p2: 0, p5: 80, name: 'off' }, { p2: 20, p5: 80, name: 'mild' }, { p2: 50, p5: 80, name: 'strong' }];
+const READY_HOLD_MS = 2000, READY_POS = [8, -4], READY_R = 1.5;   // deg; ring radius as drawn
+
+const cv = document.getElementById('c'), cx = cv.getContext('2d');
+const hud = document.getElementById('hud'), panel = document.getElementById('panel');
+const seqSecs = q => Math.round(q.reduce((a, s) => a + s.secs + COUNTDOWN, 0));
+const seqText = q => q.map(s => NAMES[s.pat] + (s.speed ? ` ${s.speed}°/s` : '')).join(', ');
+
+/* ---- settings via the workbench tab (it holds the controller's CDC port) ---- */
+const bus = 'BroadcastChannel' in window ? new BroadcastChannel('g7-track') : null;
+let wb = null, wbSeen = 0, reqId = 0;
+const pend = new Map();
+let selSens = new Set(), selAcc = new Set(), seeded = false;   // selected preset keys
+const sensLabel = p1 => (p1 / 10).toFixed(1) + 'x';
+const accKey = (p2, p5) => p2 ? `${p2}@${p5}` : 'off';
+const accLabel = (p2, p5) => { const a = ACCS.find(x => accKey(x.p2, x.p5) === accKey(p2, p5));
+  return a ? a.name : p2 ? `+${p2}% at ${p5}°/s` : 'off'; };
+if (bus) bus.onmessage = e => {
+  const m = e.data || {};
+  if (m.type === 'state') {
+    // several workbench tabs may answer: the one holding Serial/CDC wins
+    if (!m.serial && wbLive() && wb.serial) return;
+    wb = m; wbSeen = Date.now(); renderSettings();
+  }
+  if (m.type === 'ack') { if (m.state) { wb = m.state; wbSeen = Date.now(); }
+    const f = pend.get(m.id); if (f) { pend.delete(m.id); f(m); } renderSettings(); }
+};
+function wbAsk(msg, ms = 12000) {
+  return new Promise(res => {
+    if (!bus) { res({ ok: false, err: 'this browser has no BroadcastChannel' }); return; }
+    const id = ++reqId;
+    const t = setTimeout(() => { pend.delete(id); res({ ok: false, err: 'the workbench tab did not answer (is it open?)' }); }, ms);
+    pend.set(id, m => { clearTimeout(t); res(m); });
+    bus.postMessage({ ...msg, id });
+  });
+}
+const wbLive = () => wb && Date.now() - wbSeen < 6000;
+const wbReady = () => wbLive() && wb.serial && wb.mode === 'MOUSE';
+function poll() { if (bus && !running) bus.postMessage({ type: 'get' }); }
+setInterval(poll, 2000);   // first poll + render below, once `running` exists
+
+function sensOptions() { const o = [...SENS]; if (wb && !o.includes(wb.p1)) o.push(wb.p1); return o.sort((a, b) => a - b); }
+function accOptions() { const o = ACCS.map(a => ({ ...a, key: accKey(a.p2, a.p5) }));
+  if (wb && !o.some(a => a.key === accKey(wb.p2, wb.p5))) o.push({ p2: wb.p2, p5: wb.p5, key: accKey(wb.p2, wb.p5), name: accLabel(wb.p2, wb.p5) });
+  return o; }
+function chip(label, on, cur, dis, fn) {
+  const b = document.createElement('button'); b.className = 'chip' + (on ? ' on' : '');
+  b.textContent = label + (cur ? ' (now)' : ''); b.disabled = dis; b.onclick = fn; return b;
+}
+function toggleSel(set, key) {
+  const cmp = document.getElementById('compare').checked;
+  if (!cmp) { set.clear(); set.add(key); }
+  else if (set.has(key)) { if (set.size > 1) set.delete(key); }
+  else set.add(key);
+  renderSettings();
+}
+function renderSettings() {
+  const ok = wbReady(), cmp = document.getElementById('compare').checked;
+  if (wb && !seeded) { selSens = new Set([wb.p1]); selAcc = new Set([accKey(wb.p2, wb.p5)]); seeded = true; }
+  if (!cmp) {   // keep one of each outside compare mode
+    if (selSens.size > 1) selSens = new Set([[...selSens][0]]);
+    if (selAcc.size > 1) selAcc = new Set([[...selAcc][0]]);
+  }
+  const sc = document.getElementById('sensChips'); sc.textContent = '';
+  for (const p1 of sensOptions()) sc.append(chip(sensLabel(p1), selSens.has(p1), wb && wb.p1 === p1, !ok, () => toggleSel(selSens, p1)));
+  const ac = document.getElementById('accChips'); ac.textContent = '';
+  for (const a of accOptions()) ac.append(chip(a.name, selAcc.has(a.key), wb && accKey(wb.p2, wb.p5) === a.key, !ok, () => toggleSel(selAcc, a.key)));
+  document.getElementById('compare').disabled = !ok;
+  const st = document.getElementById('wbstat');
+  if (!wbLive()) st.innerHTML = '<span class="warn">Workbench tab not found.</span> To change settings from here, open the workbench (<code>scripts/g7.sh ui</code>) and connect Serial/CDC. You can still run the test with the current settings.';
+  else if (!wb.serial) st.innerHTML = '<span class="warn">Workbench found, but Serial/CDC is not connected there.</span> Connect it (port G7PRO…) to change settings from here.';
+  else if (wb.mode !== 'MOUSE') st.innerHTML = `<span class="warn">Gyro mode is ${wb.mode}.</span> Set it to MOUSE in the workbench.`;
+  else st.innerHTML = `<span class="ok">Workbench connected.</span> Now: ${sensLabel(wb.p1)}, acceleration ${accLabel(wb.p2, wb.p5)}. ` +
+    'Changes are tried live on the controller, not saved, until you press Save.';
+  const plan = makePlan();
+  const q = plan.length > 1 ? CSEQ : SEQ;
+  document.getElementById('seqdesc').textContent = plan.length > 1
+    ? `${plan.length} rounds (one per setting), about ${Math.round(plan.length * seqSecs(q) / 60 * 10) / 10} min: ${seqText(q)} each.`
+    : `${q.length} parts, about ${seqSecs(q)} s: ${seqText(q)}`;
+}
+function makePlan() {
+  const cmp = document.getElementById('compare').checked;
+  if (!wbReady()) return [{ set: null, seq: SEQ }];
+  const accs = accOptions().filter(a => selAcc.has(a.key));
+  const rounds = [];
+  for (const p1 of sensOptions().filter(p => selSens.has(p)))
+    for (const a of accs) rounds.push({ set: { p1, p2: a.p2, p5: a.p5 }, seq: cmp ? CSEQ : SEQ });
+  return rounds.length ? rounds : [{ set: null, seq: SEQ }];
+}
+const setLabel = st => st ? `${sensLabel(st.p1)}, accel ${accLabel(st.p2, st.p5)}` : 'current setting';
+document.getElementById('compare').onchange = renderSettings;
+setTimeout(() => { poll(); renderSettings(); }, 0);
+
+function fit() { cv.width = innerWidth * devicePixelRatio; cv.height = innerHeight * devicePixelRatio; }
+addEventListener('resize', fit); fit();
+
+/* target position (deg) at time t (s) within a segment */
+function rng(seed) { let s = seed >>> 0; return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296); }
+function makeTarget(sg, idx) {
+  const A = sg.amp, v = Math.max(sg.speed, 1), w = v / A;      // peak speed = v
+  const R = rng(1234 + idx);
+  switch (sg.pat) {
+    case 'h': return t => [A * Math.sin(w * t), 0];
+    case 'v': return t => [0, A * Math.sin(w * t)];
+    case 'hs': case 'vs': {                                       // triangle: constant |speed|
+      const P = 4 * A / v;
+      const tri = t => { const p = ((t / P) % 1 + 1) % 1; return A * (p < .5 ? 4 * p - 1 : 3 - 4 * p); };
+      return sg.pat === 'hs' ? t => [tri(t + P / 4), 0] : t => [0, tri(t + P / 4)];
+    }
+    case 'c': return t => [A * Math.sin(w * t), -A * Math.cos(w * t) + A];
+    case 'e': return t => [A * Math.sin(w * t / 1.6), A / 2 * Math.sin(2 * w * t / 1.6)];
+    case 'r': { const k = [0.37, 0.61, 0.89].map((f, i) => [f * w, R() * 6.28, R() * 6.28]);
+      return t => k.reduce((a, [f, px, py]) => [a[0] + A / 2 * Math.sin(f * t + px), a[1] + A / 3 * Math.sin(f * 1.3 * t + py)], [0, 0]); }
+    case 'f': { const pts = [[0, 0]]; for (let i = 0; i < 200; i++) pts.push([(R() * 2 - 1) * A, (R() * 2 - 1) * A * 0.6]);
+      return t => pts[Math.floor(t / 1.2) % pts.length]; }
+    default: return () => [0, 0];
+  }
+}
+
+/* state */
+let running = false, locked = false, raw = false;
+let aim = [0, 0];                 // deg
+let seg = -1, segT0 = 0, tgt = null, rows = [], results = [], countsX = 0, countsY = 0, events = 0;
+let offset = [0, 0];              // target origin offset so each part starts at the aim
+let ready = null;                 // ready check: {t0, inSince, pos, busy, note}
+let plan = [], round = -1, SEQR = SEQ, startSet = null;   // rounds; this round's parts
+
+document.addEventListener('mousemove', e => {
+  if (!locked) return;
+  aim[0] += e.movementX / CPD; aim[1] += e.movementY / CPD;
+  countsX += e.movementX; countsY += e.movementY; events++;
+});
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === cv;
+  if (!locked && running) finish(ready ? 'stopped before the test (Esc)' : 'stopped (Esc)');
+});
+
+document.getElementById('start').onclick = async () => {
+  try { await cv.requestPointerLock({ unadjustedMovement: true }); raw = true; }
+  catch (e) { try { await cv.requestPointerLock(); raw = false; } catch (e2) { alert('Pointer lock refused: ' + e2); return; } }
+  plan = makePlan(); round = -1;
+  // compare: random order, so getting warmed up (or tired) does not favour one setting
+  for (let i = plan.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [plan[i], plan[j]] = [plan[j], plan[i]]; }
+  startSet = wbReady() ? { p1: wb.p1, p2: wb.p2, p5: wb.p5 } : null;
+  panel.hidden = true; running = true; seg = -1; results = []; rows = []; aim = [0, 0];
+  events = 0;
+  nextRound(performance.now());
+  requestAnimationFrame(frame);
+};
+
+const sameSet = (a, b) => a && b && a.p1 === b.p1 && a.p2 === b.p2 && (a.p2 === 0 || a.p5 === b.p5);
+function nextRound(now) {
+  round++;
+  if (round >= plan.length) { finish('done'); return; }
+  const r = plan[round];
+  SEQR = r.seq; seg = -1;
+  ready = { t0: now, inSince: null, pos: [aim[0] + READY_POS[0], aim[1] + READY_POS[1]], busy: false,
+            note: plan.length > 1 ? `Round ${round + 1}/${plan.length}` : '' };
+  if (r.set && !(wb && sameSet(r.set, wb))) {
+    ready.busy = true;
+    wbAsk({ type: 'set', ...r.set }).then(m => {
+      if (!running) return;
+      if (!m.ok) { finish('stopped: could not change the setting (' + m.err + ')'); return; }
+      if (ready) { ready.busy = false; ready.inSince = null; }
+    });
+  }
+}
+
+function nextSeg(now) {
+  seg++;
+  if (seg >= SEQR.length) { nextRound(now); return; }
+  segT0 = now + COUNTDOWN * 1000;
+  tgt = makeTarget(SEQR[seg], seg);
+  const p0 = tgt(0); offset = [aim[0] - p0[0], aim[1] - p0[1]];
+  rows = [];
+}
+
+function frame(now) {
+  if (!running) return;
+  if (ready) {
+    // ready check: hold the crosshair in the ring for READY_HOLD_MS
+    const inside = Math.hypot(ready.pos[0] - aim[0], ready.pos[1] - aim[1]) <= READY_R;
+    if (!inside || ready.busy) ready.inSince = null;
+    else if (ready.inSince === null) ready.inSince = now;
+    const held = ready.inSince === null ? 0 : now - ready.inSince;
+    drawReady(now, inside, held);
+    if (held >= READY_HOLD_MS) { ready = null; nextSeg(now); }
+    requestAnimationFrame(frame);
+    return;
+  }
+  const sg = SEQR[seg], t = (now - segT0) / 1000;
+  let T = tgt(Math.max(t, 0)); T = [T[0] + offset[0], T[1] + offset[1]];
+  if (t >= 0) rows.push([now, T[0], T[1], aim[0], aim[1], countsX, countsY]);
+  draw(T, sg, t);
+  if (t >= sg.secs) {
+    const a = analyse(sg, rows); a.round = round; a.setting = plan[round].set; results.push(a);
+    nextSeg(now);
+  }
+  requestAnimationFrame(frame);
+}
+
+function drawReady(now, inside, held) {
+  const W = cv.width, H = cv.height, d = devicePixelRatio, s = PPD * d;
+  cx.fillStyle = '#0e1014'; cx.fillRect(0, 0, W, H);
+  const ox = W / 2 - aim[0] * s, oy = H / 2 - aim[1] * s;
+  const px = ox + ready.pos[0] * s, py = oy + ready.pos[1] * s;
+  cx.lineWidth = 3 * d; cx.strokeStyle = inside ? '#22c55e' : '#3b82f6';
+  cx.beginPath(); cx.arc(px, py, READY_R * s, 0, 6.283); cx.stroke();
+  if (held > 0) {   // progress arc
+    cx.lineWidth = 6 * d; cx.strokeStyle = '#22c55e';
+    cx.beginPath(); cx.arc(px, py, READY_R * s + 7 * d, -1.571, -1.571 + 6.283 * Math.min(held / READY_HOLD_MS, 1)); cx.stroke();
+  }
+  // arrow from the crosshair toward the ring when it is off-screen or far
+  cx.strokeStyle = '#e8ecf3'; cx.lineWidth = 2 * d;
+  const c0 = W / 2, c1 = H / 2, r = 10 * d;
+  cx.beginPath(); cx.moveTo(c0 - r, c1); cx.lineTo(c0 - 3 * d, c1); cx.moveTo(c0 + 3 * d, c1); cx.lineTo(c0 + r, c1);
+  cx.moveTo(c0, c1 - r); cx.lineTo(c0, c1 - 3 * d); cx.moveTo(c0, c1 + 3 * d); cx.lineTo(c0, c1 + r); cx.stroke();
+  const dx = px - c0, dy = py - c1, dist = Math.hypot(dx, dy);
+  if (dist > READY_R * s + 30 * d) {
+    const ux = dx / dist, uy = dy / dist, a0 = 24 * d, a1 = Math.min(dist - READY_R * s - 10 * d, 120 * d);
+    cx.strokeStyle = '#6b7280'; cx.beginPath(); cx.moveTo(c0 + ux * a0, c1 + uy * a0); cx.lineTo(c0 + ux * a1, c1 + uy * a1); cx.stroke();
+  }
+  cx.fillStyle = '#e8ecf3'; cx.textAlign = 'center'; cx.font = `${20 * d}px -apple-system, sans-serif`;
+  const st = plan[round] && plan[round].set;
+  if (ready.note || st) {
+    cx.fillStyle = '#9aa3b2'; cx.font = `${16 * d}px -apple-system, sans-serif`;
+    cx.fillText([ready.note, st ? setLabel(st) : ''].filter(Boolean).join(' · '), W / 2, H - 40 * d);
+    cx.fillStyle = '#e8ecf3'; cx.font = `${20 * d}px -apple-system, sans-serif`;
+  }
+  cx.fillText(ready.busy ? 'Switching setting on the controller…' : 'Aim into the ring and hold it there for 2 seconds', W / 2, 40 * d);
+  if (events === 0 && now - ready.t0 > 5000) {
+    cx.fillStyle = '#eab308'; cx.font = `${16 * d}px -apple-system, sans-serif`;
+    cx.fillText('No movement received yet: is gyro aim on and the controller connected?', W / 2, 70 * d);
+  }
+  hud.innerHTML = `${raw ? 'raw counts' : 'OS-accelerated (raw refused)'} · movement events ${events} · Esc stops`;
+}
+
+function draw(T, sg, t) {
+  const W = cv.width, H = cv.height, d = devicePixelRatio, s = PPD * d;
+  cx.fillStyle = '#0e1014'; cx.fillRect(0, 0, W, H);
+  // view follows the aim so the test never runs off-screen
+  const ox = W / 2 - aim[0] * s, oy = H / 2 - aim[1] * s;
+  cx.strokeStyle = '#1b1f27'; cx.lineWidth = d;
+  const g = 5 * s, gx = ((ox % g) + g) % g, gy = ((oy % g) + g) % g;
+  for (let x = gx; x < W; x += g) { cx.beginPath(); cx.moveTo(x, 0); cx.lineTo(x, H); cx.stroke(); }
+  for (let y = gy; y < H; y += g) { cx.beginPath(); cx.moveTo(0, y); cx.lineTo(W, y); cx.stroke(); }
+  const px = ox + T[0] * s, py = oy + T[1] * s;
+  const err = Math.hypot(T[0] - aim[0], T[1] - aim[1]);
+  cx.strokeStyle = t < 0 ? '#6b7280' : err < 1 ? '#22c55e' : err < 3 ? '#eab308' : '#ef4444';
+  cx.lineWidth = 3 * d; cx.beginPath(); cx.arc(px, py, 1 * s, 0, 6.283); cx.stroke();
+  cx.fillStyle = cx.strokeStyle; cx.beginPath(); cx.arc(px, py, 2.5 * d, 0, 6.283); cx.fill();
+  // crosshair at screen center
+  cx.strokeStyle = '#e8ecf3'; cx.lineWidth = 2 * d;
+  const c0 = W / 2, c1 = H / 2, r = 10 * d;
+  cx.beginPath(); cx.moveTo(c0 - r, c1); cx.lineTo(c0 - 3 * d, c1); cx.moveTo(c0 + 3 * d, c1); cx.lineTo(c0 + r, c1);
+  cx.moveTo(c0, c1 - r); cx.lineTo(c0, c1 - 3 * d); cx.moveTo(c0, c1 + 3 * d); cx.lineTo(c0, c1 + r); cx.stroke();
+  // labels
+  cx.fillStyle = '#e8ecf3'; cx.font = `${20 * d}px -apple-system, sans-serif`; cx.textAlign = 'center';
+  const label = (plan.length > 1 ? `round ${round + 1}/${plan.length} · ` : '') +
+    `${seg + 1}/${SEQR.length}  ${NAMES[sg.pat] || sg.pat}${sg.speed ? `  ${sg.speed}°/s` : ''}`;
+  cx.fillText(label, W / 2, 40 * d);
+  if (t < 0) { cx.font = `${64 * d}px -apple-system, sans-serif`; cx.fillText(String(Math.ceil(-t)), W / 2, H / 2 - 60 * d); }
+  hud.innerHTML = `error <b>${err.toFixed(1)}°</b> · ${raw ? 'raw counts' : 'OS-accelerated (raw refused)'} · Esc stops`;
+}
+
+/* ---- analysis (per part) ---------------------------------------------- */
+function analyse(sg, R) {
+  const out = { pat: sg.pat, speed: sg.speed, secs: sg.secs, amp: sg.amp, n: R.length };
+  if (R.length < 20) return out;
+  const skip = R.findIndex(r => r[0] - R[0][0] > 1000);          // first second: catching up
+  const S = R.slice(Math.max(skip, 0));
+  const ex = S.map(r => r[3] - r[1]), ey = S.map(r => r[4] - r[2]);
+  const rms = a => Math.sqrt(a.reduce((s, v) => s + v * v, 0) / a.length);
+  out.rmsX = rms(ex); out.rmsY = rms(ey); out.rms = Math.sqrt(out.rmsX ** 2 + out.rmsY ** 2);
+  // velocities on a 1 kHz grid (interpolated), smoothed 40 ms
+  const t0 = S[0][0], t1 = S[S.length - 1][0], N = Math.floor(t1 - t0);
+  const lerp = (k) => { const out = new Float64Array(N); let j = 0;
+    for (let i = 0; i < N; i++) { const t = t0 + i; while (j < S.length - 2 && S[j + 1][0] < t) j++;
+      const a = S[j], b = S[j + 1], f = b[0] > a[0] ? (t - a[0]) / (b[0] - a[0]) : 0; out[i] = a[k] + (b[k] - a[k]) * f; }
+    return out; };
+  const vel = (p) => { const v = new Float64Array(N); for (let i = 20; i < N - 20; i++) v[i] = (p[i + 20] - p[i - 20]) / 0.040; return v; };
+  const TX = vel(lerp(1)), TY = vel(lerp(2)), AX = vel(lerp(3)), AY = vel(lerp(4));
+  // lag: delay of the aim behind the target maximising velocity correlation
+  let best = -1e18, lag = 0;
+  for (let L = 0; L <= 400; L += 5) { let s = 0;
+    for (let i = 20; i < N - 20 - L; i++) s += TX[i] * AX[i + L] + TY[i] * AY[i + L];
+    if (s > best) { best = s; lag = L; } }
+  out.lagMs = lag;
+  // gain = aim speed / target speed at that lag, per axis and by target speed
+  const g = (T, A) => { let n = 0, d = 0; for (let i = 20; i < N - 20 - lag; i++) { n += T[i] * A[i + lag]; d += T[i] * T[i]; } return d > 1 ? n / d : null; };
+  out.gainX = g(TX, AX); out.gainY = g(TY, AY);
+  const bins = [[0, 30], [30, 60], [60, 100], [100, 160], [160, 1e9]], by = [];
+  for (const [lo, hi] of bins) { let n = 0, d = 0, c = 0;
+    for (let i = 20; i < N - 20 - lag; i++) { const sp = Math.hypot(TX[i], TY[i]);
+      if (sp >= lo && sp < hi) { n += TX[i] * AX[i + lag] + TY[i] * AY[i + lag]; d += TX[i] ** 2 + TY[i] ** 2; c++; } }
+    if (c > 150) by.push({ lo, hi: hi > 1e8 ? null : hi, gain: n / d, ms: c }); }
+  out.gainBySpeed = by;
+  // jitter: aim speed noise not explained by the target (RMS of residual velocity), deg/s
+  let jr = 0, jc = 0; for (let i = 20; i < N - 20 - lag; i++) { jr += (AX[i + lag] - TX[i]) ** 2 + (AY[i + lag] - TY[i]) ** 2; jc++; }
+  out.jitterDps = jc ? Math.sqrt(jr / jc) : null;
+  // drift on hold: aim travel over the part
+  if (sg.pat === 'hold') out.driftDeg = Math.hypot(S[S.length - 1][3] - S[0][3], S[S.length - 1][4] - S[0][4]);
+  // flicks: overshoot past each jump and time to settle within 1 deg
+  if (sg.pat === 'f') {
+    const shots = []; let k0 = 0;
+    for (let k = 1; k < R.length; k++) if (R[k][1] !== R[k - 1][1] || R[k][2] !== R[k - 1][2] || k === R.length - 1) {
+      const seg2 = R.slice(k0, k), a = seg2[0]; if (k0 > 0 && seg2.length > 10) {
+        const jx = a[1] - R[k0 - 1][3], jy = a[2] - R[k0 - 1][4], J = Math.hypot(jx, jy);
+        if (J > 3) { let over = 0, settle = null;
+          for (const r of seg2) { const along = ((r[3] - R[k0 - 1][3]) * jx + (r[4] - R[k0 - 1][4]) * jy) / J;
+            over = Math.max(over, along - J);
+            if (settle === null && Math.hypot(r[3] - r[1], r[4] - r[2]) < 1) settle = r[0] - a[0]; }
+          shots.push({ jump: J, overshootPct: 100 * over / J, settleMs: settle }); } }
+      k0 = k; }
+    out.flicks = shots;
+    const m = a => a.length ? a.reduce((s, v) => s + v, 0) / a.length : null;
+    out.overshootPct = m(shots.map(s => s.overshootPct));
+    out.settleMs = m(shots.filter(s => s.settleMs !== null).map(s => s.settleMs));
+    out.settledPct = shots.length ? 100 * shots.filter(s => s.settleMs !== null).length / shots.length : null;
+  }
+  out.samples = S.filter((_, i) => i % 2 === 0).map(r => r.map((v, j) => j ? +v.toFixed(3) : Math.round(v)));
+  return out;
+}
+
+function finish(why) {
+  running = false; ready = null;
+  if (document.pointerLockElement) document.exitPointerLock();
+  const f = v => v == null ? '–' : v.toFixed(2);
+  const partName = r => `${NAMES[r.pat] || r.pat}${r.speed ? ' ' + r.speed + '°/s' : ''}`;
+  let h = `<h1>Results (${why})</h1>`;
+  const rounds = [...new Set(results.map(r => r.round))];
+  if (plan.length > 1 && rounds.length) {
+    // side by side: one line per setting, averaged over its parts
+    const mean = xs => { const v = xs.filter(x => x != null && isFinite(x)); return v.length ? v.reduce((p, q) => p + q, 0) / v.length : null; };
+    h += '<p>Lower error, lag and jitter are better. Gain near 1.00 means the cursor kept pace with the target.</p>' +
+      '<table><tr><th>setting</th><th>error °</th><th>lag ms</th><th>gain</th><th>jitter °/s</th><th>flick overshoot</th><th></th></tr>';
+    for (const ri of rounds) {
+      const R = results.filter(r => r.round === ri), st = plan[ri].set;
+      const fl = R.find(r => r.pat === 'f');
+      const lag = mean(R.filter(r => r.pat !== 'f').map(r => r.lagMs));
+      h += `<tr><td>${setLabel(st)}</td><td>${f(mean(R.filter(r => r.pat !== 'f').map(r => r.rms)))}</td>` +
+        `<td>${lag == null ? '–' : lag.toFixed(0)}</td><td>${f(mean(R.flatMap(r => [r.gainX, r.gainY])))}</td>` +
+        `<td>${f(mean(R.map(r => r.jitterDps)))}</td><td>${fl && fl.overshootPct != null ? fl.overshootPct.toFixed(0) + ' %' : '–'}</td>` +
+        `<td>${st ? `<button class="small" data-use="${ri}">Use this</button>` : ''}</td></tr>`;
+    }
+    h += '</table><details><summary class="muted">Every part</summary>';
+  }
+  h += `<table><tr>${plan.length > 1 ? '<th>setting</th>' : ''}<th>part</th><th>error °</th><th>lag ms</th><th>gain X</th><th>gain Y</th><th>jitter °/s</th></tr>`;
+  for (const r of results) h += `<tr>${plan.length > 1 ? `<td>${setLabel(plan[r.round].set)}</td>` : ''}<td>${partName(r)}</td><td>${f(r.rms)}</td><td>${r.lagMs ?? '–'}</td><td>${f(r.gainX)}</td><td>${f(r.gainY)}</td><td>${f(r.jitterDps)}</td></tr>`;
+  h += '</table>' + (plan.length > 1 && rounds.length ? '</details>' : '');
+  if (plan.length === 1) {
+    const fl = results.find(r => r.pat === 'f'); if (fl && fl.overshootPct != null)
+      h += `<p>Flicks: overshoot ${fl.overshootPct.toFixed(0)} % on average, settled within 1° in ${fl.settleMs ? fl.settleMs.toFixed(0) : '–'} ms (${fl.settledPct.toFixed(0)} % of jumps).</p>`;
+    const ho = results.find(r => r.pat === 'hold'); if (ho && ho.driftDeg != null) h += `<p>Holding still: drift ${ho.driftDeg.toFixed(2)}°.</p>`;
+  }
+  h += `<p class="muted" id="setstat"></p><p class="muted" id="saved">Saving…</p>` +
+    `<button onclick="location.reload()">Run again</button> <button class="small" id="savecfg" hidden>Save this setting to the controller</button>`;
+  const res = document.getElementById('result'); res.innerHTML = h; res.hidden = false;
+  document.getElementById('intro').hidden = true; panel.hidden = false;
+
+  const setstat = document.getElementById('setstat'), saveBtn = document.getElementById('savecfg');
+  const showNow = () => { if (wb) setstat.textContent = `Controller now: ${setLabel(wb)} (live, not saved).`; };
+  const apply = (st, msg) => wbAsk({ type: 'set', ...st }).then(m => {
+    setstat.textContent = m.ok ? msg : 'Could not change the setting: ' + m.err;
+    if (m.ok) { showNow(); saveBtn.hidden = false; }
+  });
+  // a compare run puts the setting from before the test back until one is picked
+  if (plan.length > 1 && startSet && wb && !sameSet(startSet, wb)) apply(startSet, 'Put back the setting from before the test.');
+  else if (plan.some(r => r.set) && wb && !sameSet(startSet, wb)) { showNow(); saveBtn.hidden = false; }
+  res.querySelectorAll('button[data-use]').forEach(b => b.onclick = () => apply(plan[+b.dataset.use].set, 'Switched.'));
+  saveBtn.onclick = () => { setstat.textContent = 'Saving to the controller…';
+    wbAsk({ type: 'save' }, 30000).then(m => { setstat.textContent = m.ok ? `Saved: ${setLabel(wb)}.` : 'Save failed: ' + m.err; if (m.ok) saveBtn.hidden = true; }); };
+
+  const body = JSON.stringify({ when: new Date().toISOString(), timeOrigin: performance.timeOrigin, why, raw,
+    cpd: CPD, ppd: PPD, seq: SEQ, plan, startSet, ua: navigator.userAgent, results });
+  fetch('/track-result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
+    .then(r => r.text()).then(t => { document.getElementById('saved').textContent = 'Saved: ' + t; })
+    .catch(e => { document.getElementById('saved').textContent = 'Not saved (' + e + ')'; });
+}
+</script>
+</body>
+</html>
