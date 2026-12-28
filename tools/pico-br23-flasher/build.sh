@@ -8,7 +8,7 @@ HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 PICO_SDK_PATH=${PICO_SDK_PATH:-"$ROOT/toolchains/arduino15/packages/rp2040/hardware/rp2040/6.5.0/pico-sdk"}
 GCC_DIR=${GCC_DIR:-"$ROOT/toolchains/arduino15/packages/rp2040/tools/pqt-gcc/5.0.0-9576866"}
-G7P_PIO_USB_SRC=${G7P_PIO_USB_SRC:-"$ROOT/toolchains/arduino15/user/libraries/Pico-PIO-USB"}
+G7P_PIO_USB_SRC=${G7P_PIO_USB_SRC:-"$ROOT/tools/pico-br23-flasher/lib/Pico-PIO-USB"}
 
 CMAKE=${CMAKE:-/opt/homebrew/bin/cmake}
 NINJA=${NINJA:-/opt/homebrew/bin/ninja}

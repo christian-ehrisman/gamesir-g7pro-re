@@ -21,10 +21,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import re
+import shutil
 import struct
 import sys
+import threading
 import time
 import zlib
+from collections import deque
 from pathlib import Path
 from typing import Optional
 
@@ -71,6 +76,11 @@ LOADER_SHA256 = "7384429e33ee1f340fbffe46aa928a0099c163e1374a40f6f9f27468a6f16dd
 PICO_USB_VID = 0x2E8A
 PICO_USB_PID = 0x000A
 
+UF2_BLOCK_SIZE = 512
+UF2_MAGIC_START0 = 0x0A324655
+UF2_MAGIC_START1 = 0x9E5D5157
+UF2_MAGIC_END = 0x0AB16F30
+
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_BACKUP = (
@@ -79,6 +89,8 @@ DEFAULT_BACKUP = (
 DEFAULT_LOADER = (
     REPO_ROOT / "third_party" / "jl-uboot-tool" / "data" / "loaderblobs" / "usb" / "br23loader.bin"
 )
+DEFAULT_UF2 = PROJECT_DIR / "build" / "g7p_br23_flasher.uf2"
+DEFAULT_BOOTSEL_MOUNT = Path("/Volumes/RPI-RP2")
 
 
 class ToolError(RuntimeError):
@@ -171,6 +183,37 @@ def load_and_validate_image(path: Path) -> bytes:
         raise ToolError(f"cannot read image {path}: {exc}") from exc
     validate_image(data)
     return data
+
+
+def validate_uf2(data: bytes) -> None:
+    if not data:
+        raise ToolError("UF2 file is empty")
+    if len(data) % UF2_BLOCK_SIZE != 0:
+        raise ToolError(
+            f"UF2 size {len(data)} is not a multiple of {UF2_BLOCK_SIZE} bytes"
+        )
+    for off in range(0, len(data), UF2_BLOCK_SIZE):
+        m0, m1 = struct.unpack_from("<II", data, off)
+        mend = struct.unpack_from("<I", data, off + UF2_BLOCK_SIZE - 4)[0]
+        if m0 != UF2_MAGIC_START0 or m1 != UF2_MAGIC_START1 or mend != UF2_MAGIC_END:
+            raise ToolError(
+                f"invalid UF2 magic at block {off // UF2_BLOCK_SIZE} (offset 0x{off:X})"
+            )
+
+
+def load_and_validate_uf2(path: Path) -> bytes:
+    path = Path(path)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ToolError(f"cannot read UF2 {path}: {exc}") from exc
+    validate_uf2(data)
+    return data
+
+
+def is_bootsel_mount(mount: Path) -> bool:
+    mount = Path(mount)
+    return mount.is_dir() and (mount / "INFO_UF2.TXT").is_file()
 
 
 def pad_to_sector(data: bytes, sector_size: int = PICO_STORAGE_SECTOR_SIZE) -> bytes:
@@ -296,6 +339,65 @@ def _parse_kv(line: str, prefix: str = "OK") -> dict[str, str]:
     return out
 
 
+def parse_info_ok(line: str) -> dict:
+    """Parse ``OK key=4317 type=3 id=CD7114`` from the core-1 info command."""
+    kv = _parse_kv(line, "OK")
+    missing = [key for key in ("key", "type", "id") if key not in kv]
+    if missing:
+        raise ToolError(f"info reply missing fields {missing}: {line!r}")
+    return {
+        "key": int(kv["key"], 16),
+        "type": int(kv["type"], 10),
+        "id": int(kv["id"], 16),
+        "raw": line.strip(),
+    }
+
+
+def validate_info(info: dict) -> None:
+    if (
+        info["key"] != G7P_BR23_CHIP_KEY
+        or info["type"] != G7P_BR23_DEV_TYPE
+        or info["id"] != G7P_BR23_FLASH_ID
+    ):
+        raise ToolError(
+            "unexpected BR23 identity: "
+            f"chip key {info['key']:04X} (expected {G7P_BR23_CHIP_KEY:04X}), "
+            f"type {info['type']} (expected {G7P_BR23_DEV_TYPE}), "
+            f"flash id {info['id']:06X} (expected {G7P_BR23_FLASH_ID:06X})"
+        )
+
+
+def choose_console_port(
+    candidates: list[str],
+    data_port: Optional[str],
+    preferred: Optional[str] = None,
+) -> Optional[str]:
+    """Pick the sibling CDC0 console port, never the data port."""
+    if preferred and preferred != data_port:
+        if not candidates or preferred in candidates:
+            return preferred
+    others = [port for port in candidates if port != data_port]
+    if others:
+        # CDC0 is normally the lower-numbered usbmodem interface.
+        return sorted(others)[0]
+    if preferred and preferred != data_port:
+        return preferred
+    return None
+
+
+_DLOG_RE = re.compile(r"^\[\s*\d+\s+us\]")
+
+
+def console_line_is_important(line: str) -> bool:
+    """True for firmware dlog lines and errors; filters TinyUSB chatter."""
+    if _DLOG_RE.match(line):
+        return True
+    upper = line.upper()
+    if any(token in upper for token in ("FAILED", "ERROR", "STALL", "TIMEOUT")):
+        return True
+    return line.startswith(("G7 Pro", "Pico USB", "CORE1", "AUTO FLASH", "STORE"))
+
+
 def parse_status(line: str) -> dict:
     """Parse the core-0 ``status`` response line."""
     kv = _parse_kv(line, "OK")
@@ -335,6 +437,84 @@ def parse_status(line: str) -> dict:
         "current": int(kv["current"], 16),
         "raw": line.strip(),
     }
+
+
+def uboot_is_ready(st: dict) -> bool:
+    """True once core 1 mounted the BR23 UBOOT and INQUIRY identified it."""
+    return st.get("uboot") == 1 and st.get("mounted") == 1
+
+
+def wait_for_uboot(
+    link,
+    *,
+    timeout: float,
+    interval: float = 0.25,
+    poll_timeout: float = 5.0,
+    log_status=None,
+) -> dict:
+    """Poll status until BR23 UBOOT is mounted and ready (or timeout)."""
+    deadline = time.monotonic() + timeout
+    last_key = None
+    while True:
+        try:
+            raw = link.command("status", timeout=poll_timeout)
+        except TimeoutError as exc:
+            raise ToolError(f"timed out waiting for Pico status: {exc}") from exc
+        st = parse_status(raw)
+        key = (st["uboot"], st["mounted"], st["phase"], st["state"])
+        if key != last_key:
+            if log_status is not None:
+                log_status(st)
+            last_key = key
+        if st["phase"] in ACTIVE_PHASES:
+            raise ToolError(
+                f"Pico is already auto-flashing (phase={st['phase']}); wait for it to finish"
+            )
+        if uboot_is_ready(st):
+            return st
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError(
+                f"timed out after {timeout:.0f}s waiting for BR23 UBOOT "
+                f"(uboot={st['uboot']} mounted={st['mounted']}); if the controller "
+                "is attached, power-cycle it while the Pico waits in forced USB_KEY mode"
+            )
+        time.sleep(min(interval, remaining))
+
+
+def query_info(
+    link,
+    *,
+    timeout: float,
+    interval: float = 0.25,
+    poll_timeout: float = 5.0,
+    log_status=None,
+) -> str:
+    """Send info, waiting/retrying across a transient ERR no-uboot."""
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError("timed out waiting for info reply")
+        try:
+            reply = link.command("info", timeout=remaining)
+        except TimeoutError as exc:
+            raise ToolError("timed out waiting for info reply") from exc
+        text = reply.strip()
+        if text.startswith("OK"):
+            return reply
+        if "no-uboot" not in text:
+            raise ToolError(f"info failed: {reply!r}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError(f"info failed: {reply!r}")
+        wait_for_uboot(
+            link,
+            timeout=remaining,
+            interval=interval,
+            poll_timeout=poll_timeout,
+            log_status=log_status,
+        )
 
 
 def parse_commit_ok(line: str) -> tuple[int, int]:
@@ -502,7 +682,11 @@ def _format_ports(ports: list) -> str:
     return "\n".join(lines)
 
 
-def discover_link(port: Optional[str] = None, timeout: float = 1.0) -> Link:
+def discover_link(
+    port: Optional[str] = None,
+    timeout: float = 1.0,
+    prefer: Optional[str] = None,
+) -> Link:
     if port:
         link = Link.open(port)
         if link.ping(timeout=timeout):
@@ -518,6 +702,8 @@ def discover_link(port: Optional[str] = None, timeout: float = 1.0) -> Link:
             "no Pico USB CDC ports found. Attach the Pico data USB port and check:\n"
             + _format_ports(all_ports)
         )
+    if prefer and prefer in candidates:
+        candidates = [prefer] + [dev for dev in candidates if dev != prefer]
 
     for dev in candidates:
         link = None
@@ -547,6 +733,145 @@ def wait_for_link(port: Optional[str], timeout: float) -> Link:
             last_error = exc
             time.sleep(0.5)
     raise ToolError(f"timed out waiting for Pico data port to reconnect: {last_error}")
+
+
+class ConsoleTap:
+    """Background tee of the Pico CDC0 log console."""
+
+    def __init__(
+        self,
+        data_port: Optional[str],
+        *,
+        port: Optional[str] = None,
+        log_path: Optional[Path] = None,
+        quiet: bool = False,
+    ) -> None:
+        self.data_port = data_port
+        self.preferred = port
+        self.log_path = Path(log_path) if log_path else None
+        self.quiet = quiet
+        self.port: Optional[str] = port
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self._log_file = None
+        self._lines: deque[str] = deque(maxlen=200)
+
+    def _resolve_port(self) -> Optional[str]:
+        candidates: list[str] = []
+        try:
+            candidates, _ = _candidate_ports()
+        except ToolError:
+            pass
+        return choose_console_port(candidates, self.data_port, self.preferred)
+
+    def start(self) -> None:
+        if self.log_path:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._log_file = self.log_path.open("w", encoding="utf-8")
+        self.port = self.port or self._resolve_port()
+        self._thread = threading.Thread(
+            target=self._run, name="g7p-console", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
+        with self._log_lock:
+            if self._log_file is not None:
+                self._log_file.close()
+                self._log_file = None
+
+    def tail(self, n: int = 20) -> list[str]:
+        with self._lock:
+            return list(self._lines)[-n:]
+
+    def _emit(self, line: str) -> None:
+        line = line.rstrip("\r\n")
+        if not line:
+            return
+        with self._lock:
+            self._lines.append(line)
+        with self._log_lock:
+            if self._log_file is not None:
+                self._log_file.write(line + "\n")
+                self._log_file.flush()
+        if not self.quiet and console_line_is_important(line):
+            print(f"[console] {line}", flush=True)
+
+    def _run(self) -> None:
+        try:
+            serial, _ = _import_serial()
+        except ToolError:
+            return
+        while not self._stop.is_set():
+            port = self._resolve_port()
+            if not port:
+                self._stop.wait(0.2)
+                continue
+            self.port = port
+            ser = None
+            try:
+                ser = serial.Serial()
+                ser.port = port
+                ser.baudrate = 115200
+                ser.timeout = 0.1
+                ser.write_timeout = 1.0
+                ser.dtr = True
+                ser.rts = False
+                ser.open()
+                if not self.quiet:
+                    print(f"[console] connected to {port}", flush=True)
+                rx = bytearray()
+                while not self._stop.is_set():
+                    try:
+                        chunk = ser.read(256)
+                    except Exception:
+                        break
+                    if not chunk:
+                        if not Path(port).exists():
+                            break
+                        continue
+                    rx.extend(chunk)
+                    while True:
+                        idx = rx.find(b"\n")
+                        if idx < 0:
+                            break
+                        raw = bytes(rx[:idx])
+                        del rx[: idx + 1]
+                        self._emit(raw.decode("utf-8", errors="replace"))
+            except Exception:
+                pass
+            finally:
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+            self._stop.wait(0.15)
+
+
+def start_console(
+    args: argparse.Namespace, data_port: Optional[str]
+) -> Optional[ConsoleTap]:
+    if getattr(args, "no_console", False):
+        return None
+    console = ConsoleTap(
+        data_port,
+        port=getattr(args, "console_port", None),
+        log_path=Path(args.console_log) if getattr(args, "console_log", None) else None,
+    )
+    console.start()
+    if console.port:
+        suffix = f" -> {args.console_log}" if getattr(args, "console_log", None) else ""
+        print(f"Console tap: {console.port}{suffix}")
+    else:
+        print("Console tap: waiting for Pico console port")
+    return console
 
 
 # ---------------------------------------------------------------------------
@@ -649,10 +974,12 @@ def poll_progress(
     interval: float,
     link: Optional[Link],
     wait_reconnect: bool,
+    console: Optional[ConsoleTap] = None,
 ) -> dict:
     start = time.monotonic()
     deadline = start + timeout
     dev_link = link
+    last_port = link.port if link is not None else None
     last_key = None
     print(
         "Waiting for auto-flash progress. If the controller is attached, "
@@ -663,10 +990,15 @@ def poll_progress(
         while time.monotonic() < deadline:
             if dev_link is None:
                 try:
-                    dev_link = discover_link(port, timeout=0.8)
+                    dev_link = discover_link(port, timeout=0.8, prefer=last_port)
                 except (ToolError, LinkError, OSError, TimeoutError):
                     time.sleep(0.5)
                     continue
+                if dev_link.port != last_port:
+                    last_port = dev_link.port
+                    if console is not None:
+                        console.data_port = dev_link.port
+                    print(f"Pico data port reconnected: {dev_link.port}")
             try:
                 raw = dev_link.command("status", timeout=3.0)
             except (LinkError, TimeoutError, OSError):
@@ -769,9 +1101,11 @@ def cmd_flash(args: argparse.Namespace) -> int:
     verify_mutation_backup(args)
 
     link: Optional[Link] = None
+    console: Optional[ConsoleTap] = None
     try:
         link = discover_link(args.port)
         print(f"Pico data port: {link.port}")
+        console = start_console(args, link.port)
         if args.loader:
             loader = load_and_validate_loader(Path(args.loader))
             image = load_and_validate_image(Path(args.image))
@@ -782,7 +1116,12 @@ def cmd_flash(args: argparse.Namespace) -> int:
         else:
             st = parse_status(link.command("status", timeout=5.0))
             print(format_status(st))
-            if st["state"] != "PENDING":
+            if st["state"] == "FAILED":
+                print(
+                    "Staged image header is FAILED; sending sflash to resume it "
+                    "(the Pico resets the header to PENDING before auto-flash)."
+                )
+            elif st["state"] != "PENDING":
                 raise ToolError(
                     "no PENDING staged image; pass --loader and --image to stage first"
                 )
@@ -801,6 +1140,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
                 interval=args.poll_interval,
                 link=None,
                 wait_reconnect=True,
+                console=console,
             )
         else:
             poll_progress(
@@ -809,11 +1149,70 @@ def cmd_flash(args: argparse.Namespace) -> int:
                 interval=args.poll_interval,
                 link=link,
                 wait_reconnect=False,
+                console=console,
             )
         return 0
     finally:
         if link is not None:
             link.close()
+        if console is not None:
+            console.stop()
+
+
+def cmd_info(args: argparse.Namespace) -> int:
+    link = discover_link(args.port)
+    console: Optional[ConsoleTap] = None
+    try:
+        print(f"Pico data port: {link.port}")
+        st = parse_status(link.command("status", timeout=5.0))
+        print(format_status(st))
+        if st["phase"] in ACTIVE_PHASES:
+            raise ToolError(
+                f"Pico is already auto-flashing (phase={st['phase']}); wait for it to finish"
+            )
+        if st["state"] == "PENDING":
+            if not args.force:
+                raise ToolError(
+                    "storage state is PENDING: attaching BR23 UBOOT would trigger auto-flash. "
+                    "Run 'clear' first (the staged loader stays in Pico XIP and is validated "
+                    "against G7P_BR23_LOADER_CRC32) or pass --force."
+                )
+            print("WARNING: --force with PENDING; attaching UBOOT may start auto-flash.")
+        console = start_console(args, link.port)
+        log_status = lambda s: print(format_status(s))
+        if not uboot_is_ready(st):
+            print(
+                f"Waiting up to {args.timeout:.0f}s for BR23 UBOOT mount; if the "
+                "controller is attached, power-cycle it while the Pico waits in "
+                "forced USB_KEY mode"
+            )
+            st = wait_for_uboot(
+                link,
+                timeout=args.timeout,
+                log_status=log_status,
+            )
+        reply = query_info(
+            link,
+            timeout=args.timeout,
+            log_status=log_status,
+        )
+        text = reply.strip()
+        if not text.startswith("OK"):
+            raise ToolError(f"info failed: {reply!r}")
+        info = parse_info_ok(reply)
+        print(
+            f"BR23 chip key={info['key']:04X} type={info['type']} "
+            f"flash_id={info['id']:06X}"
+        )
+        validate_info(info)
+        print("Identity OK: BR23 chip and SPI NOR flash match expected controller.")
+        return 0
+    finally:
+        if console is not None:
+            # Let the CDC0 tee drain the final Pico log lines before closing.
+            time.sleep(0.6)
+            console.stop()
+        link.close()
 
 
 def cmd_clear(args: argparse.Namespace) -> int:
@@ -827,10 +1226,134 @@ def cmd_clear(args: argparse.Namespace) -> int:
 
 def cmd_rekey(args: argparse.Namespace) -> int:
     verify_mutation_backup(args)
+    console: Optional[ConsoleTap] = None
     with discover_link(args.port) as link:
-        reply = link.command("rekey", timeout=3.0)
-        expect_ok(reply, "rekey")
+        if getattr(args, "watch", False):
+            console = start_console(args, link.port)
+        try:
+            reply = link.command("rekey", timeout=3.0)
+            expect_ok(reply, "rekey")
+        except (TimeoutError, LinkError, OSError):
+            pass
         print("Pico rebooting into forced USB_KEY mode.")
+    if console is not None:
+        try:
+            time.sleep(args.timeout)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            console.stop()
+    return 0
+
+
+def trigger_1200_baud_bootsel(console_port: str, open_serial=None) -> None:
+    """Open CDC0 at 1200 baud to trigger usb_device.c's BOOTSEL reset callback."""
+    if open_serial is None:
+        serial, _ = _import_serial()
+        open_serial = serial.Serial
+    ser = None
+    try:
+        ser = open_serial(console_port, baudrate=1200, timeout=0.2)
+        time.sleep(0.15)
+    except Exception:
+        # Immediate USB disconnect while setting line coding is expected.
+        pass
+    finally:
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+
+def resolve_bootsel_console_port(
+    data_port_arg: Optional[str], console_port_arg: Optional[str]
+) -> Optional[str]:
+    if console_port_arg:
+        return console_port_arg
+    candidates, _ = _candidate_ports()
+    if not candidates:
+        return None
+    data_port = data_port_arg
+    if not data_port:
+        for dev in candidates:
+            link = None
+            try:
+                link = Link.open(dev)
+                if link.ping(timeout=0.6):
+                    data_port = dev
+                    break
+            except LinkError:
+                pass
+            finally:
+                if link is not None:
+                    link.close()
+    return choose_console_port(candidates, data_port)
+
+
+def wait_for_bootsel_mount(
+    mount: Path, timeout: float, interval: float = 0.25
+) -> Path:
+    mount = Path(mount)
+    deadline = time.monotonic() + timeout
+    while True:
+        if is_bootsel_mount(mount):
+            return mount
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ToolError(
+                f"timed out after {timeout:.0f}s waiting for BOOTSEL volume {mount}; "
+                "if 'RP2 Boot' (2E8A:0003) is blocked by macOS 'Allow accessories to connect', "
+                "click Allow or hold physical BOOTSEL while replugging the Pico"
+            )
+        time.sleep(min(interval, remaining))
+
+
+def cmd_bootsel(args: argparse.Namespace) -> int:
+    mount = Path(args.mount)
+    uf2_path = Path(args.uf2)
+    uf2_data: Optional[bytes] = None
+    if not args.no_copy:
+        uf2_data = load_and_validate_uf2(uf2_path)
+        print(
+            f"UF2 OK: {uf2_path} ({len(uf2_data)} bytes, sha256={sha256_bytes(uf2_data)})"
+        )
+
+    if is_bootsel_mount(mount):
+        print(f"BOOTSEL volume already mounted at {mount}")
+    else:
+        cport = resolve_bootsel_console_port(args.port, args.console_port)
+        if cport:
+            print(f"Sending 1200-baud BOOTSEL touch on {cport}")
+            trigger_1200_baud_bootsel(cport)
+        else:
+            print(
+                f"No running Pico CDC port found; waiting for BOOTSEL volume at {mount}..."
+            )
+        wait_for_bootsel_mount(mount, timeout=args.timeout)
+        print(f"BOOTSEL volume mounted at {mount}")
+
+    if args.no_copy:
+        return 0
+
+    assert uf2_data is not None
+    dest = mount / uf2_path.name
+    try:
+        shutil.copyfile(uf2_path, dest)
+        if hasattr(os, "sync"):
+            os.sync()
+    except OSError as exc:
+        # RP2040 bootrom often detaches right as the final UF2 block lands.
+        if is_bootsel_mount(mount):
+            raise ToolError(f"copying UF2 to {dest} failed: {exc}") from exc
+    print(f"Copied {uf2_path.name} -> {dest}")
+
+    if args.no_wait:
+        return 0
+
+    time.sleep(0.6)
+    with wait_for_link(args.port, timeout=args.timeout) as link:
+        print(f"PONG on {link.port}")
     return 0
 
 
@@ -857,12 +1380,29 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  g7p.py ping\n"
+            "  g7p.py bootsel --uf2 tools/pico-br23-flasher/build/g7p_br23_flasher.uf2\n"
             "  g7p.py stage --image impl/g7pro-fw/build/g7pro-slot.bin\n"
+            "  g7p.py info --console-log /tmp/g7p-console.log\n"
             "  g7p.py flash --loader <br23loader.bin> --image <g7pro-slot.bin>\n"
-            "  g7p.py flash --timeout 300\n"
+            "  g7p.py flash --timeout 300 --console-log /tmp/g7p-console.log\n"
         ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_console_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--console-port",
+            help="Pico CDC0 console port (default: sibling of the data port)",
+        )
+        p.add_argument(
+            "--no-console",
+            action="store_true",
+            help="do not open/tap the Pico CDC0 log console",
+        )
+        p.add_argument(
+            "--console-log",
+            help="tee full CDC0 console output to this file",
+        )
 
     p = sub.add_parser("ping", parents=[common], help="discover the data port")
     p.set_defaults(func=cmd_ping)
@@ -906,7 +1446,27 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="send sflash and return without polling progress",
     )
+    add_console_args(p)
     p.set_defaults(func=cmd_flash)
+
+    p = sub.add_parser(
+        "info",
+        parents=[common],
+        help="upload loader and query BR23 chip key / flash ID (no controller writes)",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=45.0,
+        help="seconds to wait for loader upload and info reply (default: 45)",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="allow info while storage is PENDING (attaching UBOOT may auto-flash)",
+    )
+    add_console_args(p)
+    p.set_defaults(func=cmd_info)
 
     p = sub.add_parser("clear", parents=[common], help="erase Pico storage header")
     p.set_defaults(func=cmd_clear)
@@ -914,7 +1474,56 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "rekey", parents=[common], help="reboot Pico into forced USB_KEY mode"
     )
+    p.add_argument(
+        "--watch",
+        action="store_true",
+        help="keep CDC0 console open after rekey for --timeout seconds",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="seconds to watch console when --watch is set (default: 30)",
+    )
+    add_console_args(p)
     p.set_defaults(func=cmd_rekey)
+
+    p = sub.add_parser(
+        "bootsel",
+        parents=[common],
+        help="enter Pico BOOTSEL (1200-baud touch on CDC0), copy UF2, wait for PONG",
+    )
+    p.add_argument(
+        "--uf2",
+        default=str(DEFAULT_UF2),
+        help=f"UF2 firmware to copy to RPI-RP2 (default: {DEFAULT_UF2})",
+    )
+    p.add_argument(
+        "--mount",
+        default=str(DEFAULT_BOOTSEL_MOUNT),
+        help=f"BOOTSEL volume mount point (default: {DEFAULT_BOOTSEL_MOUNT})",
+    )
+    p.add_argument(
+        "--console-port",
+        help="Pico CDC0 console port for 1200-baud touch (default: auto-detect)",
+    )
+    p.add_argument(
+        "--no-copy",
+        action="store_true",
+        help="enter BOOTSEL and verify mount without copying a UF2",
+    )
+    p.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="do not wait for PONG after copying the UF2",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=20.0,
+        help="seconds to wait for RPI-RP2 mount and PONG reconnect (default: 20)",
+    )
+    p.set_defaults(func=cmd_bootsel)
 
     return parser
 

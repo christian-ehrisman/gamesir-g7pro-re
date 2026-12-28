@@ -396,7 +396,12 @@ static void do_write_sector(uint32_t addr, uint32_t crc) {
         tx_line("ERR crc %08lX", (unsigned long)got);
         return;
     }
-    if (addr < JL_WRITE_MIN || addr >= JL_WRITE_END || (addr % JL_SECTOR_SIZE)) {
+    uint32_t min, end;
+    if (!jl_write_range(&min, &end)) {
+        tx_line("ERR target");
+        return;
+    }
+    if (addr < min || addr >= end || (addr % JL_SECTOR_SIZE)) {
         tx_line("ERR range");
         return;
     }

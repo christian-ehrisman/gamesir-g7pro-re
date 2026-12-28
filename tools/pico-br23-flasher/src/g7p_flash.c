@@ -41,7 +41,10 @@ static void flash_fail(uint16_t code, const char *why) {
     __dmb();
     g7p_flash_result = 2;
     __dmb();
-    core1_finished = true;
+    /* Do not set core1_finished: core 1 keeps servicing the PIO host and the
+     * protocol so info/sflash can reuse the still-mounted UBOOT or loader.
+     * g7p_auto_flash_poll() will not restart because auto_flash_started is
+     * already true. */
     dlog("AUTO FLASH: FAILED (%u) %s", (unsigned)code, why);
 }
 
@@ -65,6 +68,11 @@ static bool verify_header(const G7pStorageHeader *hdr) {
     if (hdr->state != G7P_STATE_PENDING) return false;
     if (hdr->app_addr != G7P_APP_FLASH_ADDR) return false;
     if (hdr->loader_len != G7P_BR23_LOADER_LEN) return false;
+    if (hdr->loader_crc != G7P_BR23_LOADER_CRC32) {
+        dlog("AUTO FLASH: stored loader CRC %08lX != expected %08lX",
+             (unsigned long)hdr->loader_crc, (unsigned long)G7P_BR23_LOADER_CRC32);
+        return false;
+    }
     if (hdr->image_len == 0 || hdr->image_len > G7P_APP_MAX_LEN) return false;
 
     const uint8_t *loader = (const uint8_t *)(XIP_BASE + PICO_STORAGE_LOADER_OFF);
@@ -201,6 +209,11 @@ void g7p_flash_apply_result(void) {
     if (g7p_storage_set_state(state)) {
         __dmb();
         g7p_flash_result = 0;
+        __dmb();
+        /* The sequence has ended and its result is persisted; allow storage
+         * commands again (sflash can retry a FAILED image, or the user can
+         * clear/restage a DONE one without rebooting the Pico). */
+        flash_locked = false;
         dlog("STORE: header marked %s", g7p_storage_state_name(state));
     }
 }

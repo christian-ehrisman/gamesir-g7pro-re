@@ -14,6 +14,7 @@
 #include "hardware/gpio.h"
 #include "hardware/watchdog.h"
 #include "pio_usb.h"
+#include "pio_usb_ll.h"
 #include "tusb.h"
 #include "class/msc/msc.h"
 
@@ -28,7 +29,7 @@
 #define G7P_UBOOT_PID 0x2342
 #define G7P_UBOOT_VENDOR "BR23"
 #define G7P_UBOOT_PRODUCT "UBOOT1.00"
-#define XFER_TIMEOUT_MS 2000
+#define XFER_TIMEOUT_MS 500 /* abort well before the BR23 ROM's ~1.8 s USB timeout */
 #define FIRST_CBW_DELAY_MS 1500 /* keep the proven post-mount BOT timing */
 #define INQUIRY_RETRY_MS 300
 #define INQUIRY_TRIES 30
@@ -130,6 +131,8 @@ void tuh_mount_cb(uint8_t daddr) {
     wrong_device = false;
     probe_pending = true;
     probe_tries = 0;
+    ep_in = ep_out = 0;
+    msc_itf = 0;
     next_probe_us = mount_us + 100 * 1000ull;
     jl_reset();
 }
@@ -141,6 +144,7 @@ void tuh_umount_cb(uint8_t daddr) {
     uboot_ready = false;
     probe_pending = false;
     inquiry_tries = 0;
+    ep_in = ep_out = 0;
     unmounted_since_us = time_us_64();
     rgb(false, false, true);
 }
@@ -157,7 +161,14 @@ static void xfer_done(tuh_xfer_t *x) {
     xfer_result = x->result;
 }
 
+/* Drain queued TinyUSB host events. A late completion from an aborted
+ * transfer must not land on the next command and complete it early. */
+static void drain_usbh_events(void) {
+    for (int i = 0; i < 32 && tuh_task_event_ready(); i++) tuh_task();
+}
+
 static bool edpt_sync(uint8_t daddr, uint8_t ep, void *buf, uint16_t len, uint32_t *actual) {
+    drain_usbh_events();
     xfer_result = XFER_RESULT_INVALID;
     xfer_actual = 0;
 
@@ -182,6 +193,8 @@ static bool edpt_sync(uint8_t daddr, uint8_t ep, void *buf, uint16_t len, uint32
         }
         if (time_us_64() > deadline) {
             tuh_edpt_abort_xfer(daddr, ep);
+            drain_usbh_events();
+            xfer_result = XFER_RESULT_INVALID;
             dlog("HOST: EP %02X timeout", ep);
             return false;
         }
@@ -189,7 +202,8 @@ static bool edpt_sync(uint8_t daddr, uint8_t ep, void *buf, uint16_t len, uint32
 
     if (actual) *actual = xfer_actual;
     if (xfer_result != XFER_RESULT_SUCCESS) {
-        dlog("HOST: EP %02X result %d", ep, xfer_result);
+        dlog("HOST: EP %02X result %d actual %lu", ep, xfer_result,
+             (unsigned long)xfer_actual);
         return false;
     }
     return true;
@@ -225,36 +239,102 @@ static bool ctrl_sync(uint8_t daddr, uint8_t type, uint8_t req, uint16_t value, 
     return true;
 }
 
+/* BOT Reset / CLEAR_FEATURE(HALT) resets the device's bulk data toggles to
+ * DATA0. Pico-PIO-USB keeps its own data_id per endpoint, and its IN path ACKs
+ * and drops a PID-mismatched packet, so without resetting data_id here every
+ * later CSW IN can hang after a lost handshake. */
+static void host_reset_bulk_toggles(uint8_t daddr) {
+    for (int i = 0; i < PIO_USB_EP_POOL_CNT; i++) {
+        endpoint_t *ep = PIO_USB_ENDPOINT(i);
+        if (ep->root_idx != 0 || ep->dev_addr != daddr || !ep->size) continue;
+        if (ep->ep_num == ep_in || ep->ep_num == ep_out) {
+            ep->data_id = 0;
+        }
+    }
+}
+
+static bool bot_reset_endpoints(uint8_t daddr) {
+    bool reset_ok = ctrl_sync(daddr, 0x21, 0xFF, 0, msc_itf, NULL, 0);
+    bool in_ok = ctrl_sync(daddr, 0x02, TUSB_REQ_CLEAR_FEATURE, 0, ep_in, NULL, 0);
+    bool out_ok = ctrl_sync(daddr, 0x02, TUSB_REQ_CLEAR_FEATURE, 0, ep_out, NULL, 0);
+    if (reset_ok) host_reset_bulk_toggles(daddr);
+    return reset_ok && in_ok && out_ok;
+}
+
+bool g7p_host_bot_reset(void) {
+    uint8_t daddr = mounted_addr;
+    if (!daddr || !ep_in || !ep_out) return false;
+    dlog("HOST: BOT reset + clear halt");
+    bool ok = bot_reset_endpoints(daddr);
+    if (!ok) dlog("HOST: BOT reset incomplete");
+    return ok;
+}
+
 /* One Bulk-Only Transport command. len == 0 means no data stage. buf must be
  * word-aligned RAM. */
 static bool bot_cmd(uint8_t daddr, const uint8_t *cdb, uint8_t cdb_len, bool in, void *buf,
                     uint16_t len, uint32_t *got) {
+    uint32_t tag = cbw_tag++;
+    uint16_t cmd = (uint16_t)((uint16_t)cdb[0] << 8 | cdb[1]);
+    uint32_t actual = 0;
+
     memset(&cbw, 0, sizeof(cbw));
+    memset(&csw, 0, sizeof(csw));
     cbw.signature = MSC_CBW_SIGNATURE;
-    cbw.tag = cbw_tag++;
+    cbw.tag = tag;
     cbw.total_bytes = len;
     cbw.dir = in ? TUSB_DIR_IN_MASK : 0;
     cbw.lun = 0;
     cbw.cmd_len = cdb_len;
     memcpy(cbw.command, cdb, cdb_len);
+    if (got) *got = 0;
 
-    if (!edpt_sync(daddr, ep_out, &cbw, sizeof(cbw), NULL)) {
-        dlog("HOST: CBW not accepted");
+    if (!edpt_sync(daddr, ep_out, &cbw, sizeof(cbw), &actual)) {
+        dlog("HOST: BOT tag=%lu cmd=%04X CBW OUT failed", (unsigned long)tag, cmd);
         return false;
     }
-    if (len && !edpt_sync(daddr, in ? ep_in : ep_out, buf, len, got)) return false;
-    if (!edpt_sync(daddr, ep_in, &csw, sizeof(csw), NULL)) {
-        dlog("HOST: no CSW");
+    if (actual != sizeof(cbw)) {
+        dlog("HOST: BOT tag=%lu cmd=%04X CBW OUT short actual=%lu want=%u",
+             (unsigned long)tag, cmd, (unsigned long)actual, (unsigned)sizeof(cbw));
         return false;
     }
-
-    if (csw.signature != MSC_CSW_SIGNATURE || csw.tag != cbw.tag) {
-        dlog("HOST: bad CSW sig=%08lx tag=%lu", (unsigned long)csw.signature,
-             (unsigned long)csw.tag);
+    if (len) {
+        actual = 0;
+        if (!edpt_sync(daddr, in ? ep_in : ep_out, buf, len, &actual)) {
+            dlog("HOST: BOT tag=%lu cmd=%04X data %s failed len=%u", (unsigned long)tag,
+                 cmd, in ? "IN" : "OUT", (unsigned)len);
+            return false;
+        }
+        if (actual != len) {
+            dlog("HOST: BOT tag=%lu cmd=%04X data %s short actual=%lu want=%u",
+                 (unsigned long)tag, cmd, in ? "IN" : "OUT", (unsigned long)actual,
+                 (unsigned)len);
+            return false;
+        }
+        if (got) *got = actual;
+    }
+    actual = 0;
+    if (!edpt_sync(daddr, ep_in, &csw, sizeof(csw), &actual)) {
+        dlog("HOST: BOT tag=%lu cmd=%04X CSW IN failed", (unsigned long)tag, cmd);
         return false;
     }
+    if (actual != sizeof(csw)) {
+        dlog("HOST: BOT tag=%lu cmd=%04X CSW IN short actual=%lu want=%u",
+             (unsigned long)tag, cmd, (unsigned long)actual, (unsigned)sizeof(csw));
+        return false;
+    }
+    if (csw.signature != MSC_CSW_SIGNATURE || csw.tag != tag) {
+        dlog("HOST: BOT tag=%lu cmd=%04X bad CSW sig=%08lx tag=%lu", (unsigned long)tag,
+             cmd, (unsigned long)csw.signature, (unsigned long)csw.tag);
+        return false;
+    }
+    /* BR23 UBOOT1.00 always reports dCSWDataResidue == transfer length, even
+     * for successful IN and OUT data stages (verified with READ_MEMORY and
+     * WRITE_MEMORY). Like FM-1 Transporter and jl-uboot-tool, validate only
+     * the CSW status, not the residue. */
     if (csw.status != 0) {
-        dlog("HOST: CSW status %u residue %lu", csw.status, (unsigned long)csw.data_residue);
+        dlog("HOST: BOT tag=%lu cmd=%04X CSW status %u residue %lu", (unsigned long)tag,
+             cmd, csw.status, (unsigned long)csw.data_residue);
         return false;
     }
     return true;
@@ -280,6 +360,40 @@ static void log_string(uint8_t daddr, const char *what, uint8_t idx) {
     dlog("  %s: \"%s\"", what, a);
 }
 
+/* The dongle's custom firmware (impl/g7pro-dongle, notes/19): its vendor HID
+ * output report `0F 17 55 88` restarts it into the ROM bootloader. The write
+ * goes to this exact VID/PID only. */
+#define DONGLE_FW_VID 0x3537
+#define DONGLE_FW_PID 0x01AC
+#define DONGLE_ISP_WAIT_MS 4000
+static uint64_t dongle_isp_deadline_us; /* 0: not asked */
+
+static bool dongle_ask_bootloader(uint8_t daddr) {
+    if (tuh_descriptor_get_configuration_sync(daddr, 0, cfg_buf, sizeof(cfg_buf)) !=
+        XFER_RESULT_SUCCESS) {
+        return false;
+    }
+    uint16_t total = (uint16_t)(cfg_buf[2] | cfg_buf[3] << 8);
+    if (total > sizeof(cfg_buf)) total = sizeof(cfg_buf);
+    int itf = -1;
+    for (uint16_t i = 0; i + 9 <= total && cfg_buf[i]; i += cfg_buf[i]) {
+        if (cfg_buf[i + 1] == TUSB_DESC_INTERFACE && cfg_buf[i + 5] == TUSB_CLASS_HID) {
+            itf = cfg_buf[i + 2];
+            break;
+        }
+    }
+    if (itf < 0) return false;
+    memset(data_buf, 0, 64);
+    data_buf[0] = 0x0F;
+    data_buf[1] = 0x17;
+    data_buf[2] = 0x55;
+    data_buf[3] = 0x88;
+    bool ok = ctrl_sync(daddr, 0x21, 0x09 /* SET_REPORT */, 0x020F, (uint16_t)itf, data_buf, 64);
+    dlog("HOST: dongle firmware on interface %d: asked for its bootloader: %s", itf,
+         ok ? "OK" : "failed");
+    return ok;
+}
+
 static bool probe_descriptors(uint8_t daddr) {
     tusb_desc_device_t dd;
     if (tuh_descriptor_get_device_sync(daddr, &dd, sizeof(dd)) != XFER_RESULT_SUCCESS) {
@@ -299,6 +413,11 @@ static bool probe_descriptors(uint8_t daddr) {
     if (dd.idVendor != G7P_UBOOT_VID || dd.idProduct != G7P_UBOOT_PID) {
         dlog("  not the BR23 UBOOT (%04X:%04X expected, got %04X:%04X)", G7P_UBOOT_VID,
              G7P_UBOOT_PID, dd.idVendor, dd.idProduct);
+        if (dd.idVendor == DONGLE_FW_VID && dd.idProduct == DONGLE_FW_PID &&
+            dongle_ask_bootloader(daddr)) {
+            dongle_isp_deadline_us = time_us_64() + DONGLE_ISP_WAIT_MS * 1000ull;
+            return false;
+        }
         wrong_device = true;
         return false;
     }
@@ -420,12 +539,7 @@ static void run_command(uint8_t daddr, char c) {
              ctrl_sync(daddr, 0x00, TUSB_REQ_SET_CONFIGURATION, 1, 0, NULL, 0) ? "OK" : "failed");
         break;
     case 'r':
-        dlog("BOT reset: %s",
-             ctrl_sync(daddr, 0x21, 0xFF, 0, msc_itf, NULL, 0) ? "OK" : "failed");
-        dlog("CLEAR_HALT IN: %s",
-             ctrl_sync(daddr, 0x02, TUSB_REQ_CLEAR_FEATURE, 0, ep_in, NULL, 0) ? "OK" : "failed");
-        dlog("CLEAR_HALT OUT: %s",
-             ctrl_sync(daddr, 0x02, TUSB_REQ_CLEAR_FEATURE, 0, ep_out, NULL, 0) ? "OK" : "failed");
+        dlog("BOT reset: %s", bot_reset_endpoints(daddr) ? "OK" : "failed");
         break;
     case 'n':
         if (edpt_sync(daddr, ep_in, data_buf, 64, &got)) {
@@ -449,6 +563,14 @@ void g7p_pio_host_task(void) {
     uint8_t daddr = mounted_addr;
     uint64_t now = time_us_64();
 
+    if (dongle_isp_deadline_us) {
+        if (uboot_ready) {
+            dongle_isp_deadline_us = 0;
+        } else if (now > dongle_isp_deadline_us + (daddr ? 0 : 6000 * 1000ull)) {
+            reboot_for_rekey("the dongle did not come back as UBOOT");
+        }
+    }
+
     if (probe_pending && daddr && now >= next_probe_us) {
         if (probe_descriptors(daddr)) {
             probe_pending = false;
@@ -457,6 +579,8 @@ void g7p_pio_host_task(void) {
             dlog("HOST: first CBW in %d ms", FIRST_CBW_DELAY_MS);
         } else if (wrong_device) {
             reboot_for_rekey("wrong USB device on host port");
+        } else if (dongle_isp_deadline_us) {
+            probe_pending = false; /* it drops off the bus and comes back as UBOOT */
         } else if (++probe_tries >= PROBE_MAX_TRIES) {
             reboot_for_rekey("descriptor probe failed repeatedly");
         } else {
@@ -516,11 +640,15 @@ void g7p_pio_host_task(void) {
         if (host_first_mode) {
             reboot_for_rekey("no BR23 UBOOT mounted in host-first mode");
         }
-        if (n < REATTACH_MAX) {
+        if (pulled_up && n < REATTACH_MAX) {
             watchdog_hw->scratch[REATTACH_SCRATCH] = n + 1;
-            reboot_host_retry("D+ state changed without a mounted UBOOT");
+            reboot_host_retry("D+ pulled up but nothing enumerated - re-pulsing and re-hosting");
         }
-        reboot_for_rekey("no BR23 UBOOT mounted after host retries");
+        if (pulled_up) {
+            reboot_for_rekey("no BR23 UBOOT mounted after host retries");
+        }
+        /* D+ low: no target attached yet; re-check next interval. */
+        unmounted_since_us = now;
     }
 
     if (!daddr && now - last_status_us > ATTACH_STATUS_MS * 1000ull) {

@@ -51,6 +51,10 @@ void g7p_recovery_release_bus(void);
  * '1' = 3 us, '2' = 30 us, '3' = 10 us, 'a' = rotate all modes. */
 void g7p_recovery_console(char c);
 
+/* Feeds the 1 ms SOF pulses for ms without keying, then returns with them
+ * still running. Used on the host-first path when D+ is already pulled up. */
+void g7p_recovery_pulses_only(uint32_t ms);
+
 void rgb(bool r, bool g, bool b);
 
 #endif /* G7P_RECOVERY_H */

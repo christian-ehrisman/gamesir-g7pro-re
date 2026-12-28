@@ -31,6 +31,11 @@ bool g7p_host_uboot_ready(void);
 bool g7p_host_bot(const uint8_t *cdb, uint8_t cdb_len, bool in, void *buf, uint16_t len,
                   uint32_t *got);
 
+/* MSC Bulk-Only Mass Storage Reset + CLEAR_FEATURE(ENDPOINT_HALT) on both bulk
+ * endpoints (core 1 only). Keeps an already-enumerated UBOOT/loader alive after
+ * a failed bulk transfer instead of requiring a controller power-cycle. */
+bool g7p_host_bot_reset(void);
+
 /* Queues a one-letter console command for core 1 (safe to call from core 0). */
 void g7p_pio_host_command(char c);
 

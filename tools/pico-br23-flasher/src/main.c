@@ -32,7 +32,7 @@
 #include "storage_layout.h"
 #include "transporter_proto.h"
 
-#define CONSOLE_WAIT_MS 10000
+#define ATTACHED_PULSE_MS 6000
 
 /* Reboots the flasher into forced USB_KEY mode: wait for D+ low (controller
  * power-cycle/reset), then key continuously. */
@@ -41,16 +41,9 @@ void g7p_rekey(void) {
     watchdog_reboot(0, 0, 80);
 }
 
-static volatile bool console_ready;
-
 static void core1_main(void) {
     /* Allow core 0 to halt us around Pico flash erase/program. */
     flash_safe_execute_core_init();
-
-    for (int i = 0; i < CONSOLE_WAIT_MS / 100 && !console_ready; i++) {
-        sleep_ms(100);
-    }
-    sleep_ms(200);
 
     printf("\nG7 Pro BR23 flasher (standalone USB_KEY + PIO host + on-board store)\n");
     printf("Pico USB-A adapter: D+=GP0 D-=GP1, PIO host on PIO1. Do not cross-flash.\n");
@@ -82,6 +75,7 @@ static void core1_main(void) {
         host_first = true;
         dlog("D+ already pulled up - host-first (no USB_KEY); expecting BR23 UBOOT or "
              "rebooting into forced KEY if wrong");
+        g7p_recovery_pulses_only(ATTACHED_PULSE_MS);
     } else {
         g7p_recovery_run();
     }
@@ -101,12 +95,15 @@ static void core1_main(void) {
 
     for (;;) {
         if (g7p_flash_core1_finished()) {
-            /* Stop servicing the PIO USB host: the controller has re-enumerated
-             * as the new firmware, and TinyUSB host would see a "wrong device"
-             * and reboot the Pico for rekey before core 0 records DONE/FAILED.
-             * Keep interrupts enabled so flash_safe_execute can lock core 1 out
+            /* Stop servicing the PIO USB host after a successful RUN_APP: the
+             * controller has re-enumerated as the new firmware, and TinyUSB
+             * host would see a "wrong device" and reboot the Pico for rekey
+             * before core 0 records DONE. On failure core 1 keeps running so
+             * protocol diagnostics (info) and a later sflash can use the still
+             * mounted UBOOT/loader without a controller power-cycle. Keep
+             * interrupts enabled so flash_safe_execute can lock core 1 out
              * while core 0 writes the storage header. */
-            printf("\nCORE1: auto-flash sequence ended; host loop parked.\n");
+            printf("\nCORE1: auto-flash succeeded; host loop parked.\n");
             for (;;) tight_loop_contents();
         }
         g7p_pio_host_task();
@@ -162,7 +159,6 @@ int main(void) {
 
     for (;;) {
         tud_task();
-        console_ready = tud_cdc_n_connected(0);
         log_drain();
         g7p_proto_core0_poll();
         g7p_proto_drain();

@@ -232,6 +232,12 @@ static bool wait_dp_high(uint32_t timeout_ms) {
 
 /* Feeds 1 ms pulses and returns, with the pulse state machine still running,
  * as soon as the host should take over. */
+void g7p_recovery_pulses_only(uint32_t ms) {
+    dlog("PULSE: %lu ms of 1 ms pulses for an already attached target", (unsigned long)ms);
+    pulse_start();
+    sleep_ms(ms);
+}
+
 static void pulse_phase(void) {
     dlog("PULSE: D+ high (ROM pull-up), sending 4 us pulses every 1 ms");
     pulse_start();

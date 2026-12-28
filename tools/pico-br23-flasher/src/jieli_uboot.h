@@ -4,9 +4,11 @@
  * Adapted from FM-1 Transporter (MIT, Copyright (c) 2026 kurogedelic).
  * See LICENSE.  Protocol reference: jl-uboot-tool (jltech/uboot.py).
  *
- * Core 1 only.  Writes are restricted to whole 4 KiB sectors inside the G7 Pro
- * slot-B application area [0x86000, 0xFC000).  Boot chain, VM, BTIF and
- * key_mac above 0xFC000 are refused here, whatever the host asks.
+ * Core 1 only.  Writes are restricted to whole 4 KiB sectors inside the
+ * slot-B application area of the target identified by its flash ID:
+ * controller [0x86000, 0xFC000), dongle [0x40000, 0x7D000).  Everything else
+ * (boot chain, VM, BTIF, key_mac) and any other chip is refused here,
+ * whatever the host asks.
  * Deliberately absent: block/chip erase, chip-key write.  RAM writes exist only
  * for the loader upload and the ROM-stage RAM-run calls below.
  */
@@ -25,8 +27,10 @@
 #define JL_IO_SIZE 256              /* br23loader max I/O chunk (all commands) */
 #define JL_READ_MAX 4096            /* largest READ_FLASH we issue (see jl_read_chunk) */
 #define JL_SECTOR_SIZE 0x1000
-#define JL_WRITE_MIN G7P_APP_FLASH_ADDR
-#define JL_WRITE_END (G7P_APP_FLASH_ADDR + G7P_APP_MAX_LEN)
+
+/* Writable range of the attached target, by its flash ID (read from the chip
+ * once per loader session). Unknown flash IDs have none. */
+bool jl_write_range(uint32_t *min, uint32_t *end);
 
 typedef struct {
     uint16_t chip_key;

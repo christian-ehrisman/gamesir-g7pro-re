@@ -10,10 +10,13 @@
 #     -DCMAKE_TOOLCHAIN_FILE=.../pico-sdk/cmake/preload/toolchains/pico_arm_cortex_m0plus_gcc.cmake
 cmake_minimum_required(VERSION 3.13)
 
-# Pico-PIO-USB source (upstream 0.7.3 or compatible). The build uses a patched
-# copy in the build directory (lib/pico-pio-usb-bulk-multi-xact.patch: several
-# bulk packets per frame instead of one), so the source tree stays pristine.
-# The path must be set before the SDK pulls in TinyUSB.
+# Pico-PIO-USB source (pinned upstream 0.6.1, MIT) is copied into the build
+# directory and patched there
+# (lib/pico-pio-usb-bulk-multi-xact.patch: several bulk packets per frame
+# instead of one), leaving the vendored source pristine. 0.6.1 + this patch is
+# the combination proven to enumerate BR23 UBOOT1.00 on this board; upstream
+# 0.7.3 stalls after the first EP0 SETUP ACK. The path must be set before the
+# SDK pulls in TinyUSB.
 if (NOT DEFINED G7P_PIO_USB_SRC OR "${G7P_PIO_USB_SRC}" STREQUAL "")
     if (DEFINED ENV{G7P_PIO_USB_SRC} AND NOT "$ENV{G7P_PIO_USB_SRC}" STREQUAL "")
         set(G7P_PIO_USB_SRC "$ENV{G7P_PIO_USB_SRC}")
@@ -21,20 +24,26 @@ if (NOT DEFINED G7P_PIO_USB_SRC OR "${G7P_PIO_USB_SRC}" STREQUAL "")
         set(G7P_PIO_USB_SRC ${CMAKE_CURRENT_LIST_DIR}/lib/Pico-PIO-USB)
     endif()
 endif()
-set(G7P_PIO_USB_PATCH ${CMAKE_CURRENT_LIST_DIR}/lib/pico-pio-usb-bulk-multi-xact.patch)
-if (EXISTS ${G7P_PIO_USB_SRC}/src)
-    set(G7P_PIO_USB_SRC_DIR ${G7P_PIO_USB_SRC}/src)
+if (EXISTS ${G7P_PIO_USB_SRC}/src/pio_usb.c)
+    set(G7P_PIO_USB_TREE ${G7P_PIO_USB_SRC})
+elseif (EXISTS ${G7P_PIO_USB_SRC}/pio_usb.c)
+    get_filename_component(G7P_PIO_USB_TREE ${G7P_PIO_USB_SRC} DIRECTORY)
 else()
-    set(G7P_PIO_USB_SRC_DIR ${G7P_PIO_USB_SRC})
-endif()
-if (NOT EXISTS ${G7P_PIO_USB_SRC_DIR}/pio_usb.c)
     message(FATAL_ERROR "Pico-PIO-USB source not found at ${G7P_PIO_USB_SRC}; "
                         "pass -DG7P_PIO_USB_SRC=/path/to/Pico-PIO-USB")
 endif()
-
+if (EXISTS ${G7P_PIO_USB_TREE}/library.properties)
+    file(STRINGS ${G7P_PIO_USB_TREE}/library.properties G7P_PIO_USB_VERSION_LINE
+         REGEX "^version=")
+    if (NOT G7P_PIO_USB_VERSION_LINE STREQUAL "version=0.6.1")
+        message(FATAL_ERROR "Pico-PIO-USB at ${G7P_PIO_USB_TREE} is "
+                            "'${G7P_PIO_USB_VERSION_LINE}', expected version=0.6.1")
+    endif()
+endif()
+set(G7P_PIO_USB_PATCH ${CMAKE_CURRENT_LIST_DIR}/lib/pico-pio-usb-bulk-multi-xact.patch)
 set(PICO_PIO_USB_PATH ${CMAKE_BINARY_DIR}/Pico-PIO-USB-patched)
 file(REMOVE_RECURSE ${PICO_PIO_USB_PATH})
-file(COPY ${G7P_PIO_USB_SRC_DIR} DESTINATION ${PICO_PIO_USB_PATH})
+file(COPY ${G7P_PIO_USB_TREE}/src DESTINATION ${PICO_PIO_USB_PATH})
 execute_process(
     COMMAND patch -p1 --forward --quiet -i ${G7P_PIO_USB_PATCH}
     WORKING_DIRECTORY ${PICO_PIO_USB_PATH}

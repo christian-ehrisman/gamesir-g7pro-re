@@ -48,13 +48,15 @@ void g7p_auto_flash_poll(void);
 /* Core 0: persists a pending auto-flash result into the storage header. */
 void g7p_flash_apply_result(void);
 
-/* True once core 1 has begun auto-flash. Core 0 must refuse any storage or
- * header change from this point until the Pico is reset. */
+/* True once core 1 has begun auto-flash. Core 0 refuses storage/header
+ * changes until the sequence sets g7p_flash_result; g7p_flash_apply_result()
+ * persists the result and then unlocks storage again. */
 bool g7p_flash_locked(void);
 
-/* True once core 1 has set g7p_flash_result. Core 1 must park its host loop
+/* True only after a successful RUN_APP. Core 1 must park its host loop then
  * (stopping TinyUSB host tasks) so a re-enumerating controller cannot trigger
- * a watchdog rekey race while core 0 persists the result. */
+ * a watchdog rekey race while core 0 persists DONE. On failure core 1 keeps
+ * servicing the host/protocol so UBOOT stays usable for info/sflash. */
 bool g7p_flash_core1_finished(void);
 
 const char *g7p_phase_name(uint8_t phase);
