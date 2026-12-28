@@ -222,8 +222,8 @@ train search after a reset (new dongle clock), ~0.35 s link setup.
 
 ## Open
 
-- Live test: Mac reconnect with the switch on BT/middle; pairing with the custom
-  dongle with the switch on dongle; switching back and forth.
+- ~~Live test: Mac reconnect, dongle pairing, switching back and forth~~ done 2026-12-26
+  (`g7_modecycle.py` 43/43 dongle connects; Mac reconnects ~2 s; HYPOTHESES #121).
 - A separate BT identity (local address) per role is not needed for the
   dongle (it matches by name), but may help if macOS pages the controller while
   it is on the dongle side. Revisit if that happens.
