@@ -282,3 +282,177 @@ driven by `g7_engine`, alongside existing USB debug CDC.
 3. `app_main.c` engine/report wiring + `g7_log.c` console commands; tests,
    build, emu, commit.
 4. Live wire-up verification.
+
+## 2026-12-20 — btstart bisect (images #3–#6), SDK flash stack blocker
+
+- Images #3–#6 run `g7_bt_start()` only on CDC `btstart [skipmask]`, with a
+  4 s HW watchdog (`wdt_init(WDT_4S)`) armed just for that call and a
+  `.g7_noinit` breadcrumb ring (`btmark[]`, snapshotted/disarmed in
+  `g7_guard_boot()` before any task_create) printed at next boot.
+  WDT reset shows `rst_src=0x4`; power-on/pinhole `0x40`.
+- SDK initcall run order in our link (index = skip bit):
+  0 `sys_event_init` (early), 1 `sdfile_init` (early),
+  2 `syscfg_tools_init` @0x1e144b0 (platform; loops `syscfg_ops`:
+  `cfg_btif`→`syscfg_btif_init`, `cfg_vm`→`syscfg_vm_init`,
+  `cfg_bin`→`syscfg_file_init`), 3 `check_otp_data`, 4 `sdk_meky_check` (late).
+- Proven: `sys_event_init` + prio-7 `sys_event` task are fine.
+  `sdfile_init` wedges with IRQs off (USB dies) both with and without
+  `log_early_init` → the log mutex was never the root cause
+  (`log_early_init` does `os_mutex_create(&log_mutex)` + 1 KiB `lbuf_init`).
+  `sdfile_init` pokes SFRs 0x1E1C00/0x1E521C and calls `norflash_ioctl` /
+  `_norflash_read`. Skipping it (`btstart 2`) wedges next in
+  `syscfg_tools_init`.
+- **Safety:** `syscfg_vm_init` contains `vm_reset`, `_vm_area_erase`,
+  `_vm_defrag`, `sfc_write` and derives the VM address from sdfile partition
+  info. Never run it in our boot. Verified after the `btstart 2` run (dump
+  `binaries/g7pro-official/backups/verify/controller-after-btstart2.bin`):
+  boot chain, VM 0xFC000, BTIF 0xFE000, key_mac 0xFF000 byte-identical to the
+  stock backup; slot B == image #6.
+- Mac-only UBOOT dump now verified end-to-end: CDC `boot` command →
+  `4c4a:2342` on the Mac → `scripts/g7.sh vm-dump <out>` (Alpine VM USB
+  passthrough works, ~680 kB/s) → controller returns to firmware by itself.
+- Next: replace SDK `syscfg_ops` with g7 RAM/read-only ops (MAC from BTIF via
+  read-only path, link keys in RAM), skip `sdfile_init` + `syscfg_tools_init`,
+  and `--wrap` `norflash_erase`/`_norflash_write`/`sfc_write`/`sfc_erase` to
+  trap+reset so the BT stack can never write flash.
+
+## 2026-12-21 — image #7 result (RAM-only syscfg, flash writes trapped)
+
+- Image #7 (slot sha256 `0683e33b…0681`, CRC `D8646A9D`) flashed via Pico (DONE 105/105).
+- Boot healthy (`rst_src=0x2`, crash none, btmark none).
+- `btstart` (default skip 0x2): sys_event_init → (sdfile_init skipped) → platform initcalls skipped →
+  late initcalls 0x1e19332/0x1e1a04a OK → steps 0x2…0xa `btstack_init` (≈1.3 s) → 0xb/0x11 → 0xc done, **rc=0**.
+  `syscfg reads=3 writes=1 last=0x1005d` (all RAM). No FLASH_WRITE trap; firmware stays responsive.
+- **Blocker now:** `bt: ready=0 conn=0 acl=0 events=0` after >60 s; MAC `<controller-bt-addr>`, name OK;
+  `blueutil --inquiry 10` from the Mac does not see the controller. The stack never delivers
+  init-complete / never starts inquiry scan. Next: instrument btctrler/btstack task progress.
+
+## 2026-12-21 — Mac-only dev loop + always-on watchdog (infrastructure)
+
+- Images #8/#8b (Pico-flashed): app_core taskq stays empty (`os_taskq_accept` rc=22 OS_Q_EMPTY);
+  `sys_event_notify` never called after btstart (sev total=0). btctrler (prio 4) and btstack
+  (prio 3) tasks are created OK (live btmark ring). Static: our SYS_EVENT_HANDLER is inside
+  `sys_event_handler_begin/end`. => BT stack stalls before BT_STATUS_INIT_OK.
+- **Mac-only flash validated**: CDC `boot` -> UBOOT in ~2 s -> `flash.sh write-verify` (guarded to
+  slot B `[0x86000,0xFC000)`; jluboottool erases exactly `[addr&~0xFFF, roundup4k(end))`) ->
+  full 1 MiB read-back: boot chain/VM/BTIF/key_mac == stock, slot B == image -> controller resets
+  back into firmware by itself. Wrapped as `scripts/g7.sh dev-cycle` (~70 s per cycle).
+- **Watchdog always on**: `wdt_init(WDT_4S)` at end of `g7_setup_arch`; fed only by `g7_wdt_kick()`
+  (app_core loop, btstart trace/initcall points). FreeRTOS `prvIdleTask` calls `wdt_clear`; it is
+  wrapped to a no-op so a blocked app_core is not masked. `g7_request_isp` closes the WDT before
+  UBOOT. Self-test `wdtest irq|block`: both reset (`rst_src=0x4`) and return to firmware.
+- Recovery path (early boot, USB/CDC, `boot`, combo, WDT) is frozen; BT experiments only behind `btstart`.
+
+## 2026-12-21 — BT init OK + discoverable (images #9–#12 via dev-cycle)
+
+- #9: all tasks created (systimer, app_core, IDLE0, g7_log, sys_event, btctrler, btstack). Only 3
+  inter-task posts, all btstack->btctrler (Q_USER); nothing back.
+- #10: btctrler entered, `hci_controller_init` returned, consumed all msgs (os_taskq_pend 4 in / 3 out);
+  **btstack task never reached its pend loop** (0/0). 9 request_irq incl. idx 27/28 (btctrler).
+- #11: new CDC `tstack <task>` (TCB->pxTopOfStack, code-range words; symbolize with `llvm-nm -n`,
+  RAM code physical 0x0... = alias 0x0200xxxx). btstack blocked:
+  `btstack_task_init+0x220 -> restore_remote_device_info_opt -> get_last_database -> db_file_read ->
+  rw_cfg_file_open -> vm_mutex_enter -> os_mutex_pend(0x5208)`; VM mutex only created by skipped
+  `syscfg_vm_init`.
+- Wrap reachability (link-only test): NOT redirectable (same LTO module): get_last_database,
+  put_database, get_database, db_file_*, rw_cfg_file_*, vm_read, vm_mutex_enter. Redirectable:
+  `restore_remote_device_info_opt`, `get_link_key`, `put_link_key`, `delete_link_key`, `os_mutex_pend/post`.
+- #12: `os_mutex_pend/post` on an all-zero (never created) OS_MUTEX = counted no-op ->
+  **BT_STATUS_INIT_OK, ready=1**, btstack idle in its loop, **Mac inquiry sees "GameSir G7 Pro"
+  <controller-bt-addr>**. No flash write trap.
+- Next: pairing. `put_database` (direct, from handle_remote_dev_type / put_link_key) -> db_file_write ->
+  rw_cfg_file_write -> _vm_write -> sfc_write = FLASH_WRITE trap -> reset. Wrap get/put/delete_link_key
+  into a RAM store first, then pair from the Mac.
+
+## 2026-12-21 — Paired + working BT HID gamepad on macOS (images #13–#17)
+
+- #13 RAM link-key store: `--wrap=get_link_key/put_link_key/delete_link_key` (signatures from lib
+  disasm: get(addr r0, key_out r1, id r2) -> 1 found; put(addr, key, id); delete(addr, id)), 4 RAM
+  slots in `sdk_wraps.c`. `blueutil --pair` works, reconnect hits the stored key, no FLASH_WRITE trap
+  (the direct `put_database` path ends harmlessly at the uncreated VM mutex). Keys are lost on
+  reset/reflash -> on the Mac `blueutil --unpair` + `--pair` after every dev-cycle.
+- Mac-side diagnosis: `/usr/bin/log show --process bluetoothd --info` (zsh `log` is a builtin!),
+  filter `Server.HID|Stack.L2CAP`. Local `IOHIDUserDeviceCreate` descriptor tests are impossible
+  (needs an entitlement; even a minimal mouse fails).
+- #14/#15/#16/#17: Mac opened ctrl (PSM 0x11) + intr (0x13) then "Creating IOHIDUserDevice ->
+  Failed to create HID device". Two descriptor bugs in `g7_hid_desc_unified` (both fixed, host test
+  checks collection balance): (1) mouse application collection never closed (missing `C0`);
+  (2) consumer `Usage Min 0x00 / Usage Max 0x0000FFFF` (4-byte, crosses usage pages) -> now
+  `2A FF 03` / `26 FF 03`. Unified descriptor is now 243 B (class desc 0xF3); report layout unchanged.
+- Result: `hidutil list` shows `0x3537 0x1022 Bluetooth GameSir G7 Pro` (AppleUserHIDEventDriver),
+  collections 1/5 gamepad, 1/6 keyboard, 12/1 consumer, 1/2 mouse, 1/1. `hidapi` on the Mac reads
+  `hidtest 1/3/2/9` reports with correct IDs/payloads. Firmware `bt: conn=1 acl=1`.
+- Lib HID internals (`__hid_ctrl_packet_handler`): every ctrl packet first goes to the user output
+  callback (`hid_interrupt_callback` @0x3b98 = `g7_bt_hid_output`), then `__hid_conn_for_channel`
+  (single 24 B record at `*hid`@0x3b38: +6 addr, +14 flags bit0=in-use bit1=we-initiate-intr
+  bit4=accepted, +16 ctrl cid, +18 intr cid); only then `hid_ctrl_data_parse_hook`; on 0 it handles
+  SET_PROTOCOL/HANDSHAKE itself. Probes: `bt` prints `out[]` (callback ring) and `ctrl[]` (hook ring).
+- Open: (#18) first Mac-initiated connect after a fresh pair fails (SET_PROTOCOL 0x71 dropped, Mac
+  "Failed to set protocol 2604" after 3 s); the second connect works. Controller-initiated reconnect
+  (page the host on power-up) not tested yet. Pairings are RAM-only.
+
+## 2026-12-21 — First-connect fix + controller-initiated reconnect (#18–#21)
+
+- #18 root cause: our `g7_bt_hid_retry` (from c2-open-firmware) sent `USER_CTRL_HID_CONN` 1.5 s after
+  ACL-up and `USER_CTRL_DISCONNECTION_HCI` after 3 tries. During pairing the host opens HID itself
+  ~2 s after ACL-up -> both sides open PSM 0x11/0x13 at once (Mac log: `RecvConnectReq psm=17`,
+  "Incoming connection refused STATUS 530"), the lib ends up with intr cid bound but ctrl cid (+16)
+  = 0, so SET_PROTOCOL is dropped -> "Failed to set protocol 2604".
+- #20 fix: retry holds off while the lib conn record has any cid (host is opening HID), window 5 s.
+  Result: unpair -> pair -> single `--connect` works first time, 3/3 cycles, retry=0.
+  (`blueutil --pair` closes its own baseband link when done — clean teardown, not a fw fault.)
+- #19 safety net: `g7_bt_hid_output` (runs before the lib's channel lookup) binds the ctrl cid if it
+  is 0 and the packet is not on the intr cid. Not triggered since #20 (`cid_fixups=0`).
+- The lib `hid` static moves between builds (0x3b38 -> 0x3b58): never hard-code it. `g7_lib_hid_conn()`
+  scans btstack `.data` for our callback pointer in `hid_interrupt_callback` (= `hid` + 0x60);
+  the Makefile post-link check fails the build if that offset or the btstack_data range changes.
+- #21 reconnect: `bt_connect_phone_back_start()` falls back to the RAM store's last paired host
+  (`g7_lk_last_addr`) via `USER_CTRL_START_CONNEC_VIA_ADDR`. CDC `btconn`: after Mac
+  `--disconnect`, reconnect within ~1 s, Mac opens HID on the incoming ACL, reports flow.
+- Mac test recipe after each dev-cycle: `blueutil --unpair <controller-bt-addr>; blueutil --pair …;
+  blueutil --connect …`; read input with hidapi (`uv run --with hidapi`, usage pages 1/5,1/6,12/1,1/2).
+- Open: pairings are RAM-only (lost on reset) -> reconnect after power cycle needs a persistent
+  link-key store (flash write path; design first). Auto-reconnect on power-up / Home press not wired.
+
+## 2026-12-21 — Persistent pairings in the EEPROM + auto-reconnect after reset (#22)
+
+- EEPROM inventory (two identical full read-only dumps, backup
+  `binaries/g7pro-official/backups/controller-eeprom-24c64-20261221.bin`, sha256 `afc0314d…5f3d`):
+  stock data at 0x0000–0x0BFF (profiles, "Profile 1"…), 0x1600–0x18FF (incl. sensor record 0x1840
+  `02 6a a6`), 0x1A00–0x1BFF (looks like stock BT addresses/keys). Erased (0xFF): 0x0C00–0x15FF,
+  0x1900–0x19FF, 0x1C00–0x1FFF. CDC `eedump` output is flaky on the first command of a session:
+  dump in 128-byte chunks and retry each until complete.
+- Store: `include/g7_lkrec.h` / `src/core/g7_lkrec.c` (host test `test_lkrec`): 4 slots × 32 B (one
+  page each) at 0x1F00–0x1F7F, `'G','K',ver,id,addr[6],key[16],seq u32,CRC16-CCITT`; all-0xFF = empty.
+- Driver: `g7_eeprom_write_page()` is the only write path — refuses anything outside 0x1F00–0x1FFF
+  or straddling a page, bus lock shared with reads (console vs app_core), ACK polling with
+  `os_time_dly(1)`, read-back verify. CDC `eewguard` self-test (PASS live).
+- Flow: put/delete_link_key (btstack task) update the RAM table and mark slots dirty (full table
+  evicts the oldest seq); `g7_bt_poll` (app_core) persists dirty slots at most once per second,
+  retrying on error; `g7_lk_load()` runs in `btstart` before `btstack_init`. On BT init OK the
+  existing path calls `bt_connect_phone_back_start()` -> pages the newest stored host.
+- Result: pair+connect -> record at 0x1F00; CDC `reset`; `btstart` -> `pairings loaded: 1` -> Mac
+  reconnected HID within seconds with no host action, reports flow. Full re-dump: only
+  0x1F00–0x1F1F changed vs backup.
+- Open: BT starts only on CDC `btstart` (experiment gate). Auto-start at boot / on Home press and
+  power management are next; reconnect to a host that's off falls back to connectable (page timeout).
+
+## 2026-12-21 — BT autostart + Home-to-reconnect (#23, #24)
+
+- Autostart: app_core sets `g7_bt_start_req` when the guard marks the boot stable (300 scans,
+  ~3 s) — early boot / USB-CDC never wait on the BT stack. Policy `g7_bt_auto_decide()` (app_core,
+  uses the snapshot the frozen `g7_guard_boot` already takes): skip once if the previous boot had BT
+  armed and ended in WDT reset (`rst_src=0x4`), a new crash record (`crash_count` vs
+  `bt_crash_base` saved at arm), or without START_RETURN; or if `btauto 0`
+  (`.g7_noinit` field `bt_auto_off`, appended at the struct end).
+- First autostart image hung in `sdfile_init` (early initcall idx 1, WDT reset) — the skip-once
+  policy caught it live (next boot `reason=2`, CDC up). Cause (#24, not timing: manual `btstart` at
+  1.0 s uptime works): CDC `btstart` defaults to skip mask 0x2, autostart left the mask 0.
+  `G7_BT_SKIP_DEFAULT` is now the initial value of `g7_bt_skip_mask`.
+- Verified live: reflash without btstart -> autostart, pairing loaded from EEPROM, Mac HID
+  reconnect; CDC `reset` (rst_src=0x40) -> same; `btauto 0` -> skipped (reason=1).
+- Home: rising edge of logical `G7_ID_HOME` while BT started -> `g7_bt_request_reconnect()` -> poll
+  pages last host if no link. Live: Mac-side disconnect, one Home press -> `btconn rc=1`, connected.
+- Emu smoke test contract changed: BT starts only after guard-stable (log order check).
+- Open: power management (sleep/wake, idle disconnect), LED status, real stick/trigger input
+  (analog not yet wired: lx/ly/rx/ry=0), Windows/iOS host testing.

@@ -1,11 +1,18 @@
-/* Read-only 24C64 EEPROM access on the BR23 hardware I2C controller.
+/* 24C64 EEPROM access on the BR23 hardware I2C controller.
  *
  * Register sequence follows JieLi fw-AC63_BT_SDK cpu/br23/iic_hw.c
  * (Apache-2.0) and the bounded-wait pattern of c2-open-firmware's jl_iic.c:
  * every pending-flag spin has a finite limit, so an absent or wedged device
- * returns an error instead of hanging the caller.  This module contains no
- * write path (stock pins PB4/PB6 are shared by EEPROM, IMU and SCC, and we
- * must not modify any of them before the full backup and inventory exist).
+ * returns an error instead of hanging the caller.
+ *
+ * Writes: the ONLY write path is g7_eeprom_write_page(), hard-limited by
+ * g7_ee_write_allowed() (g7_eemap.h) to 0x0C00..0x15FF and 0x1C00..0x1EFF
+ * (config blob) plus 0x1F00..0x1FFF (records) - all erased in the stock
+ * EEPROM; full backup
+ * binaries/g7pro-official/backups/controller-eeprom-24c64-20261221.bin,
+ * sha256 afc0314d...5f3d).  Stock data (profiles, sensor record 0x1840,
+ * 0x1A00.. BT data) is never written.  Writes run only from task context
+ * (app_core) and verify by read-back.
  *
  * Hardware I2C config recovered from stock controller v2.55 disassembly
  * (0x1e07ffa): port 'C' (IOMAP CON1 group 2 = PB4 SCL / PB6 SDA), 480 kHz,
@@ -13,7 +20,9 @@
  */
 #include <stdint.h>
 #include "g7_eeprom.h"
+#include "g7_eemap.h"
 #include "g7_board.h"
+#include "g7_lkrec.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -152,14 +161,35 @@ static int g7_iic_read16(u8 addr, u16 reg, u8 *buf, int len)
     return ok;
 }
 
-int g7_eeprom_read(u16 addr, u8 *buf, u16 len)
+/* Bus lock: the console (g7_log task) and app_core both use the bus. */
+extern void local_irq_disable(void);
+extern void local_irq_enable(void);
+extern void os_time_dly(int ticks);
+static volatile u8 g7_iic_locked;
+volatile u32 g7_iic_busy_rejects;
+
+static int g7_iic_lock(void)
 {
-    if (!buf || (u32)addr + (u32)len > G7_EEPROM_SIZE) {
-        return -2;
+    int ok;
+    local_irq_disable();
+    ok = !g7_iic_locked;
+    if (ok) {
+        g7_iic_locked = 1;
     }
-    if (g7_eeprom_present == 0u) {
-        return -1;
+    local_irq_enable();
+    if (!ok) {
+        g7_iic_busy_rejects++;
     }
+    return ok;
+}
+
+static void g7_iic_unlock(void)
+{
+    g7_iic_locked = 0;
+}
+
+static int g7_eeprom_read_locked(u16 addr, u8 *buf, u16 len)
+{
     while (len) {
         u16 n = len < G7_EEPROM_CHUNK ? len : G7_EEPROM_CHUNK;
         if (!g7_iic_read16(G7_EEPROM_ADDR, addr, buf, n)) {
@@ -170,6 +200,132 @@ int g7_eeprom_read(u16 addr, u8 *buf, u16 len)
         len = (u16)(len - n);
     }
     return 0;
+}
+
+int g7_eeprom_read(u16 addr, u8 *buf, u16 len)
+{
+    if (!buf || (u32)addr + (u32)len > G7_EEPROM_SIZE) {
+        return -2;
+    }
+    if (g7_eeprom_present == 0u) {
+        return -1;
+    }
+    if (!g7_iic_lock()) {
+        return -4;
+    }
+    int rc = g7_eeprom_read_locked(addr, buf, len);
+    g7_iic_unlock();
+    return rc;
+}
+
+volatile u32 g7_eeprom_writes, g7_eeprom_write_errs, g7_eeprom_write_refused;
+volatile u32 g7_eeprom_write_last;
+
+/* Page write inside our allowed areas only (g7_eemap.h).  rc: 0 ok, -1 absent,
+ * -2 refused (range/page/args), -3 bus error, -4 busy, -5 write-cycle
+ * timeout, -6 read-back mismatch.  Task context only (sleeps). */
+int g7_eeprom_write_page(u16 addr, const u8 *buf, u16 len)
+{
+    /* Allowed areas: include/g7_eemap.h (all 0xFF in the stock backup). */
+    if (!buf || !g7_ee_write_allowed(addr, len)) {
+        g7_eeprom_write_refused++;
+        return -2;
+    }
+    if (g7_eeprom_present == 0u) {
+        return -1;
+    }
+    if (!g7_iic_lock()) {
+        return -4;
+    }
+    g7_eeprom_write_last = addr;
+    hw_iic_start(0);
+    int ok = g7_iic_tx((u8)(G7_EEPROM_ADDR & 0xFEu)) &&
+             g7_iic_tx((u8)(addr >> 8)) &&
+             g7_iic_tx((u8)(addr & 0xFFu));
+    for (u16 i = 0; ok && i < len; i++) {
+        ok = g7_iic_tx(buf[i]);
+    }
+    hw_iic_stop(0);
+    int rc = 0;
+    if (!ok) {
+        rc = -3;
+    } else {
+        /* ACK polling: the 24C64 NACKs its address during the (<=5 ms)
+         * internal write cycle.  Address-only probes do not program. */
+        int done = 0;
+        for (int t = 0; t < 10 && !done; t++) {
+            os_time_dly(1);
+            done = g7_iic_probe(G7_EEPROM_ADDR);
+        }
+        if (!done) {
+            rc = -5;
+        } else {
+            u8 rb[32];
+            if (g7_eeprom_read_locked(addr, rb, len) != 0) {
+                rc = -3;
+            } else {
+                for (u16 i = 0; i < len; i++) {
+                    if (rb[i] != buf[i]) {
+                        rc = -6;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    g7_iic_unlock();
+    if (rc == 0) {
+        g7_eeprom_writes++;
+    } else {
+        g7_eeprom_write_errs++;
+    }
+    return rc;
+}
+
+/* ---- IMU register access on the same bus (notes/19) ----------------------
+ * 8-bit register address.  Refuses the EEPROM address so this path can never
+ * write the 24C64; only the IMU candidates of stock table 0x1e0a06e. */
+static int g7_imu_addr_ok(u8 dev)
+{
+    dev &= 0xFEu;
+    return dev == 0xD4u || dev == 0xD6u || dev == 0xD2u || dev == 0xD0u;
+}
+
+int g7_imu_read(u8 dev, u8 reg, u8 *buf, u16 len)
+{
+    if (!buf || !len || len > 64u || !g7_imu_addr_ok(dev)) {
+        return -2;
+    }
+    if (!g7_iic_lock()) {
+        return -4;
+    }
+    hw_iic_start(0);
+    int ok = g7_iic_tx((u8)(dev & 0xFEu)) && g7_iic_tx(reg);
+    if (ok) {
+        hw_iic_start(0);
+        ok = g7_iic_tx((u8)((dev & 0xFEu) | 1u));
+        for (u16 i = 0; ok && i < len; i++) {
+            ok = g7_iic_rx(&buf[i], i + 1u < len);
+        }
+    }
+    hw_iic_stop(0);
+    g7_iic_unlock();
+    return ok ? 0 : -3;
+}
+
+int g7_imu_write(u8 dev, u8 reg, u8 val)
+{
+    if (!g7_imu_addr_ok(dev)) {
+        return -2;
+    }
+    if (!g7_iic_lock()) {
+        return -4;
+    }
+    hw_iic_start(0);
+    int ok = g7_iic_tx((u8)(dev & 0xFEu)) && g7_iic_tx(reg) && g7_iic_tx(val);
+    hw_iic_stop(0);
+    g7_iic_unlock();
+    return ok ? 0 : -3;
 }
 
 int g7_eeprom_dump_all(void)

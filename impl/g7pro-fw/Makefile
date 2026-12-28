@@ -26,10 +26,10 @@ TARGET    := $(BUILD_DIR)/g7pro
 
 CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
               src/target/sdk_glue.c src/target/sdk_stubs.c src/target/sdk_wraps.c \
-              src/target/g7_eeprom.c src/target/g7_log.c \
+              src/target/g7_eeprom.c src/target/g7_log.c src/target/g7_adc.c src/target/g7_trig_target.c src/target/g7_stick_target.c src/target/g7_led_target.c src/target/g7_cfg_target.c src/target/g7_imu_target.c src/target/g7_power_target.c src/target/g7_rumble_target.c \
               src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c \
               src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c \
-              src/core/g7_engine.c
+              src/core/g7_engine.c src/core/g7_lkrec.c src/core/g7_stick.c src/core/g7_led.c src/core/g7_remap.c src/core/g7_gyro.c src/core/g7_eemap.c src/core/g7_hostsel.c src/core/g7_power.c src/core/g7_rumble.c src/core/g7_mode.c
 CROSS_ASM  := src/target/startup.S
 CROSS_OBJS := $(patsubst src/%.S,$(BUILD_DIR)/%.o,$(CROSS_ASM)) \
               $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CROSS_SRCS))
@@ -49,8 +49,9 @@ SDK_CONFIG_OBJS  := $(patsubst %,$(BUILD_DIR)/sdkcfg/%.o,$(SDK_CONFIG_NAMES))
 
 # Stage-2 local Classic-BT adaptations (Apache-2.0 SDK sources adapted for
 # the G7 Pro: HID user transport, EDR app glue, SDP/pool config, g7_bt.c).
-SDK_BT_NAMES     := g7_edr_hid_user g7_comm_edr g7_profile_config g7_bt
-SDK_BT_OBJS      := $(patsubst %,$(BUILD_DIR)/sdk_bt/%.o,$(SDK_BT_NAMES))
+SDK_BT_NAMES     := g7_edr_hid_user g7_comm_edr g7_profile_config g7_bt g7_softoff g7_motor
+SDK_BT_OBJS      := $(patsubst %,$(BUILD_DIR)/sdk_bt/%.o,$(SDK_BT_NAMES)) \
+                    $(BUILD_DIR)/sdkcfg/mcpwm.o
 
 # Stage-2 Bluetooth Classic configuration preinclude (BLE off, EDR HID/PNP on).
 # Applied to every SDK config unit and local sdk_bt unit; shared with the USB
@@ -70,10 +71,21 @@ SDK_UNIT_OBJS    := $(BUILD_DIR)/sdkcfg/adc_api.o $(BUILD_DIR)/sdkcfg/iic_hw.o
 # defaults in cpu.a(descriptor.c.o).
 USD_SDK_DIR        := $(SDK_DIR)/apps/common/device/usb
 SDK_USB_PREINCLUDE := include/sdk_usb/g7_sdk_usb_preinclude.h
+# Wired gamepad in the middle (notes/24): 1 = HID class compiled in (the USB
+# device re-enumerates as HID + CDC in WIRED mode), 0 = the CDC-only USB
+# build as flashed before it (for flashing other work while the wired build
+# waits for its recovery check). The value is written to a generated header
+# so that changing it rebuilds the USB units. Default 0 until the wired build
+# has been flashed once with Pico `info` confirmed first and verified live
+# (AGENTS.md recovery-path rule); then make it 1.
+G7_WIRED_HID ?= 0
+G7_BUILD_CFG := build/g7_build_cfg.h
+SDK_USB_CFLAGS := -Iinclude -Ibuild -include $(SDK_USB_PREINCLUDE)
 SDK_USB_OBJS       := $(BUILD_DIR)/sdk_usb/usb_config.o \
                       $(BUILD_DIR)/sdk_usb/usb_device.o \
                       $(BUILD_DIR)/sdk_usb/user_setup.o \
                       $(BUILD_DIR)/sdk_usb/g7_cdc.o \
+                      $(BUILD_DIR)/sdk_usb/g7_usb_hid.o \
                       $(BUILD_DIR)/sdk_usb/g7_usb.o
 # Emulator-only g7_usb.o skips the unmodeled USB SIE init (G7_EMU_BUILD).
 EMU_SDK_USB_OBJS   := $(filter-out $(BUILD_DIR)/sdk_usb/g7_usb.o,$(SDK_USB_OBJS)) \
@@ -124,12 +136,10 @@ SDK_DEFINES := -DSUPPORT_MS_EXTENSIONS -DCONFIG_RELEASE_ENABLE -DCONFIG_CPU_BR23
     -DCONFIG_UPDATA_ENABLE -DCONFIG_OTA_UPDATA_ENABLE -DCONFIG_ITEM_FORMAT_VM \
     -DTCFG_APP_BT_EN=1 -DUSB_PC_NO_APP_MODE -D__SHELL__
 
-CORE_HEADERS := include/g7_input.h include/g7_hal.h include/g7_board.h \
-                include/g7_boot.h include/g7_eeprom.h include/g7_log.h \
-                include/g7_usb.h \
-                include/g7_keys.h include/g7_hid.h include/g7_trigger.h \
-                include/g7_action.h include/g7_store.h include/g7_engine.h \
-                include/g7_bt.h
+# Every project header: a hand-kept list went stale (2026-12-23: g7_gyro.h
+# grew, target objects kept the old struct layout -> RAM overwrite, FreeRTOS
+# list crash loop on hardware).
+CORE_HEADERS := $(wildcard include/*.h)
 
 CFLAGS_PI32 := -target pi32v2 -mcpu=r3 -Os -flto -ffunction-sections -fdata-sections \
                -fno-builtin -fno-stack-protector -Wall -Wextra -Iinclude
@@ -140,7 +150,11 @@ CFLAGS_SDK_CONFIG := -target pi32v2 -mcpu=r3 -Oz -flto -ffunction-sections \
                     '-D_ABS(x)=__builtin_abs(x)' \
                     $(SDK_DEFINES) $(SDK_INCLUDES)
 LDFLAGS_PI32 := -T ld/br23-g7pro.ld --gc-sections --strip-debug -Map=$(TARGET).map \
-                --wrap=request_irq --wrap=xTaskCreate
+                --wrap=request_irq --wrap=xTaskCreate \
+                --wrap=syscfg_read --wrap=syscfg_write \
+                --wrap=norflash_erase --wrap=norflash_write --wrap=sfc_erase \
+                --wrap=sfc_write --wrap=vm_write --wrap=sys_event_notify --wrap=os_taskq_post_type --wrap=wdt_clear --wrap=os_taskq_pend --wrap=os_mutex_pend --wrap=os_mutex_post --wrap=get_link_key --wrap=put_link_key --wrap=delete_link_key \
+                --wrap=hci_event_handler --wrap=lmp_event_handler --wrap=lmp_hci_create_connection
 
 # btctrler.a MUST come before btstack.a: btctrler's ll_keys.o has weak
 # definitions of ll_generate_dh_key/ll_read_local_p256_public_key, and lld
@@ -166,7 +180,7 @@ STOCK_SHA256 ?= e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16
 IMAGE_TOOL := $(PYTHON) tools/g7image.py
 
 .DEFAULT_GOAL := all
-.PHONY: all test fw emu-fw emu-test bt-link-check pack image-check info disasm clean
+.PHONY: all test fw emu-fw emu-test pre-flash-check bt-link-check pack image-check info disasm clean cfgsim cfgtool-test
 
 all: fw test
 
@@ -191,6 +205,12 @@ $(BUILD_DIR)/g7pro-emu.elf: $(EMU_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(EM
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+.PHONY: FORCE
+FORCE:
+$(G7_BUILD_CFG): FORCE | $(BUILD_DIR)
+	@printf '#define G7_WIRED_HID %s\n' '$(G7_WIRED_HID)' > $@.tmp; \
+	 if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; echo "build config: G7_WIRED_HID=$(G7_WIRED_HID)"; fi
+
 $(BUILD_DIR)/sdkcfg/%.o: $(SDK_CONFIG_DIR)/%.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
@@ -203,33 +223,41 @@ $(BUILD_DIR)/sdk_bt/%.o: src/sdk_bt/%.c $(SDK_BT_PREINCLUDE) $(CORE_HEADERS) $(J
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
+$(BUILD_DIR)/sdkcfg/mcpwm.o: $(SDK_DIR)/cpu/br23/mcpwm.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
+
 $(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/usb_config.o: $(USD_SDK_DIR)/usb_config.c $(SDK_USB_PREINCLUDE) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/usb_config.o: $(USD_SDK_DIR)/usb_config.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_USB_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/usb_device.o: $(USD_SDK_DIR)/device/usb_device.c $(SDK_USB_PREINCLUDE) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/usb_device.o: $(USD_SDK_DIR)/device/usb_device.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_USB_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/user_setup.o: $(USD_SDK_DIR)/device/user_setup.c $(SDK_USB_PREINCLUDE) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/user_setup.o: $(USD_SDK_DIR)/device/user_setup.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_USB_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/g7_cdc.o: src/sdk_usb/g7_cdc.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/g7_cdc.o: src/sdk_usb/g7_cdc.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_USB_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb/g7_usb.o: src/sdk_usb/g7_usb.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/g7_usb_hid.o: src/sdk_usb/g7_usb_hid.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(CORE_HEADERS) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_USB_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/sdk_usb_emu/g7_usb.o: src/sdk_usb/g7_usb.c $(SDK_USB_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_usb/g7_usb.o: src/sdk_usb/g7_usb.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
-	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -DG7_EMU_BUILD=1 -Iinclude -include $(SDK_USB_PREINCLUDE) -c $< -o $@
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_USB_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/sdk_usb_emu/g7_usb.o: src/sdk_usb/g7_usb.c $(SDK_USB_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) -DG7_EMU_BUILD=1 $(SDK_USB_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/%.o: src/%.S | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
@@ -243,6 +271,9 @@ $(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS)
 	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) $(SDK_BT_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
+	@# g7_bt.c finds the lib static `hid` via hid_interrupt_callback = hid + 0x60.
+	@$(TOOLCHAIN_BIN)/pi32v2-nm $@ | python3 -c 'import sys; m={l.split()[2]:int(l.split()[0],16) for l in sys.stdin if len(l.split())==3}; ok=m.get("hid_interrupt_callback",0)-m.get("hid",0)==0x60 and m["btstack_data_start"]<=m["hid"]<m["btstack_data_end"]; sys.exit(0 if ok else 1)' || \
+		{ echo "ERROR: lib hid/hid_interrupt_callback layout changed; fix G7_LIB_HID_CB_OFF in src/sdk_bt/g7_bt.c"; rm -f $@; exit 1; }
 
 $(TARGET).bin: $(TARGET).elf
 	$(OBJCOPY) -O binary $< $@
@@ -258,13 +289,26 @@ bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS)
 	$(TOOLCHAIN_BIN)/pi32v2-nm -g --defined-only $(BUILD_DIR)/g7pro-bt.elf | \
 		grep -E ' (btstack_init|btctrler_task_init|bredr_controller_init|le_controller_init)$$'
 
+# Pre-flash safety gate: host unit tests, both pi32emu smoke runs (normal boot
+# + early Home+Options ISP combo with PORTA MMIO check), and static ELF safety
+# invariants on the production target ELF.
+pre-flash-check: test emu-test $(TARGET).elf
+	$(PYTHON) tools/emu_smoke.py --elf-check-only --nm $(TOOLCHAIN_BIN)/pi32v2-nm \
+		$(TARGET).elf
+
+ifeq ($(G7_SKIP_PREFLIGHT),1)
+PACK_PREFLIGHT_DEPS :=
+else
+PACK_PREFLIGHT_DEPS := pre-flash-check
+endif
+
 # Build the offline flash image: keep the stock boot chain/headers/VM/PRCT/
 # BTIF/tone intact and replace only the active slot B's app.bin (dirhead at
 # 0x86000 + 0x68797-byte SFC stream at 0x86020), recomputing its CRCs.
 # Outputs:
 #   build/g7pro-flash.bin   full 1 MiB image (for offline verify/archive)
 #   build/g7pro-slot.bin    dirhead+stream (write at SPI 0x86000 with UBOOT)
-pack: $(TARGET).bin
+pack: $(TARGET).bin $(PACK_PREFLIGHT_DEPS)
 	@test -f "$(STOCK_FLASH)" || { echo "missing stock backup: $(STOCK_FLASH)" >&2; exit 1; }
 	$(IMAGE_TOOL) pack "$(STOCK_FLASH)" $(TARGET).bin $(BUILD_DIR)/g7pro-flash.bin \
 		--area-out $(BUILD_DIR)/g7pro-slot.bin --expect-sha256 $(STOCK_SHA256)
@@ -286,7 +330,7 @@ test: | $(BUILD_DIR)
 	./$(BUILD_DIR)/test_keys
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_hid.c src/core/g7_hid.c src/core/g7_input.c -o $(BUILD_DIR)/test_hid
 	./$(BUILD_DIR)/test_hid
-	$(HOST_CC) $(HOST_CFLAGS) tests/test_trigger.c src/core/g7_trigger.c -o $(BUILD_DIR)/test_trigger
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_trigger.c src/core/g7_trigger.c src/core/g7_lkrec.c -o $(BUILD_DIR)/test_trigger
 	./$(BUILD_DIR)/test_trigger
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_action.c src/core/g7_action.c src/core/g7_input.c -o $(BUILD_DIR)/test_action
 	./$(BUILD_DIR)/test_action
@@ -294,6 +338,36 @@ test: | $(BUILD_DIR)
 	./$(BUILD_DIR)/test_store
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_engine.c src/core/g7_engine.c src/core/g7_input.c -o $(BUILD_DIR)/test_engine
 	./$(BUILD_DIR)/test_engine
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_lkrec.c src/core/g7_lkrec.c -o $(BUILD_DIR)/test_lkrec
+	./$(BUILD_DIR)/test_lkrec
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_stick.c src/core/g7_stick.c src/core/g7_lkrec.c -o $(BUILD_DIR)/test_stick
+	./$(BUILD_DIR)/test_stick
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_led.c src/core/g7_led.c -o $(BUILD_DIR)/test_led
+	./$(BUILD_DIR)/test_led
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_remap.c src/core/g7_remap.c src/core/g7_eemap.c src/core/g7_lkrec.c -o $(BUILD_DIR)/test_remap
+	./$(BUILD_DIR)/test_remap
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_gyro.c src/core/g7_gyro.c -o $(BUILD_DIR)/test_gyro
+	./$(BUILD_DIR)/test_gyro
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_hostsel.c src/core/g7_hostsel.c -o $(BUILD_DIR)/test_hostsel
+	./$(BUILD_DIR)/test_hostsel
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_power.c src/core/g7_power.c -o $(BUILD_DIR)/test_power
+	./$(BUILD_DIR)/test_power
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_mode.c src/core/g7_mode.c -o $(BUILD_DIR)/test_mode
+	./$(BUILD_DIR)/test_mode
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_rumble.c src/core/g7_rumble.c -o $(BUILD_DIR)/test_rumble
+	./$(BUILD_DIR)/test_rumble
+	@if command -v node >/dev/null 2>&1; then $(MAKE) --no-print-directory cfgtool-test; \
+	 else echo "cfgtool-test skipped (node not installed)"; fi
+
+# Config tool (tools/g7-config, skill g7-config): cfgsim runs the firmware's own
+# blob parser and remap engine on the host; cfgtool-test checks the tool (and the
+# workbench encoder it shares) against them.
+CFGSIM_SRC := tools/cfgsim.c src/core/g7_remap.c src/core/g7_lkrec.c
+cfgsim: $(BUILD_DIR)/cfgsim
+$(BUILD_DIR)/cfgsim: $(CFGSIM_SRC) include/g7_remap.h include/g7_input.h include/g7_gyro.h | $(BUILD_DIR)
+	$(HOST_CC) $(HOST_CFLAGS) $(CFGSIM_SRC) -o $@
+cfgtool-test: $(BUILD_DIR)/cfgsim
+	node $(ROOT)/tools/g7-config/test.js
 
 disasm: $(TARGET).elf
 	$(OBJDUMP) -h -d $(TARGET).elf | head -120

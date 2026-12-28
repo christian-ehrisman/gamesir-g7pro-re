@@ -15,6 +15,8 @@ words, parses the register summary and the requested memory dump, and checks:
     (open_seen stays 0 because no host opens the port in the emulator)
   - g7_log task runs, queues the expected startup/key/guard lines into its ring
     and never drains them (port closed), with no dropped lines
+  - g7_bt_start() autostarts only after the guard marks the boot stable
+    (never before: early boot / USB-CDC recovery is not gated on the BT stack)
   - with --expect-isp-reason N, the UBOOT request marker was set to N
     (used for the Home+Options combo run)
 
@@ -26,6 +28,12 @@ import subprocess
 import sys
 
 RING_SIZE = 4096
+PORTA_BASE = 0x001E5000
+XIP_ORIGIN = 0x01E000C0
+APP_SLOT_MAX = 0x0005FA04
+RAM_CODE_ORIGIN = 0x02000000
+RAM_CODE_LIMIT = 0x02010000
+MIN_STACK_HALF = 0x400
 
 
 def nm_symbols(nm: str, elf: str) -> dict[str, int]:
@@ -41,18 +49,93 @@ def nm_symbols(nm: str, elf: str) -> dict[str, int]:
     return syms
 
 
+def check_elf_invariants(syms: dict[str, int]) -> list[tuple[str, bool, str]]:
+    """Verify linker/startup/recovery invariants on any target or emu ELF."""
+    req = [
+        "_start",
+        "text_end",
+        "_cpu0_sstack_begin",
+        "_cpu0_boot_stack_end",
+        "_cpu0_sstack_end",
+        "_bss_start",
+        "_bss_end",
+        "_g7_noinit_begin",
+        "_g7_noinit_end",
+        "g7_enter_isp",
+        "g7_setup_arch",
+        "__wrap_request_irq",
+        "__wrap_xTaskCreate",
+        "log_mutex",
+    ]
+    missing = [s for s in req if s not in syms]
+    if missing:
+        return [("required safety symbols present", False, f"missing: {', '.join(missing)}")]
+
+    start = syms["_start"]
+    text_end = syms["text_end"]
+    s_beg = syms["_cpu0_sstack_begin"]
+    b_end = syms["_cpu0_boot_stack_end"]
+    s_end = syms["_cpu0_sstack_end"]
+    bss_s = syms["_bss_start"]
+    bss_e = syms["_bss_end"]
+    ni_s = syms["_g7_noinit_begin"]
+    ni_e = syms["_g7_noinit_end"]
+    isp = syms["g7_enter_isp"]
+
+    return [
+        (
+            "XIP _start at 0x01E000C0 and text fits app slot",
+            start == XIP_ORIGIN and start < text_end <= XIP_ORIGIN + APP_SLOT_MAX,
+            f"_start={start:#x} text_end={text_end:#x} limit={XIP_ORIGIN + APP_SLOT_MAX:#x}",
+        ),
+        (
+            "split boot stack vs supervisor IRQ stack (>=0x400 each)",
+            s_beg < b_end < s_end
+            and (b_end - s_beg) >= MIN_STACK_HALF
+            and (s_end - b_end) >= MIN_STACK_HALF,
+            f"sstack=[{s_beg:#x},{s_end:#x}) boot_end={b_end:#x}",
+        ),
+        (
+            ".g7_noinit crash-loop state outside .bss and non-empty",
+            bss_s <= bss_e <= ni_s < ni_e,
+            f"bss=[{bss_s:#x},{bss_e:#x}) noinit=[{ni_s:#x},{ni_e:#x})",
+        ),
+        (
+            "g7_enter_isp in SRAM .ram_code (safe across hw_mmu_disable)",
+            RAM_CODE_ORIGIN <= isp < RAM_CODE_LIMIT,
+            f"g7_enter_isp={isp:#x}",
+        ),
+        (
+            "SRAM alias wrappers (__wrap_request_irq/__wrap_xTaskCreate) linked",
+            syms["__wrap_request_irq"] >= XIP_ORIGIN
+            and syms["__wrap_xTaskCreate"] >= XIP_ORIGIN,
+            f"irq={syms['__wrap_request_irq']:#x} task={syms['__wrap_xTaskCreate']:#x}",
+        ),
+    ]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("elf")
-    ap.add_argument("emulator")
+    ap.add_argument("emulator", nargs="?")
     ap.add_argument("--nm", required=True)
+    ap.add_argument(
+        "--elf-check-only",
+        action="store_true",
+        help="verify static ELF safety invariants without running pi32emu",
+    )
     # At 24 MHz with TICK_DIV=100 the tick fires 4x as often per emulated
     # instruction as at the old 96 MHz clock; the crash-loop guard needs
-    # ~6M steps for 300 scans and the log task's stable line.
-    ap.add_argument("--steps", type=int, default=7_500_000)
+    # ~7.5M steps for 300 scans and the log task's stable line (2026-12-22:
+    # more console/log-task work pushed it past 7.5M; 9M leaves margin;
+    # 2026-12-25: power + rumble ticks landed exactly on 300 scans at 9M,
+    # so 10M).
+    ap.add_argument("--steps", type=int, default=10_000_000)
     # Home (bit18) + Options (bit20) clear: the early UBOOT combo check would
-    # otherwise enter the bootloader before the scheduler starts.
-    ap.add_argument("--key1", type=lambda s: int(s, 0), default=0x716BCFFF)
+    # otherwise enter the bootloader before the scheduler starts.  Trigger-stop
+    # switches (bits 29/30) clear too: with M (bit22) set they would fire the
+    # M + LT/RT hair-trigger toggle (real idle scan is 0x00000000).
+    ap.add_argument("--key1", type=lambda s: int(s, 0), default=0x116BCFFF)
     ap.add_argument("--key2", type=lambda s: int(s, 0), default=0x3)
     ap.add_argument("--min-ticks", type=int, default=100)
     ap.add_argument("--expect-isp-reason", type=int, default=None,
@@ -60,6 +143,16 @@ def main() -> int:
     args = ap.parse_args()
 
     syms = nm_symbols(args.nm, args.elf)
+    elf_checks = check_elf_invariants(syms)
+    if args.elf_check_only:
+        failed = [c for c in elf_checks if not c[1]]
+        for name, ok, val in elf_checks:
+            print(f"  {'ok  ' if ok else 'FAIL'} {name}: {val}")
+        print(f"elf-safety-check ({args.elf}): {'PASS' if not failed else 'FAIL'}")
+        return 0 if not failed else 1
+    if not args.emulator:
+        print("emu-test: emulator path required unless --elf-check-only is set", file=sys.stderr)
+        return 2
     needed = [
         "xTickCount",
         "g7_key1_raw",
@@ -93,6 +186,9 @@ def main() -> int:
         "g7_log_task_rc",
         "g7_log_task_ticks",
         "g7_log_flush_calls",
+        "g7_bt_started",
+        "g7_jam_count",
+        "g7_jam_active",
     ]
     missing = [s for s in needed if s not in syms]
     if missing:
@@ -102,6 +198,10 @@ def main() -> int:
     # Request each exported word separately so symbol layout/order cannot
     # break the smoke test.  The log ring is requested as a whole.
     words = {s: syms[s] for s in needed if s != "g7_log_ring"}
+    if "g7_jam_last" in syms:   # struct g7_jam: kind, t0, dur, state, ...
+        for i, f in enumerate(("kind", "t0", "dur", "state", "ctl_n",
+                               "ctl_last", "resets", "txcsr", "ring", "ticks")):
+            words[f"jam_{f}"] = syms["g7_jam_last"] + 4 * i
 
     cmd = [
         args.emulator,
@@ -114,6 +214,7 @@ def main() -> int:
     ]
     ranges = [f"0x{addr:x}:0x4" for addr in sorted(set(words.values()))]
     ranges.append(f"0x{syms['g7_log_ring']:x}:0x{RING_SIZE:x}")
+    ranges.append(f"0x{PORTA_BASE:x}:0x10")
     for r in ranges:
         cmd += ["--mem", r]
     proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
@@ -155,6 +256,9 @@ def main() -> int:
         v = {name: u32(addr) for name, addr in words.items()}
         ring_base = syms["g7_log_ring"]
         ring = bytes(u8(ring_base + i) for i in range(RING_SIZE))
+        porta_out = u32(PORTA_BASE + 0x0)
+        porta_dir = u32(PORTA_BASE + 0x8)
+        porta_die = u32(PORTA_BASE + 0xC)
     except KeyError as e:
         sys.stderr.write(out)
         print(f"emu-test: FAIL missing memory dump at {e}", file=sys.stderr)
@@ -174,11 +278,18 @@ def main() -> int:
     isp_reason = v["g7_isp_reason"]
 
     if args.expect_isp_reason is not None:
-        checks = [
+        combo_pin_mask = (1 << 1) | (1 << 5) | (1 << 13) | (1 << 14)
+        combo_out_want = (1 << 13) | (1 << 14)  # PA13=1, PA14=1, PA1=0, PA5=0
+        checks = list(elf_checks) + [
             ("early UBOOT request reason", isp_reason == args.expect_isp_reason,
              f"{isp_reason} (want {args.expect_isp_reason})"),
             ("guard boot count", boot_count == 1, boot_count),
             ("guard run count cleared before ISP", boot_run == 0, boot_run),
+            ("combo PORTA setup (PA1=0, PA5=0, PA13=1, PA14=1 outputs)",
+             (porta_dir & combo_pin_mask) == 0
+             and (porta_die & combo_pin_mask) == combo_pin_mask
+             and (porta_out & combo_pin_mask) == combo_out_want,
+             f"out={porta_out:#06x} dir={porta_dir:#06x} die={porta_die:#06x}"),
         ]
         failed = [c for c in checks if not c[1]]
         for name, ok, val in checks:
@@ -200,8 +311,10 @@ def main() -> int:
         b"eeprom: status=3 init_rc=0 present=0 timeouts=",
         b"eeprom: sensor=00 00 00 sentinel=0",
         b"usb: started=1 rc=0 open=0",
-        b"keys: raw1=716bcfff raw2=3 changed=00000000",
-        b"keys: accepted=716bcfff logical=c00fafff",
+        b"crash: none",
+        b"bt: autostart after guard-stable (btauto 0 to disable)",
+        b"keys: raw1=116bcfff raw2=3 changed=00000000",
+        b"keys: accepted=116bcfff logical=c003afff",
         b"guard: stable after 300 scans",
     ]
     log_ok = (head > 0 and tail == 0 and v["g7_log_dropped"] == 0
@@ -211,7 +324,12 @@ def main() -> int:
               and all(line in ring_bytes for line in required_log_lines))
 
     expected_pled = 1 if (scans // 100) % 2 == 0 else 0
-    checks = [
+    board_pin_mask = (1 << 1) | (1 << 14)
+    checks = list(elf_checks) + [
+        ("PORTA board power/rail pins (PA1=0, PA14=1 outputs)",
+         (porta_dir & board_pin_mask) == 0
+         and (porta_out & board_pin_mask) == (1 << 14),
+         f"out={porta_out:#06x} dir={porta_dir:#06x}"),
         ("irqs > 0", irqs > 0, irqs),
         (f"xTickCount >= {args.min_ticks}", ticks >= args.min_ticks, ticks),
         ("key1_raw matches --key1", key1_raw == args.key1, hex(key1_raw)),
@@ -223,6 +341,14 @@ def main() -> int:
         ("guard run cleared after stable scans", guard_cleared == 1 and boot_run == 0,
          f"cleared={guard_cleared} run={boot_run}"),
         ("no early UBOOT request", isp_reason == 0, isp_reason),
+        ("BT autostart only after guard-stable",
+         v["g7_bt_started"] == (1 if guard_cleared == 1 else 0)
+         and (v["g7_bt_started"] == 0
+              or (b"guard: stable after" in ring_bytes
+                  and b"btstart: calling" in ring_bytes
+                  and ring_bytes.index(b"guard: stable after")
+                  < ring_bytes.index(b"btstart: calling"))),
+         f"started={v['g7_bt_started']} cleared={guard_cleared}"),
         ("EEPROM status ABSENT", v["g7_eeprom_status"] == 3,
          v["g7_eeprom_status"]),
         ("EEPROM iic init_rc 0", v["g7_eeprom_init_rc"] == 0,
@@ -243,6 +369,11 @@ def main() -> int:
          f"started={v['g7_usb_started']} rc={v['g7_usb_rc']}"),
         ("USB CDC port never opened in emulator", v["g7_usb_open_seen"] == 0,
          v["g7_usb_open_seen"]),
+        ("console-health monitor saw no jam (log task kept looping)",
+         v["g7_jam_count"] == 0 and v["g7_jam_active"] == 0,
+         f"jams={v['g7_jam_count']} active={v['g7_jam_active']} last: "
+         f"kind={v.get('jam_kind')} t0={v.get('jam_t0')} dur={v.get('jam_dur')} "
+         f"ticks={v.get('jam_ticks')} ring={v.get('jam_ring')}"),
         ("log task created and running",
          v["g7_log_task_created"] == 1 and v["g7_log_task_rc"] == 0
          and v["g7_log_task_ticks"] > 0 and v["g7_log_flush_calls"] > 0,

@@ -15,8 +15,19 @@
 #include "g7_hid.h"
 #include "g7_input.h"
 #include "g7_keys.h"
+#include "g7_trig_target.h"
+#include "g7_stick_target.h"
+#include "g7_led_target.h"
+#include "g7_power_target.h"
+#include "g7_rumble_target.h"
+#include "g7_led.h"
+#include "g7_cfg_target.h"
+#include "g7_imu_target.h"
 #include "g7_log.h"
 #include "g7_usb.h"
+#include "g7_adc.h"
+#include "g7_hostsel.h"
+#include "g7_mode.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -24,7 +35,6 @@ typedef uint32_t u32;
 
 /* SDK runtime (fw-AC63_BT_SDK, Apache-2.0). */
 extern void memory_init(void);
-extern void log_early_init(int size);
 extern void os_init(void);
 extern void os_start(void);
 extern void os_time_dly(int ticks);
@@ -33,6 +43,9 @@ extern unsigned long jiffies_msec(void);
  * priority/stack/qsize in task_info_table by name (task.h prototype). */
 extern int task_create(void (*task)(void *p), void *p, const char *name);
 extern void wdt_close(void);
+extern void wdt_init(u8 time);
+extern void wdt_clear(void);
+#define WDT_4S 0x0Cu /* asm/wdt.h */
 extern void port_init(void);
 extern void tick_timer_init(void);
 extern void sys_timer_init(void);
@@ -44,6 +57,7 @@ extern void clk_voltage_init(u8 mode, u8 sys_dvdd, u8 pwr_mode, u8 vdc13);
 extern void power_init(const void *param);
 extern void request_irq(u8 index, u8 priority, void (*handler)(void), u8 cpu_id);
 extern u8 p33_rx_1byte(u16 addr);
+extern void p33_tx_1byte(u16 addr, u8 data0);
 
 /* Back to the MaskROM USB bootloader (4c4a:2342), as stock and the SDK's
  * go_mask_usb_updata(): boot state UPGRADE_USB_SOFT_KEY (2), then a soft
@@ -55,6 +69,7 @@ extern void hw_mmu_disable(void);
 extern void nvram_set_boot_state(u32 state);
 
 #define G7_P3_RST_SRC          0x0012u
+#define G7_P3_ANA_LAT          0x00afu   /* pad/analog latch (asm/power/p33.h) */
 #define G7_CLOCK_PWR_CON       (*(volatile u32 *)0x001e0000u)
 #define G7_PWR_CON_RESET_BIT   (1u << 4)
 
@@ -124,9 +139,14 @@ static void g7_stack_magic_fill(void)
 __attribute__((interrupt("")))
 void exception_irq_handler(void)
 {
-    for (;;) {
-        __asm__ volatile("nop");
-    }
+    u32 reti, rete, rets;
+    /* Capture the interrupted PC/return state before any C call (which
+     * overwrites rets).  Record it outside .bss and reset: never spin here
+     * with D+ up, or the host only sees an ACKed SETUP and no EP0 IN. */
+    __asm__ volatile("%0 = reti" : "=r"(reti) :: "memory");
+    __asm__ volatile("%0 = rete" : "=r"(rete) :: "memory");
+    __asm__ volatile("%0 = rets" : "=r"(rets) :: "memory");
+    g7_crash_reset(G7_CRASH_KIND_IRQ, reti, rete, rets);
 }
 
 /* Open both global interrupt gates and clear the priority mask.
@@ -158,7 +178,48 @@ struct g7_noinit {
     u32 rst_src;
     u8 last[16];
     u8 early[8];
+    /* Crash breadcrumbs from exception_irq_handler / cpu_assert_debug. */
+    u32 crash_magic;
+    u32 crash_count;
+    u32 crash_kind;
+    u32 crash_reti;
+    u32 crash_rete;
+    u32 crash_rets;
+    u32 crash_bt_step;
+    /* btstart breadcrumbs (G7_BTMARK_*); valid when bt_magic matches. */
+    u32 bt_magic;
+    u32 bt_bits;
+    u32 bt_last_bit;
+    u32 bt_last_val;
+    u32 bt_seq;
+    char bt_task[12];
+    u32 bt_ring_bit[16];
+    u32 bt_ring_val[16];
+    /* BT autostart policy (appended; read/written only by app_core). */
+    u32 bt_crash_base;   /* crash_count when BT was armed this boot */
+    u32 bt_auto_off;     /* == G7_BTAUTO_OFF_MAGIC: autostart disabled */
+    /* Operating mode (appended): restart reason and `pwr sw` simulation. */
+    u32 mode_restart;    /* == G7_MODE_RESTART_MAGIC: restarted for a switch move */
+    u32 sw_sim_magic;    /* == G7_SW_SIM_MAGIC: simulated switch position */
+    u32 sw_sim_raw;      /* ADC value fed instead of the switch */
+    u32 sw_sim_real;     /* real position when it was set */
+    u32 sw_sim_boots;    /* restarts left */
 };
+
+/* Snapshot of the previous boot's btmark state, taken in g7_guard_boot()
+ * before any task_create can add marks, then printed by the app task. */
+static struct {
+    u32 valid, bits, seq;
+    u32 ring_bit[16];
+    u32 ring_val[16];
+    char task[12];
+} g7_btsnap;
+
+#define G7_BTMARK_MAGIC 0x6737424du /* "G7BM" */
+
+#define G7_CRASH_MAGIC 0x67374352u /* "G7CR" */
+#define G7_BTAUTO_OFF_MAGIC 0x6737414Fu /* "G7AO" */
+#define G7_RST_SRC_WDT      0x4u        /* measured: wdtest irq|block */
 
 static volatile struct g7_noinit g7_nv __attribute__((section(".g7_noinit")));
 
@@ -168,10 +229,273 @@ volatile u32 g7_boot_count;
 volatile u32 g7_boot_rst_src;
 volatile u32 g7_guard_cleared;
 volatile u32 g7_isp_reason;
+volatile u32 g7_bt_start_req;
+volatile u32 g7_bt_started;
+volatile u32 g7_wdtest;   /* 1 = spin IRQs-off, 2 = block w/o kicking */
+volatile u32 g7_bt_auto_skip;  /* why autostart was skipped (0 = not) */
+
+/* Operating mode from the rear switch (g7_mode.h, notes/24), as stock v2.55:
+ * a settled move into or out of the middle is a clean restart (BT
+ * disconnected first), and one decision at guard-stable picks WIRED (middle:
+ * USB only, the radio never runs), CHARGE (side position, plugged in, not
+ * started by Home: radio off, ring dark, Home connects) or WIRELESS.
+ * Unplugged in WIRED/CHARGE is off (power policy G7_PWR_OFF_WIRED). */
+extern void p33_soft_reset(void);
+extern g7_modesw_t g7_sw;
+extern volatile u32 g7_power_boot_wkup;
+volatile u32 g7_mode;           /* G7_MODE_*, decided at guard-stable */
+volatile u32 g7_bt_wired_hold;  /* radio held (WIRED / CHARGE) */
+static u8 g7_sw_acted = G7_SW_UNKNOWN;   /* position the mode is for */
+static u32 g7_sw_moved_t;       /* last accepted switch change */
+static u8 g7_restart_stage;     /* 1 disconnecting, 2 settling, then restart */
+static u32 g7_restart_t0, g7_restart_resend_t;
+static volatile u8 g7_home_sim;  /* `pwr home`: a Home press for the mode logic */
+int g7_bt_auto_enabled(void);
+#define G7_SW_ADC_CH    0xAu      /* mode switch ladder on PC4 (notes/21) */
+#define G7_MODE_RESTART_MAGIC 0x6737534Du  /* "G7SM": restarted for a switch move */
+#define G7_SW_SIM_MAGIC       0x67375353u  /* "G7SS": `pwr sw` position active */
+#define G7_SW_SIM_BOOTS       6u     /* a simulated position outlives 6 restarts at most */
+#define G7_SW_SETTLE_MS    500u   /* dongle <-> BT passes the middle: not a move into it */
+/* Same steps as the power-off path (g7_power_target.c OFF_*). */
+#define G7_WIRED_DISC_MS   1500u  /* wait for the host to see the disconnect */
+#define G7_WIRED_RESEND_MS 200u   /* re-send it (the C2 saw it dropped) */
+#define G7_WIRED_SETTLE_MS 200u   /* scan off + log line out, then restart */
+
+/* Accepted switch change (any time): the BT role follows a side at once;
+ * the middle never touches BT (a pass-through must not page anyone). */
+static void g7_mode_switch(unsigned pos)
+{
+    g7_sw_moved_t = (u32)jiffies_msec();
+    if (pos != G7_SW_MIDDLE) {
+        g7_bt_switch_changed(pos);
+    } else {
+        g7_log("mode: switch middle (raw %d)", (int)g7_sw.raw);
+    }
+}
+
+/* After guard-stable only: a restart before it would count toward the
+ * crash-loop guard (three unstable boots enter UBOOT). */
+static void g7_mode_tick(void)
+{
+    u32 now = (u32)jiffies_msec();
+    if (!g7_guard_cleared) {
+        return;
+    }
+    if (g7_restart_stage == 0u) {
+        unsigned pos = g7_sw.pos;
+        if (!g7_mode_needs_restart(g7_sw_acted, pos)) {
+            if (pos != G7_SW_UNKNOWN) {
+                g7_sw_acted = (u8)pos;   /* side to side, or back before settling */
+            }
+            return;
+        }
+        if ((u32)(now - g7_sw_moved_t) < G7_SW_SETTLE_MS) {
+            return;
+        }
+        g7_log("mode: switch %s -> %s: restarting%s", g7_modesw_name(g7_sw_acted),
+               g7_modesw_name(pos), g7_bt_started ? " (disconnecting first)" : "");
+        g7_restart_stage = 1u;
+        g7_restart_t0 = g7_restart_resend_t = now;
+        if (g7_bt_started) {
+            g7_bt_halt();
+        }
+        return;
+    }
+    if (g7_restart_stage == 1u) {
+        int link = g7_bt_started && g7_bt_link_up();
+        if (link && (u32)(now - g7_restart_t0) < G7_WIRED_DISC_MS) {
+            if ((u32)(now - g7_restart_resend_t) >= G7_WIRED_RESEND_MS) {
+                g7_restart_resend_t = now;
+                g7_bt_halt();
+            }
+            return;
+        }
+        if (g7_bt_started) {
+            g7_log("mode: link %s after %u ms", link ? "still up" : "down",
+                   (unsigned)(now - g7_restart_t0));
+            g7_bt_halt();                   /* link down: scan off */
+        }
+        g7_restart_stage = 2u;
+        g7_restart_t0 = now;
+    } else if ((u32)(now - g7_restart_t0) >= G7_WIRED_SETTLE_MS) {
+        g7_nv.mode_restart = G7_MODE_RESTART_MAGIC;
+        g7_led_off_now();   /* the ring latches its last frame through a reset */
+        p33_soft_reset();
+    }
+}
+
+/* Home press (rising edge) while the radio is held for charging only. */
+static void g7_mode_home(void)
+{
+    if (g7_mode == G7_MODE_CHARGE && g7_bt_wired_hold && !g7_bt_started &&
+        g7_sw.pos != G7_SW_MIDDLE && !g7_restart_stage) {
+        g7_bt_wired_hold = 0u;
+        g7_mode = G7_MODE_WIRELESS;
+        g7_bt_start_req = 1u;
+        g7_log("mode: Home pressed: %s, BT starting", g7_mode_name(g7_mode));
+    }
+}
+
+/* Guard-stable: the one mode decision of this boot. */
+/* WIRED: no host opened the gamepad this long after the mode decision
+ * (a charger, or a host that is off): ring dark, as stock "wire pc wait usb
+ * connect over time" (stock then sleeps; we stay on while 5 V is present
+ * and still answer a host that turns up). notes/16. */
+#define G7_WIRED_HOST_WAIT_MS 15000u
+static u32 g7_wired_t0;
+
+static void g7_mode_decide(void)
+{
+    int from_switch = g7_nv.mode_restart == G7_MODE_RESTART_MAGIC;
+    int ext = g7_ext_power();
+    g7_nv.mode_restart = 0u;
+    if (g7_nv.sw_sim_magic == G7_SW_SIM_MAGIC && g7_nv.sw_sim_boots-- == 0u) {
+        g7_nv.sw_sim_magic = 0u;
+        g7_log("mode: switch simulation expired");
+    }
+    g7_mode = g7_mode_boot(g7_sw.pos, ext, g7_power_boot_wkup, from_switch);
+    g7_sw_acted = g7_sw.pos;
+    g7_log("mode: %s (switch %s, 5 V %u, wake 0x%02x%s)", g7_mode_name(g7_mode),
+           g7_modesw_name(g7_sw.pos), (unsigned)ext, (unsigned)g7_power_boot_wkup,
+           from_switch ? ", after a switch move" : "");
+    if (g7_mode == G7_MODE_WIRED) {
+        g7_wired_t0 = (u32)jiffies_msec();
+        g7_usb_want_hid = 1u;       /* the log task re-enumerates with the gamepad */
+    }
+    if (g7_mode != G7_MODE_WIRELESS) {
+        g7_bt_wired_hold = 1u;
+    } else if (!g7_bt_auto_skip && !g7_bt_started && g7_bt_auto_enabled()) {
+        g7_bt_start_req = 1u;
+    }
+}
+
+/* Switch ADC sample, or the `pwr sw` simulated position (unattended tests).
+ * Moving the real switch ends the simulation. */
+static int g7_sw_sample(void)
+{
+    int raw = g7_adc_read_avg(G7_SW_ADC_CH, 4u);
+    if (g7_nv.sw_sim_magic != G7_SW_SIM_MAGIC) {
+        return raw;
+    }
+    if (g7_modesw_classify(raw, g7_nv.sw_sim_real) != g7_nv.sw_sim_real) {
+        g7_nv.sw_sim_magic = 0u;
+        g7_log("mode: switch moved by hand: simulation off");
+        return raw;
+    }
+    return (int)g7_nv.sw_sim_raw;
+}
+
+/* `pwr sw dongle|mid|bt|auto`, `pwr home` (g7_power_target.c). */
+void g7_mode_sim_switch(int pos)
+{
+    static const u16 raw[3] = {0u, 508u, 1017u};   /* measured levels, notes/21 */
+    if (pos < 0 || pos > 2) {
+        g7_nv.sw_sim_magic = 0u;
+        g7_log("mode: switch simulation off");
+        return;
+    }
+    g7_nv.sw_sim_real = (u32)g7_modesw_classify(g7_adc_read_avg(G7_SW_ADC_CH, 4u),
+                                                g7_sw.pos);
+    g7_nv.sw_sim_raw = raw[pos];
+    g7_nv.sw_sim_boots = G7_SW_SIM_BOOTS;
+    g7_nv.sw_sim_magic = G7_SW_SIM_MAGIC;
+    g7_log("mode: switch simulated at %s (real %s; moving it ends this)",
+           g7_modesw_name((unsigned)pos), g7_modesw_name(g7_nv.sw_sim_real));
+}
+
+void g7_mode_sim_home(void)
+{
+    g7_home_sim = 1u;
+}
+
+/* CDC `btauto 0|1`: survives soft/WDT resets (.g7_noinit), not power-off. */
+void g7_bt_auto_set(int on)
+{
+    g7_nv.bt_auto_off = on ? 0u : G7_BTAUTO_OFF_MAGIC;
+}
+
+int g7_bt_auto_enabled(void)
+{
+    return g7_nv.bt_auto_off != G7_BTAUTO_OFF_MAGIC;
+}
+
+/* Autostart policy: skip once when the previous boot had BT armed
+ * (g7_btsnap, captured by the frozen g7_guard_boot) and that session ended
+ * abnormally: watchdog reset, a new crash record, or g7_bt_start() never
+ * returned.  Returns 0 to start, else a reason code. */
+static u32 g7_bt_auto_decide(void)
+{
+    if (!g7_bt_auto_enabled()) {
+        return 1u;  /* btauto 0 */
+    }
+    if (g7_btsnap.valid) {
+        if (g7_boot_rst_src == G7_RST_SRC_WDT) {
+            return 2u;
+        }
+        if (g7_nv.crash_count != g7_nv.bt_crash_base) {
+            return 3u;
+        }
+        if (!(g7_btsnap.bits & G7_BTMARK_START_RETURN)) {
+            return 4u;
+        }
+    }
+    return 0u;
+}
 
 static void g7_crumb(int n)
 {
     g7_nv.last[g7_nv.boots & 15u] = (u8)n;
+}
+
+void g7_btmark(u32 bit, u32 val)
+{
+    if (g7_nv.bt_magic != G7_BTMARK_MAGIC) {
+        if (bit != G7_BTMARK_WDT_ARMED) {
+            return;   /* only record once btstart has armed the run */
+        }
+        g7_nv.bt_magic = G7_BTMARK_MAGIC;
+        g7_nv.bt_bits = 0u;
+        g7_nv.bt_seq = 0u;
+        g7_nv.bt_task[0] = '\0';
+    }
+    g7_nv.bt_ring_bit[g7_nv.bt_seq & 15u] = bit;
+    g7_nv.bt_ring_val[g7_nv.bt_seq & 15u] = val;
+    g7_nv.bt_bits |= bit;
+    g7_nv.bt_last_bit = bit;
+    g7_nv.bt_last_val = val;
+    g7_nv.bt_seq++;
+}
+
+void g7_btmark_task(const char *name)
+{
+    u32 i = 0u;
+    if (g7_nv.bt_magic != G7_BTMARK_MAGIC) {
+        return;
+    }
+    if (name) {
+        for (; i < sizeof(g7_nv.bt_task) - 1u && name[i]; i++) {
+            g7_nv.bt_task[i] = name[i];
+        }
+    }
+    g7_nv.bt_task[i] = '\0';
+}
+
+__attribute__((noinline, noreturn))
+void g7_crash_reset(u32 kind, u32 reti, u32 rete, u32 rets)
+{
+    g7_nv.crash_magic = G7_CRASH_MAGIC;
+    g7_nv.crash_count++;
+    g7_nv.crash_kind = kind;
+    g7_nv.crash_reti = reti;
+    g7_nv.crash_rete = rete;
+    g7_nv.crash_rets = rets;
+    g7_nv.crash_bt_step = g7_bt_step;
+    g7_crumb(0xC0u | (kind & 0x0Fu));
+    local_irq_disable();
+    G7_CLOCK_PWR_CON |= G7_PWR_CON_RESET_BIT;
+    for (;;) {
+        __asm__ volatile("nop");
+    }
 }
 
 __attribute__((section(".volatile_ram_code"), noinline, used))
@@ -189,12 +513,28 @@ static void g7_enter_isp(void)
 
 void g7_request_isp(uint32_t reason)
 {
+    /* Never leave the 4 s watchdog running into MaskROM UBOOT. */
+    wdt_close();
     g7_isp_reason = reason;
     g7_enter_isp();
 }
 
 static void g7_guard_boot(void)
 {
+    if (g7_nv.magic == G7_GUARD_MAGIC && g7_nv.bt_magic == G7_BTMARK_MAGIC) {
+        g7_btsnap.valid = 1u;
+        g7_btsnap.bits = g7_nv.bt_bits;
+        g7_btsnap.seq = g7_nv.bt_seq;
+        for (u32 i = 0; i < 16u; i++) {
+            g7_btsnap.ring_bit[i] = g7_nv.bt_ring_bit[i];
+            g7_btsnap.ring_val[i] = g7_nv.bt_ring_val[i];
+        }
+        for (u32 i = 0; i < sizeof(g7_btsnap.task); i++) {
+            g7_btsnap.task[i] = g7_nv.bt_task[i];
+        }
+        g7_btsnap.task[sizeof(g7_btsnap.task) - 1u] = '\0';
+    }
+    g7_nv.bt_magic = 0u;   /* disarm before any boot-time task_create */
     if (g7_nv.magic != G7_GUARD_MAGIC) {   /* power-on: RAM is random */
         g7_nv.magic = G7_GUARD_MAGIC;
         g7_nv.run = 0;
@@ -206,6 +546,16 @@ static void g7_guard_boot(void)
         for (unsigned i = 0; i < 8; i++) {
             g7_nv.early[i] = 0;
         }
+        g7_nv.crash_magic = 0;
+        g7_nv.crash_count = 0;
+        g7_nv.crash_kind = 0;
+        g7_nv.crash_reti = 0;
+        g7_nv.crash_rete = 0;
+        g7_nv.crash_rets = 0;
+        g7_nv.crash_bt_step = 0;
+        g7_nv.bt_magic = 0;
+        g7_nv.mode_restart = 0;
+        g7_nv.sw_sim_magic = 0;
     }
     g7_nv.boots++;
     g7_nv.rst_src = p33_rx_1byte(G7_P3_RST_SRC);
@@ -237,13 +587,21 @@ static void __attribute__((noinline)) g7_setup_arch(void)
     g7_guard_boot();
 
     memory_init();
-    /* Stock startup initialises the SDK log mutex/pool before any SDK
-     * log_print (sdfile/syscfg init emit log lines); without this the first
-     * log_print in sdfile_init blocks forever on the zeroed mutex. */
-    log_early_init(1024);
+    /* SDK log_print() is replaced by a strong no-op in sdk_stubs.c, and
+     * log_early_init() is intentionally not called: the SDK logger takes a
+     * mutex and can call local_irq_enable() from usb_isr() context.  Our CDC
+     * logger (g7_log) is independent of it. */
     g7_stack_magic_fill();
     wdt_close();
     port_init();
+    /* Release the pad/analog latch. The library's soft-off
+     * (power_set_soft_poweroff) sets P3_ANA_LAT to 0xFF and only
+     * power_wakeup_init() clears it; the SDK calls that at board init, we
+     * only before soft-off. Without this, after a Home or 5 V wake from
+     * soft-off every pad stays frozen (keys, LEDs, I2C, ADC dead, and the
+     * UBOOT combo below unreadable) until a PMU reset. 0 is its power-on
+     * value, so on any other boot this changes nothing. notes/22. */
+    p33_tx_1byte(G7_P3_ANA_LAT, 0u);
 
     /* Stock UBOOT combo: Home + Options held at power-up. */
     if (g7_board_isp_combo()) {
@@ -276,6 +634,10 @@ static void __attribute__((noinline)) g7_setup_arch(void)
     power_init(&g7_power_param);
     g7_irq_global_enable();
     g7_crumb(4);
+    /* Watchdog always on from here: only the app_core loop (and the btstart
+     * trace/initcall points) feed it via g7_wdt_kick(). */
+    wdt_init(WDT_4S);
+    g7_wdt_kick();
 }
 
 static g7_profile_t g_profile;
@@ -316,6 +678,8 @@ static const g7_id_btn_t g7_id_btn_map[] = {
 static g7_engine_t g_engine;
 static g7_input_t g_engine_in;
 static g7_output_t g_engine_out;
+/* Debounced key1 (raw bits + trigger virtual bits): M is not a logical ID. */
+static uint32_t g7_key1_accepted;
 static uint8_t g_rpt_buf[G7_RPT_COUNT][G7_RPT_BUF_MAX];
 static uint8_t g_rpt_last[G7_RPT_COUNT][G7_RPT_BUF_MAX];
 static uint8_t g_rpt_sent[G7_RPT_COUNT];
@@ -340,13 +704,24 @@ static void g7_logical_to_input(uint32_t logical, g7_input_t *in)
             buttons |= G7_BIT(g7_id_btn_map[i].btn);
         }
     }
+    /* M (raw key1 bit 22) has no stock logical ID: take it debounced. */
+    if (g7_key1_accepted & G7_KEY1_M) {
+        buttons |= G7_BIT(G7_BTN_M);
+    }
     in->buttons = buttons;
-    in->lx = 0;
-    in->ly = 0;
-    in->rx = 0;
-    in->ry = 0;
-    in->lt = ((logical & G7_ID_BIT(G7_ID_TRIGGER1)) != 0u) ? 255u : 0u;
-    in->rt = ((logical & G7_ID_BIT(G7_ID_TRIGGER2)) != 0u) ? 255u : 0u;
+    /* hjc723 sticks (g7_stick_target.c), ly/ry up-positive.  The core
+     * (g7_input/g7_engine/g7_hid) works in -2048..2047; the stick pipeline
+     * in -32767..32767 (HYPOTHESES #28: feeding it unscaled saturated every
+     * deflection past ~6 %). */
+    in->lx = (int16_t)(g7_stick_out(0) / 16);
+    in->ly = (int16_t)(g7_stick_out(1) / 16);
+    in->rx = (int16_t)(g7_stick_out(2) / 16);
+    in->ry = (int16_t)(g7_stick_out(3) / 16);
+    /* Analog hall triggers (g7_trig_target.c): stock report builder
+     * 0x1e1d85c scales the 0..1023 output by 255/1023. */
+    (void)logical;
+    in->lt = g7_trig_hid(0);
+    in->rt = g7_trig_hid(1);
 }
 
 static void g7_encode_report(uint32_t idx, const g7_output_t *out, uint8_t *buf)
@@ -359,6 +734,58 @@ static void g7_encode_report(uint32_t idx, const g7_output_t *out, uint8_t *buf)
         g7_hid_keyboard_report(out, buf);
     } else {
         g7_hid_mouse_report(out, buf);
+    }
+}
+
+/* Relative mouse motion (gyro, cursor keys, wheel) accumulates here until a
+ * report goes out: a busy BT link must not lose motion, and equal non-zero
+ * deltas on consecutive ticks are real motion, not a duplicate report. */
+static int32_t g_macc_x, g_macc_y, g_macc_w;
+static int32_t g_msent_x, g_msent_y, g_msent_w;
+static g7_output_t g_mouse_out;
+volatile uint32_t g7_mouse_reports;
+
+static int32_t g7_clamp32(int32_t v, int32_t lim)
+{
+    return v > lim ? lim : v < -lim ? -lim : v;
+}
+
+static void __attribute__((noinline)) g7_mouse_accumulate(int connected)
+{
+    if (!connected) {
+        g_macc_x = g_macc_y = g_macc_w = 0;
+        return;
+    }
+    g_macc_x = g7_clamp32(g_macc_x + g_engine_out.mouse_dx, 200000);
+    g_macc_y = g7_clamp32(g_macc_y + g_engine_out.mouse_dy, 200000);
+    g_macc_w = g7_clamp32(g_macc_w + g_engine_out.wheel, 1000);
+}
+
+/* Encode report idx; returns 1 when it carries motion (send even if equal). */
+static int __attribute__((noinline)) g7_report_prepare(uint32_t idx, uint8_t *buf)
+{
+    if (idx != 3u) {
+        g7_encode_report(idx, &g_engine_out, buf);
+        return 0;
+    }
+    g_mouse_out = g_engine_out;
+    g_msent_x = g7_clamp32(g_macc_x, 32767);
+    g_msent_y = g7_clamp32(g_macc_y, 32767);
+    g_msent_w = g7_clamp32(g_macc_w, 127);
+    g_mouse_out.mouse_dx = (int16_t)g_msent_x;
+    g_mouse_out.mouse_dy = (int16_t)g_msent_y;
+    g_mouse_out.wheel = (int8_t)g_msent_w;
+    g7_encode_report(idx, &g_mouse_out, buf);
+    return (g_msent_x | g_msent_y | g_msent_w) != 0;
+}
+
+static void __attribute__((noinline)) g7_report_sent(uint32_t idx)
+{
+    if (idx == 3u) {
+        g7_mouse_reports++;
+        g_macc_x -= g_msent_x;
+        g_macc_y -= g_msent_y;
+        g_macc_w -= g_msent_w;
     }
 }
 
@@ -380,9 +807,9 @@ static void g7_buf_copy(uint8_t *dst, const uint8_t *src, uint32_t n)
 }
 
 /* `hidtest <rid>` console hook: ~200 ms synthetic input for one report. */
-static void g7_apply_test_override(uint32_t now_ms)
+static void g7_apply_test_override(uint32_t now_ms, int up)
 {
-    if (g7_bt_test_req != 0u && g7_bt_connected()) {
+    if (g7_bt_test_req != 0u && up) {
         g_test_rid = g7_bt_test_req;
         g7_bt_test_req = 0u;
         g_test_start_ms = now_ms;
@@ -419,10 +846,54 @@ static void g7_apply_test_override(uint32_t now_ms)
 /* Key-scan state exported for emulator memory dumps / diagnostics. */
 volatile uint32_t g7_key1_raw;
 volatile uint32_t g7_key2_raw;
+/* Mode switch (PC4 ADC chA ladder, notes/21), sampled every 5th scan. */
+g7_modesw_t g7_sw = {G7_SW_UNKNOWN, G7_SW_UNKNOWN, 0, -1};
+#define G7_SW_EVERY     5u   /* scans (10 ms) per switch sample */
 volatile uint32_t g7_key1_changed;
 volatile uint32_t g7_key1_logical;
 volatile uint32_t g7_key_scan_count;
 volatile uint32_t g7_pled_state;
+
+/* Logical keys -> engine.  Out of line for the same reason as
+ * g7_periph_tick: with LTO the engine inlined into app_core pushed its frame
+ * past [sp+0x80], which pi32emu cannot execute (2026-12-22). */
+static void __attribute__((noinline)) g7_engine_step(uint32_t now_ms)
+{
+    g7_logical_to_input(g7_key1_logical, &g_engine_in);
+    /* A stored/previewed workbench config (notes/18) replaces the previous
+     * engine; without one nothing changes. */
+    if (!g7_cfg_tick(now_ms, &g_engine_in, &g_engine_out)) {
+        g7_engine_tick(&g_engine, now_ms, &g_engine_in, &g_engine_out);
+    }
+}
+
+/* Per-tick peripherals, kept out of line so g7_app_core_task's frame stays
+ * small (pi32emu cannot execute large [sp+imm] stores). */
+static void __attribute__((noinline)) g7_periph_tick(uint32_t k1)
+{
+    uint32_t now = (uint32_t)jiffies_msec();
+    g7_stick_tick(k1, now);
+    /* Ring (user rule 2026-12-26): solid = connected, blink = not, fast
+     * blink = waiting to be paired. In the middle the cable is the link:
+     * solid once the host opened the wired gamepad, blink while waiting,
+     * dark after G7_WIRED_HOST_WAIT_MS without a host (a charger). */
+    int bt = G7_LED_BT_OFF;
+    if (g7_bt_started) {
+        bt = g7_bt_connected() ? G7_LED_BT_CONNECTED
+           : g7_bt_pairing()   ? G7_LED_BT_PAIR : G7_LED_BT_SEARCH;
+    } else if (g7_mode == G7_MODE_WIRED) {
+        bt = g7_usb_hid_ready() ? G7_LED_BT_CONNECTED
+           : now - g7_wired_t0 < G7_WIRED_HOST_WAIT_MS ? G7_LED_BT_SEARCH : G7_LED_BT_IDLE;
+    } else if (g7_mode == G7_MODE_CHARGE) {
+        bt = G7_LED_BT_IDLE;            /* charging only: dark until Home */
+    }
+    /* LEDs only after the guard-stable mark (~3 s), like BT autostart: early
+     * boot stays exactly as before. */
+    if (g7_guard_cleared) {
+        g7_led_tick(now, bt);
+        g7_imu_tick(now);                /* IMU init + sample (notes/19) */
+    }
+}
 
 static void g7_app_core_task(void *arg)
 {
@@ -459,14 +930,98 @@ static void g7_app_core_task(void *arg)
            (unsigned)g7_eeprom_sensor_sentinel);
     g7_log("usb: started=%u rc=%d open=%d",
            (unsigned)g7_usb_started, (int)g7_usb_rc, g7_usb_port_open());
-    {
-        int bt_rc = g7_bt_start();
-        g7_log("bt: start rc=%d", bt_rc);
+    if (g7_nv.crash_count != 0u) {
+        g7_log("crash: kind=%u n=%u bt=0x%x",
+               (unsigned)g7_nv.crash_kind, (unsigned)g7_nv.crash_count,
+               (unsigned)g7_nv.crash_bt_step);
+        g7_log("crash: reti=%08x rete=%08x rets=%08x",
+               (unsigned)g7_nv.crash_reti, (unsigned)g7_nv.crash_rete,
+               (unsigned)g7_nv.crash_rets);
+    } else {
+        g7_log("crash: none");
     }
+    if (g7_btsnap.valid) {
+        g7_log("btmark: bits=0x%x seq=%u task=%s",
+               (unsigned)g7_btsnap.bits, (unsigned)g7_btsnap.seq,
+               g7_btsnap.task);
+        u32 n = g7_btsnap.seq < 16u ? g7_btsnap.seq : 16u;
+        for (u32 k = 0; k < n; k++) {
+            u32 idx = (g7_btsnap.seq - n + k) & 15u;
+            g7_log("btmark[%u]: bit=0x%x val=0x%x",
+                   (unsigned)(g7_btsnap.seq - n + k),
+                   (unsigned)g7_btsnap.ring_bit[idx],
+                   (unsigned)g7_btsnap.ring_val[idx]);
+        }
+    } else {
+        g7_log("btmark: none");
+    }
+    g7_bt_auto_skip = g7_bt_auto_decide();
+    if (g7_bt_auto_skip) {
+        g7_log("bt: autostart skipped (reason=%u: 1 btauto off, 2 wdt reset, "
+               "3 crash, 4 start never returned); send btstart",
+               (unsigned)g7_bt_auto_skip);
+    } else {
+        g7_log("bt: autostart after guard-stable (btauto 0 to disable)");
+    }
+    /* Hall triggers: stock factory calibration + our 0x1F80 record. */
+    g7_trig_init();
+    g7_stick_init();
+    g7_cfg_init();      /* workbench config (EEPROM 0x0C00/0x1C00), notes/18 */
+    g7_power_boot();    /* 5 V detect, wake source, battery (notes/22) */
+    g7_rumble_boot();   /* MCPWM rumble motors, all off (notes/23) */
     static uint32_t prev_k1 = 0xFFFFFFFFu;
     static uint32_t combo_scans;
     uint32_t prev_k2 = 0xFFFFFFFFu;
+    uint32_t watch_div = 0u;
     for (;;) {
+        g7_wdt_kick();
+        if ((++watch_div & 15u) == 0u) {
+            g7_log_watch();             /* console health, ~every 160 ms */
+        }
+        if (g7_wdtest == 1u) {          /* watchdog self-test: IRQs-off hang */
+            local_irq_disable();
+            for (;;) {
+                __asm__ volatile("nop");
+            }
+        } else if (g7_wdtest == 2u) {   /* blocked app_core, idle task runs */
+            for (;;) {
+                os_time_dly(10);
+            }
+        }
+        if (g7_bt_start_req && !g7_bt_started && g7_sw.pos == G7_SW_MIDDLE) {
+            /* Middle = USB only: no start path (autostart, Home, console
+             * `btstart`) runs the radio there. */
+            g7_bt_start_req = 0u;
+            g7_bt_wired_hold = 1u;
+            g7_log("btstart: refused: switch in the middle (USB only)");
+        }
+        if (g7_bt_start_req && !g7_bt_started) {
+            g7_log("btstart: calling g7_bt_start step=0x%x",
+                   (unsigned)g7_bt_step);
+            /* Yield one tick so the prio-5 log task flushes the pre-call
+             * line before g7_bt_start() can hang/crash. */
+            os_time_dly(1);
+            /* The always-on 4 s watchdog turns a hang into a reset;
+             * .g7_noinit btmark breadcrumbs survive it. */
+            g7_nv.bt_magic = 0u;
+            g7_nv.bt_crash_base = g7_nv.crash_count;
+            g7_btmark(G7_BTMARK_WDT_ARMED, 0u);
+            g7_wdt_kick();
+            int bt_rc = g7_bt_start();
+            g7_wdt_kick();
+            g7_btmark(G7_BTMARK_START_RETURN, (u32)bt_rc);
+            {
+                extern volatile uint32_t g7_syscfg_reads, g7_syscfg_writes,
+                    g7_syscfg_last_id;
+                g7_log("btstart: syscfg reads=%u writes=%u last=0x%x",
+                       (unsigned)g7_syscfg_reads, (unsigned)g7_syscfg_writes,
+                       (unsigned)g7_syscfg_last_id);
+            }
+            g7_bt_start_req = 0u;
+            g7_bt_started = 1u;
+            g7_log("btstart: rc=%d step=0x%x ready=%u", bt_rc,
+                   (unsigned)g7_bt_step, (unsigned)g7_bt_ready);
+        }
         uint32_t k1 = 0u;
         uint32_t k2 = 0u;
         uint32_t changed;
@@ -474,9 +1029,21 @@ static void g7_app_core_task(void *arg)
         g7_board_key_scan(&k1, &k2);
         g7_key1_raw = k1;
         g7_key2_raw = k2;
-        changed = g7_key_debounce_step(&key_db, k1);
+        /* Hall triggers: nonzero output sets virtual key1 bits 12/13 like
+         * stock 0x1e16dba/0x1e16de4, before debouncing (g7_key1_raw stays
+         * the pure pin scan). */
+        changed = g7_key_debounce_step(&key_db, k1 |
+            g7_trig_tick(k1, g7_key1_logical, (uint32_t)jiffies_msec()));
         g7_key1_changed = changed;
+        /* Same task as the trigger ADC sampling above: never concurrent. */
+        if (g7_key_scan_count % G7_SW_EVERY == 0u &&
+            g7_modesw_step(&g7_sw, g7_sw_sample())) {
+            g7_mode_switch(g7_sw.pos);
+        }
+        g7_mode_tick();
         g7_key1_logical = g7_keys_logical_mask(key_db.accepted);
+        g7_key1_accepted = key_db.accepted;
+        g7_periph_tick(k1);
         g7_key_scan_count++;
         /* Runtime UBOOT safety net: holding Home+Options (the stock update
          * combo) for ~300 ms enters the bootloader even if it was missed at
@@ -502,43 +1069,87 @@ static void g7_app_core_task(void *arg)
         if (!g7_guard_cleared && g7_key_scan_count >= G7_STABLE_SCANS) {
             g7_guard_mark_stable();
             g7_log("guard: stable after %u scans", (unsigned)g7_key_scan_count);
+            /* BT autostart only after the boot is marked stable, so early
+             * boot / USB-CDC recovery is never gated on the BT stack. */
+            g7_mode_decide();
+        }
+        /* Home press while BT is up but not connected: page the last host. */
+        {
+            static uint32_t prev_logical;
+            uint32_t home = G7_ID_BIT(G7_ID_HOME);
+            if (((g7_key1_logical & home) && !(prev_logical & home)) || g7_home_sim) {
+                g7_home_sim = 0u;
+                if (g7_bt_started) {
+                    g7_bt_request_reconnect();
+                } else {
+                    g7_mode_home();
+                }
+            }
+            prev_logical = g7_key1_logical;
         }
 
         /* Stage-2: map accepted logical keys through the stateful engine and
-         * emit changed unified HID reports over Classic BT. */
+         * emit changed unified HID reports: over Classic BT, or on the cable
+         * in WIRED mode (switch in the middle; the same report bytes). */
         uint32_t now_ms = (uint32_t)jiffies_msec();
-        g7_logical_to_input(g7_key1_logical, &g_engine_in);
-        g7_engine_tick(&g_engine, now_ms, &g_engine_in, &g_engine_out);
-        g7_apply_test_override(now_ms);
-        g7_bt_poll(now_ms);
-        if (!g7_bt_connected()) {
-            for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
-                g_rpt_sent[i] = 0u;
+        g7_engine_step(now_ms);
+        int wired_pad = g7_mode == G7_MODE_WIRED;
+        if (g7_bt_started || wired_pad) {
+            int up;
+            if (wired_pad) {
+                up = g7_usb_hid_ready();
+                g7_apply_test_override(now_ms, up);
+            } else {
+                g7_apply_test_override(now_ms, g7_bt_connected());
+                g7_bt_poll(now_ms);
+                up = g7_bt_connected();
             }
-        } else if (!g7_bt_busy()) {
-            for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
-                if (g7_bt_busy()) {
-                    break;
+            g7_mouse_accumulate(up);
+            if (!up) {
+                for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
+                    g_rpt_sent[i] = 0u;
                 }
-                uint32_t len = g_rpt_len[i];
-                g7_encode_report(i, &g_engine_out, g_rpt_buf[i]);
-                if (g_rpt_sent[i] &&
-                    g7_buf_equal(g_rpt_buf[i], g_rpt_last[i], len)) {
-                    continue;
-                }
-                int rc = g7_bt_send(g_rpt_rid[i], &g_rpt_buf[i][1],
-                                    (uint16_t)(len - 1u));
-                if (rc == 0) {
-                    g7_buf_copy(g_rpt_last[i], g_rpt_buf[i], len);
-                    g_rpt_sent[i] = 1u;
-                } else {
-                    break;
+            } else if ((wired_pad || !g7_bt_busy()) && !g7_power_off_pending()) {
+                for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
+                    if (!wired_pad && g7_bt_busy()) {
+                        break;
+                    }
+                    uint32_t len = g_rpt_len[i];
+                    if (!g7_report_prepare(i, g_rpt_buf[i]) && g_rpt_sent[i] &&
+                        g7_buf_equal(g_rpt_buf[i], g_rpt_last[i], len)) {
+                        continue;
+                    }
+                    int rc = wired_pad ? g7_usb_hid_report(g_rpt_buf[i], len)
+                                       : g7_bt_send(g_rpt_rid[i], &g_rpt_buf[i][1],
+                                                    (uint16_t)(len - 1u));
+                    if (rc == 0) {
+                        g7_buf_copy(g_rpt_last[i], g_rpt_buf[i], len);
+                        g_rpt_sent[i] = 1u;
+                        g7_report_sent(i);
+                    } else {
+                        break;
+                    }
                 }
             }
         }
 
-        /* ~1 Hz PLED heartbeat: scan runs once per 10 ms OS tick. */
-        if ((g7_key_scan_count % 100u) == 0u) {
+        /* Host rumble (BT output report 3) and CDC motor tests. */
+        g7_rumble_tick(now_ms);
+
+        /* Battery, idle/no-host/Home-held power-off (notes/22). */
+        g7_power_tick(now_ms, g7_key1_logical,
+                      g_engine_out.mouse_dx != 0 || g_engine_out.mouse_dy != 0 ||
+                      g_engine_out.wheel != 0);
+
+        /* ~1 Hz PLED heartbeat: scan runs once per 10 ms OS tick.  Trigger
+         * calibration blinks fast: 5 Hz waiting for rest, 2.5 Hz sweeping. */
+        uint32_t pled_div = 100u;
+        if (g7_trig_calibrating() == 1) {
+            pled_div = 10u;
+        } else if (g7_trig_calibrating() == 2) {
+            pled_div = 20u;
+        }
+        if ((g7_key_scan_count % pled_div) == 0u) {
             uint32_t on = (g7_pled_state != 0u) ? 0u : 1u;
             g7_pled_state = on;
             g7_board_pled_set((int)on);

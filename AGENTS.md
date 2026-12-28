@@ -12,7 +12,9 @@ artifact under `binaries/` (or a path) and follow the process below.
 | `kuna-decompiler` | Fast CLI decompilation (`kuna decompile`, `kuna decompile-project`, `kuna functions`, `kuna xrefs`, `kuna strings`) |
 | `hypothesis-debugging` | When stuck: one testable hypothesis at a time, logged in `HYPOTHESES.csv`, proved or disproved by one definitive experiment |
 | `grill-me` / `grilling` | Interview the user before starting when requirements, target behaviour, or constraints are unclear |
-| `g7pro-build-chain` | Use for **any** GameSir G7 Pro / JieLi AC695X BR23 firmware work here: host tests, pi32v2 cross-build, pi32d/pi32emu/pi32fw, stock image analysis, BR23 UBOOT dump/flash via the Alpine VM or `cpc` |
+| `g7pro-build-chain` | Use for **any** GameSir G7 Pro / JieLi AC695X BR23 firmware work here: host tests, pi32v2 cross-build, pre-flash gate, pi32d/pi32emu/pi32fw, stock image analysis, BR23 UBOOT dump/flash via the Alpine VM or `cpc` |
+| `pico-br23-flasher` | Use for **any** standalone Raspberry Pi Pico / RP2040 BR23 `USB_KEY` recovery & UBOOT/LoaderV2 flasher work (`scripts/pico-flash.sh`, `tools/pico-br23-flasher/`, `g7p.py`, BOOTSEL UF2 updates, `info` loader smoke test, dual CDC0/CDC1 logs) |
+| `g7-config` | Change or look up the controller's button bindings, shift layers, turbo/latch, gyro settings and macros (M1-M8) from plain requests, over USB: `scripts/g7.sh config` (`vocab`, `show`, `plan`, `apply`, `undo`, `history`, `try`) (`tools/g7-config/`). Every plan is checked by the firmware's own parser and simulated on its button engine and macro player (`impl/g7pro-fw/tools/cfgsim.c`) before the user approves it; `try` then presses the input inside the real controller (CDC `cfg press`, output kept off the host) and compares with the simulation |
 
 Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose answers are crucial for your further progress. Ask only one question at a time."*
 (If `/grill-me` is not exposed as a slash command, say "use the grilling skill".)
@@ -20,22 +22,95 @@ Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose ans
 ## G7 Pro build chain (project-specific)
 
 - Read/use skill `g7pro-build-chain` (`.opencode/skills/g7pro-build-chain/SKILL.md`)
-  for all firmware build/test/disassembly/flashing work.
+  for all firmware build/test/disassembly/flashing work, and read
+  `notes/10-sdk-and-uboot-reference.md` before searching `third_party/fw-AC63_BT_SDK/`
+  or `third_party/jl-uboot-tool/`.
 - Setup: `scripts/setup-env.sh` (idempotent), then `source scripts/env.sh`.
-- Stable entrypoint: **`scripts/g7.sh`** — `status`, `test`, `build`, `disasm`,
+- Stable entrypoint: **`scripts/g7.sh`** — `status`, `test`, `emu-test`,
+  `preflight-flash`, `bt-link-check`, `build`, `pack`, `image-check`, `disasm`,
   `emu`, `vm-build`, `vm-run`, `vm-dump`, `vm-write`, `vm-reset`.
-- Host tests: `cd impl/g7pro-fw && make test` (also `scripts/g7.sh test`);
-  cross-build: `scripts/g7.sh build`.
-- UBOOT mode: hold **Xbox/Logo + Menu** while plugging USB-C -> USB
-  `4c4a:2342` "BR23 UBOOT1.00". Full backup at
-  `binaries/g7pro-official/backups/controller-v255-full-flash.bin` (sha256
-  `e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16`).
-- Never write flash without verifying that backup; never cross-flash controller
-  and dongle firmware; preserve boot chain/VM/BTIF/calibration.
+- Host tests: `scripts/g7.sh test`; cross-build: `scripts/g7.sh build`;
+  mandatory pre-flash gate + pack: **`scripts/g7.sh preflight-flash`** (and
+  `scripts/g7.sh pack`, which enforces `pre-flash-check` automatically).
+- UBOOT mode: hold **Xbox/Logo + Menu** while powering on (rear pinhole off ->
+  short Home+Menu press) -> USB `4c4a:2342` "BR23 UBOOT1.00". Note: the G7 Pro
+  is battery-powered; unplugging USB-C alone does **not** reset the MCU.
+- Full backup at `binaries/g7pro-official/backups/controller-v255-full-flash.bin`
+  (sha256 `e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16`).
+- **Hard Pre-Flash Safety Gate (never skip before any live controller write):**
+  1. Verify stock backup SHA-256 (`e158b1b4…bc16`); never cross-flash controller
+     and dongle firmware; only write slot B `[0x86000, 0xFC000)` — never touch
+     boot chain, VM (`0xFC000`), BTIF (`0xFE000`), or `key_mac` (`0xFF000`).
+  2. Run `scripts/g7.sh preflight-flash` (passes ASan/UBSan host tests, both
+     `pi32emu` normal + `Home+Options` ISP combo runs with `PORTA` `PA1=0`/
+     `PA14=1` MMIO checks, target `g7pro.elf` split-stack/`.ram_code`/`.g7_noinit`
+     invariants, and `image-check` roundtrip).
+  3. Confirm a working live recovery path exists *before* writing (`CDC boot` or
+     live-tested `Home+Menu` on running firmware, or non-destructive
+     `scripts/pico-flash.sh info` returning `key=4317 type=3 id=CD7114` via the
+     Pico `USB_KEY` adapter).
+- **Physical-compensation register (`notes/16-physical-compensation-register.md`):** every value that
+  exists because of physical reality (measured rest/travel, drift handling, dead zones, anti-snapback,
+  glitch filters, baud/clock, calibration records and their stored values, human-factor timings like
+  combo holds and timeouts) must have a row there: value · where · basis · revisit if. Add or update
+  the row in the same change that adds or changes the value.
+- **EEPROM (24C64 on I²C PB4/PB6) write rule:** full backup
+  `binaries/g7pro-official/backups/controller-eeprom-24c64-20261221.bin` (sha256
+  `afc0314dbe6af9d5bab6559661849ba6e366f8042e94113ddfda4f0c1c175f3d`). Custom firmware may write
+  **only `0x0C00–0x15FF`, `0x1C00–0x1EFF`** (workbench config blob, `include/g7_eemap.h`, notes/18; approved 2026-12-22, blank in the backup) **and `0x1F00–0x1FFF`** (pairing records `0x1F00–0x1F7F`, `include/g7_lkrec.h`; trigger record `0x1F80`, `include/g7_trigger.h`; stick record `0x1FA0`, `include/g7_stick.h`) via `g7_eeprom_write_page()`,
+  which hard-refuses anything else (live self-test: CDC `eewguard` must print PASS). Stock data
+  (profiles `0x0000–0x0BFF`, `0x1600–0x18FF` incl. sensor record `0x1840`, BT data `0x1A00–0x1BFF`)
+  is never written. After EEPROM-write changes, re-dump and diff against the backup.
+- **Default iterate loop (Mac-only, no Pico):** `scripts/g7.sh dev-cycle [--cmd btstart] [--cmd bt]`
+  (preflight -> CDC `boot` -> guarded slot-B write + full read-back verify vs image/stock ->
+  firmware -> CDC commands; log in `$TMPDIR/opencode/g7-dev-*.log`). Use the Pico only if it
+  fails; ask the user for pinhole/Home only when the controller is neither in firmware nor UBOOT
+  (dev-cycle exit 5).
+- **Autonomy (user decision 2026-12-24):** the user has delegated firmware decisions. Make
+  controller/dongle firmware changes, flashes and live tests on your own judgement without asking
+  for approval, including unattended. Ask the user only for physical actions (cables, buttons,
+  pinhole, Pico wiring) or for real preference choices. The hard safety gate above, the EEPROM
+  write rule and never writing the boot chain/VM/BTIF/`key_mac` still apply: they are
+  engineering guards, not approval steps.
+- **Recovery path (change with care, no approval needed):** early boot (`startup.S`, `crt_init.c`,
+  `g7_guard_boot`/`g7_setup_arch`, USB/CDC bring-up and console, the CDC `boot` command /
+  `g7_request_isp`, Home+Options combo, the always-on 4 s watchdog fed only from the app_core
+  loop) is what keeps `dev-cycle` working. Change it only when the change is the fix (e.g. a
+  console bug), one change at a time, with `preflight-flash` passing (incl. the emulated
+  Home+Options ISP run) and an independent recovery route confirmed first (Pico `info` or the
+  power-on Xbox+Menu UBOOT combo); verify CDC `boot` live right after flashing. Keep BT/SDK
+  experiments behind `btstart` (or another explicit CDC command), not on the boot path.
+- **BT autostart (production behaviour):** BT starts from app_core only after the guard-stable mark
+  (~3 s), never earlier. Skipped once (logged `bt: autostart skipped (reason=…)`) when the previous
+  boot's BT session ended in a WDT reset, crash, or a `g7_bt_start()` that never returned; CDC
+  `btauto 0|1` disables/enables (kept across soft/WDT resets, power-off re-enables). All start paths
+  use `G7_BT_SKIP_DEFAULT` (skips `sdfile_init`, which never returns). Home press while not
+  connected pages the last paired host. New BT experiments still need their own CDC gate.
+- **G7 Pro Browser Workbench & Visual Input Prompt HUD (`tools/g7-workbench/index.html`):**
+  - Launch in Chrome (`WebHID` + `WebSerial` + `Gamepad API`): **`scripts/g7.sh ui`** (serves on `http://127.0.0.1:8765/index.html` so Chrome enables `navigator.hid` and `navigator.serial`).
+  - Also installed on the Windows PC `cpc` (Start menu/Desktop "G7 Workbench", Edge app window; scheduled task "G7 Workbench server" on 127.0.0.1:8765 at logon). **Re-run `scripts/g7-ui-cpc.sh` after workbench changes** (copies + verifies by sha256; ssh with the key file, not the 1Password agent).
+  - **When asking the user to press buttons, sweep triggers, or rotate sticks** (for calibration, `stick trace`, button-mapping verification, etc.), launch the visual step-by-step operator prompt banner with:
+    `scripts/g7.sh ui-prompt "rotate the sticks twice then A and then B"`
+    (or call `window.g7Bench.prompt("...")` if driving the tab). The HUD highlights the target buttons/sticks/triggers in cyan on the controller schematic and verifies completion live from WebHID / Gamepad / WebSerial CDC telemetry (`trigcal:` / `stickcal:` log lines also auto-trigger the HUD). Spec: `notes/12-ui-ux-workbench-spec.md`.
 - For Windows `cpc` work in T3 Code use the `cpc` environment via
   `delegate_task` (`target.environmentId` `9fcc5c08-780f-4a6e-8daf-289bc1d5a7d8`);
   `jl-uboot-tool` is staged at `C:\Users\chris\AppData\Local\Temp\jl-uboot-tool\`.
-- Details: `notes/06-macos-toolchain-and-env.md`, `impl/flash-vm/README.md`.
+- Details: `notes/06-macos-toolchain-and-env.md`, `notes/10-sdk-and-uboot-reference.md`,
+  `impl/flash-vm/README.md`.
+
+## Pico BR23 standalone recovery & flasher
+
+- Read/use skill `pico-br23-flasher` (`.opencode/skills/pico-br23-flasher/SKILL.md`)
+  whenever building, updating, testing, or running the Raspberry Pi Pico
+  `USB_KEY` (`0x16EF`) + `Pico-PIO-USB` BR23 updater (`tools/pico-br23-flasher/`).
+- Stable entrypoint: **`scripts/pico-flash.sh`** — `status`, `test`, `build`,
+  `bootsel`, `ping`, `info`, `stage`, `flash`, `clear`, `rekey` (automatically
+  tees CDC0 console logs to `$TMPDIR/opencode/g7p-*.log`).
+- Hardware invariants: Pico USB-A adapter `GP0=D+`, `GP1=D-`, `pin40=VBUS`,
+  `pin38=GND`; `CDC0` = log + `1200`-baud BOOTSEL reset, `CDC1` = protocol;
+  `br23loader.bin` sha256 `7384429e33ee1f340fbffe46aa928a0099c163e1374a40f6f9f27468a6f16ddf`.
+- Always run non-destructive `scripts/pico-flash.sh info` first when validating
+  link/loader changes before triggering `scripts/pico-flash.sh flash`.
 
 ## Tooling
 
@@ -89,7 +164,22 @@ tools until attached.
    contract).
 7. **Implementation:** prototype probes/helpers as single-file `uv` Python scripts (PEP 723
    inline dependencies) under `probes/`; implement real hacks (patches, hooks, trainers, mods,
-   firmware, tools) in Rust. Keep probes and their results next to the notes.
+   firmware, tools) in Rust (or C when targeting vendor SDKs/RP2040). Keep probes and their
+   results next to the notes.
+8. **Prior-art & tool/context hygiene (mandatory):**
+   - **Check existing code first:** Before writing >100 lines of new tool, protocol, or driver
+     code, check `notes/10-sdk-and-uboot-reference.md`, `third_party/` (`c2-open-firmware`,
+     `FM-1-transporter`, `fw-AC63_BT_SDK`, `jl-uboot-tool`), and web search for existing
+     implementations to adapt.
+   - **Dedicated tools, never shell `cat`/`sed`/`grep`:** Always use `read`, `grep`, and `glob`
+     for reading and searching files. Never run `sed -n`, `cat`, `grep -rn`, or `find` via
+     `shell`, and never chain shell commands with `echo "===="` / `echo "---"` separators.
+   - **Offload broad searches to `explore`:** When searching across large trees (`third_party/`,
+     `toolchains/`, disassembly dumps), spawn the `explore` subagent so raw excerpts do not
+     bloat main-thread context.
+   - **Keep threads lean:** Persist confirmed facts to `notes/*.md` and `HYPOTHESES.csv` at each
+     milestone and prefer starting a fresh thread once a major phase lands (before context
+     exceeds ~150k tokens).
 
 ## Commands worth remembering
 

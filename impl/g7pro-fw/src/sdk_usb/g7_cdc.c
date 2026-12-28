@@ -138,6 +138,7 @@ static const u8 cdc_virtual_comport_desc[] = {
 
 static void cdc_endpoint_init(struct usb_device_t *usb_device, u32 itf);
 static u32 cdc_setup_rx(struct usb_device_t *usb_device, struct usb_ctrlrequest *ctrl_req);
+extern volatile u32 g7_cdc_ctl_n, g7_cdc_ctl_last, g7_cdc_resets;
 static u8 cdc_eps_ready;    /* endpoints configured since the last bus reset */
 
 static void usb_cdc_line_coding_init(struct usb_cdc_line_coding *lc)
@@ -184,6 +185,8 @@ static u32 cdc_setup(struct usb_device_t *usb_device, struct usb_ctrlrequest *ct
             break;
         case USB_CDC_REQ_SET_CONTROL_LINE_STATE:
             log_debug("set control line state - %d", ctrl_req->wValue);
+            g7_cdc_ctl_n++;
+            g7_cdc_ctl_last = ctrl_req->wValue;
             if (cdc_hdl) {
                 /* if (ctrl_req->wValue & BIT(0)) { //DTR */
                 cdc_hdl->bmTransceiver |= BIT(0);
@@ -254,6 +257,7 @@ static void cdc_reset(struct usb_device_t *usb_device, u32 itf)
     log_error("%s()", __func__);
     const usb_dev usb_id = usb_device2id(usb_device);
     cdc_eps_ready = 0;
+    g7_cdc_resets++;
     if (cdc_hdl) {
         cdc_hdl->bmTransceiver = 0;   /* bus reset closes the host port */
     }
@@ -311,6 +315,13 @@ void cdc_set_wakeup_handler(void (*handle)(struct usb_device_t *usb_device))
     if (cdc_hdl) {
         cdc_hdl->wakeup_handler = handle;
     }
+}
+
+/* Console-health counters (RAM only, read by g7_log's usbdiag/watch). */
+volatile u32 g7_cdc_ctl_n, g7_cdc_ctl_last, g7_cdc_resets;
+u32 g7_cdc_state(void)
+{
+    return cdc_hdl ? cdc_hdl->bmTransceiver : 0xFFu;
 }
 
 /* True after the host has raised DTR/RTS and the CDC configuration is done,

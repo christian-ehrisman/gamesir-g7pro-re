@@ -14,6 +14,9 @@
  */
 #include <stdint.h>
 
+#include "g7_boot.h"
+#include "g7_bt.h"
+
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -58,9 +61,11 @@ const int VIRFAT_FLASH_ENABLE = 0;
 
 void cpu_assert_debug(void)
 {
-    for (;;) {
-        __asm__ volatile("nop");
-    }
+    u32 reti, rete, rets;
+    __asm__ volatile("%0 = reti" : "=r"(reti) :: "memory");
+    __asm__ volatile("%0 = rete" : "=r"(rete) :: "memory");
+    __asm__ volatile("%0 = rets" : "=r"(rets) :: "memory");
+    g7_crash_reset(G7_CRASH_KIND_ASSERT, reti, rete, rets);
 }
 
 /* Minimal board/power hooks expected by the SDK power/idle code. */

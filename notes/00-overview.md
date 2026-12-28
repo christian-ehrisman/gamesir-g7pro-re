@@ -147,3 +147,14 @@ firmware. See `05-hardware-update-path-and-backup.md`.
   Android-mode keyboard/mouse over BT.
 - Any preference/constraint on opening the controller / soldering (for UART or
   USB_KEY recovery if ever needed).
+
+## Inputs (2026-12-22)
+
+- Hall triggers: notes/13. Analog sticks: notes/14. LED ring: notes/17.
+- Workbench config (remap + shift layers, `cfg` CDC protocol, EEPROM blob, preview/commit): notes/18.
+- Power, sleep and battery (soft-off, wake sources, VBAT): notes/22. Rumble motors (MCPWM, output report 3): notes/23.
+- Rear switch and operating modes (WIRED / CHARGE / WIRELESS, stock-like restarts, cable gamepad
+  `G7_WIRED_HID`, unattended `probes/g7_modecycle.py`): notes/24. Receiver links without role
+  switch (fix for the ~1 in 20 failed switch): notes/21.
+- **Every physical compensation (offsets, calibrations, drift handling, timing/human-factor
+  thresholds, stored calibration values): notes/16-physical-compensation-register.md.**

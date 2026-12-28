@@ -1,22 +1,55 @@
 #include "g7_trigger.h"
+#include "g7_lkrec.h"   /* g7_lkrec_crc16 */
 
-static void zero_bytes(void *p, unsigned n)
-{
-    uint8_t *b = (uint8_t *)p;
-    for (unsigned i = 0; i < n; i++) {
-        b[i] = 0;
-    }
-}
-
-void g7_trigger_filter_init(g7_trigger_filter_t *st)
-{
-    zero_bytes(st, sizeof(*st));
-}
+/* ---- calibration ---------------------------------------------------------- */
 
 void g7_trigger_init(g7_trigger_t *t)
 {
-    g7_trigger_filter_init(&t->filter);
-    t->endstop = 1; /* stock scan prologue 0x1e08d18/d22 */
+    uint8_t *b = (uint8_t *)t;
+    for (unsigned i = 0; i < sizeof(*t); i++) {
+        b[i] = 0;
+    }
+    t->cal_src = G7_TRIG_CAL_AUTO;
+}
+
+static int cal_ok(uint16_t rest, uint16_t full)
+{
+    return rest <= 4092u && rest > full &&
+           (uint16_t)(rest - full) >= G7_TRIG_MIN_SPAN;
+}
+
+int g7_trigger_set_cal(g7_trigger_t *t, uint16_t rest, uint16_t full,
+                       uint8_t src)
+{
+    if (!cal_ok(rest, full)) {
+        return -1;
+    }
+    t->cal_rest = rest;
+    t->cal_full = full;
+    t->cal_src = src;
+    if (t->ready) {
+        /* Live re-calibration: keep the tracked rest, take the new full. */
+        t->full = full;
+    }
+    return 0;
+}
+
+int g7_trigger_parse_stock_cal(const uint8_t rec[6], uint16_t *rest,
+                               uint16_t *full)
+{
+    /* Stock load 0x1e0ce56..0x1e0ce72: big-endian h[T+4] = rest,
+     * h[T+6] = full, sentinel a6 6a at bytes 4..5 (save 0x1e0054c). */
+    if (rec[4] != 0xA6u || rec[5] != 0x6Au) {
+        return -1;
+    }
+    uint16_t r = (uint16_t)((rec[0] << 8) | rec[1]);
+    uint16_t f = (uint16_t)((rec[2] << 8) | rec[3]);
+    if (!cal_ok(r, f)) {
+        return -1;
+    }
+    *rest = r;
+    *full = f;
+    return 0;
 }
 
 uint16_t g7_trigger_transform(uint16_t raw)
@@ -25,40 +58,177 @@ uint16_t g7_trigger_transform(uint16_t raw)
     return (uint16_t)(r0 & 0xFFFFu);
 }
 
-uint16_t g7_trigger_filter_step(g7_trigger_filter_t *st, uint16_t val)
-{
-    /* Shift the 8-halfword history down: hist[6] -> hist[7] ... hist[0] ->
-     * hist[1], then insert new sample at hist[0] (state+46..60). */
-    for (unsigned i = 7; i > 0; i--) {
-        st->hist[i] = st->hist[i - 1];
-    }
-    st->hist[0] = val;
+/* ---- linearisation ------------------------------------------------------- */
 
-    if (!st->ready) {
-        /* Warm-up counter b[state+43]; returns 0 until 8 samples seen. */
-        st->count++;
-        if (st->count >= 8) {
-            st->count = 0;
-            st->ready = 1;
-        }
+uint16_t g7_trigger_linearize(uint16_t rest, uint16_t full, uint16_t v)
+{
+    if (v >= rest) {
         return 0;
     }
-
-    uint32_t sum = 0;
-    for (unsigned i = 0; i < 8; i++) {
-        sum += st->hist[i];
+    if (rest <= full) {
+        return G7_TRIGGER_MAX;
     }
-    uint16_t avg = (uint16_t)(sum >> 3);
-
-    /* Stock updates stored filtered value h[state+44] only when the new
-     * average differs by more than 3 (0x1e198a2 abs-diff call). */
-    uint16_t diff = (avg >= st->value) ? (uint16_t)(avg - st->value)
-                                       : (uint16_t)(st->value - avg);
-    if (diff > 3) {
-        st->value = avg;
+    uint32_t span = (uint32_t)rest - full;
+    if (span <= G7_TRIG_FULL_MARGIN + G7_TRIG_REST_MARGIN + 25u) {
+        /* Too short for the stock segments: plain linear. */
+        uint32_t q = ((uint32_t)(rest - v) * G7_TRIGGER_MAX) / span;
+        return (uint16_t)(q > G7_TRIGGER_MAX ? G7_TRIGGER_MAX : q);
     }
-    return avg;
+    uint32_t d = span - G7_TRIG_FULL_MARGIN - G7_TRIG_REST_MARGIN;
+    uint32_t bp[6];
+    bp[0] = rest;
+    for (uint32_t k = 1; k <= 4u; k++) {
+        bp[k] = rest - (d * k * k) / 25u;   /* 0.04, 0.16, 0.36, 0.64 */
+    }
+    bp[5] = (uint32_t)full + G7_TRIG_FULL_MARGIN;
+    if (v <= bp[5]) {
+        return G7_TRIGGER_MAX;
+    }
+    for (uint32_t k = 0; k < 5u; k++) {
+        if (v > bp[k + 1] || k == 4u) {
+            uint32_t len = bp[k] - bp[k + 1];
+            uint32_t num = k * G7_TRIGGER_MAX * len +
+                           (bp[k] - v) * G7_TRIGGER_MAX;
+            uint32_t q = num / (5u * len);
+            return (uint16_t)(q > G7_TRIGGER_MAX ? G7_TRIGGER_MAX : q);
+        }
+    }
+    return G7_TRIGGER_MAX;
 }
+
+/* ---- per-tick filter + drift --------------------------------------------- */
+
+static void start_live(g7_trigger_t *t, uint16_t v)
+{
+    t->value = v;
+    t->rest = v;   /* assume released at power-on, as stock (h[T+4] = v-16) */
+    if (t->cal_src != G7_TRIG_CAL_AUTO) {
+        /* Pressed while booting: fall back to the stored rest; the
+         * released-further tracker corrects it once let go. */
+        if ((uint32_t)v + 400u < t->cal_rest) {
+            t->rest = t->cal_rest;
+        }
+        t->full = t->cal_full;
+    } else {
+        t->full = v > G7_TRIG_DEFAULT_SPAN ? (uint16_t)(v - G7_TRIG_DEFAULT_SPAN)
+                                           : 0u;
+    }
+}
+
+uint16_t g7_trigger_feed(g7_trigger_t *t, uint16_t v)
+{
+    if (!t->ready) {
+        /* Stock warm-up b[T+43]: the first 8 samples report 0. */
+        if (++t->warm >= 8u) {
+            t->ready = 1;
+            start_live(t, v);
+        }
+        t->lin = 0;
+        return 0;
+    }
+    /* Stock h[T+44]: only move when the new mean differs by more than 3. */
+    uint16_t diff = v >= t->value ? (uint16_t)(v - t->value)
+                                  : (uint16_t)(t->value - v);
+    if (diff > 3u) {
+        t->value = v;
+    }
+    v = t->value;
+
+    /* Released further than the tracked rest (stopper removed, drift up):
+     * follow after a short persistence (stock uncalibrated path rebases
+     * after 51 samples; we do it for every calibration source). */
+    if (v > t->rest) {
+        if (++t->up_ticks >= G7_TRIG_UP_TICKS) {
+            t->rest = v;
+            t->up_ticks = 0;
+        }
+    } else {
+        t->up_ticks = 0;
+    }
+    /* Uncalibrated: extend the range to the deepest press seen (stock
+     * 0x1e16b5c: h[T+6] = v while b[T+0] == 0). */
+    if (t->cal_src == G7_TRIG_CAL_AUTO && v < t->full) {
+        t->full = v;
+    }
+
+    uint16_t rest = t->rest > G7_TRIG_LIVE_MARGIN
+                        ? (uint16_t)(t->rest - G7_TRIG_LIVE_MARGIN) : 0u;
+    t->lin = g7_trigger_linearize(rest, t->full, v);
+    return t->lin;
+}
+
+static uint16_t below_rest(const g7_trigger_t *t)
+{
+    return t->value < t->rest ? (uint16_t)(t->rest - t->value) : 0u;
+}
+
+static int moved(uint16_t a, uint16_t b, uint16_t band)
+{
+    return (a > b ? a - b : b - a) > band;
+}
+
+static void solo_rezero(g7_trigger_t *t, uint32_t now_ms)
+{
+    uint16_t d = below_rest(t);
+    int calibrated = t->cal_src != G7_TRIG_CAL_AUTO;
+    if (d <= G7_TRIG_LIVE_MARGIN || d > G7_TRIG_SOLO_BAND ||
+        (calibrated && (uint32_t)t->value + G7_TRIG_SOLO_BAND < t->cal_rest)) {
+        t->solo_t0 = 0;
+        return;
+    }
+    if (t->solo_t0 == 0 || moved(t->value, t->solo_ref, G7_TRIG_CM_STILL)) {
+        t->solo_ref = t->value;
+        t->solo_t0 = now_ms | 1u;
+        return;
+    }
+    if ((uint32_t)(now_ms - t->solo_t0) >= G7_TRIG_SOLO_MS) {
+        t->rest = t->value;
+        t->rezeros++;
+        t->solo_t0 = 0;
+    }
+}
+
+static void common_mode(g7_trigger_t *a, g7_trigger_t *b, uint32_t now_ms);
+
+void g7_trigger_common_mode(g7_trigger_t *a, g7_trigger_t *b, uint32_t now_ms)
+{
+    if (!a->ready || !b->ready) {
+        return;
+    }
+    common_mode(a, b, now_ms);
+    solo_rezero(a, now_ms);
+    solo_rezero(b, now_ms);
+}
+
+static void common_mode(g7_trigger_t *a, g7_trigger_t *b, uint32_t now_ms)
+{
+    uint16_t da = below_rest(a), db = below_rest(b);
+    int same = da >= 4u && db >= 4u &&
+               da <= G7_TRIG_CM_BAND && db <= G7_TRIG_CM_BAND &&
+               !moved(da, db, G7_TRIG_CM_MATCH);
+    if (!same) {
+        a->cm_t0 = 0;
+        return;
+    }
+    if (a->cm_t0 == 0 || moved(a->value, a->cm_ref, G7_TRIG_CM_STILL) ||
+        moved(b->value, b->cm_ref, G7_TRIG_CM_STILL)) {
+        a->cm_ref = a->value;
+        b->cm_ref = b->value;
+        a->cm_t0 = now_ms | 1u;
+        return;
+    }
+    if ((uint32_t)(now_ms - a->cm_t0) >= G7_TRIG_CM_MS) {
+        /* Both triggers sank by the same amount and sat still: that is a
+         * supply/temperature offset, not two identical light presses. */
+        a->rest = a->value;
+        b->rest = b->value;
+        a->rezeros++;
+        b->rezeros++;
+        a->cm_t0 = 0;
+    }
+}
+
+/* ---- stock curve 0x1e16b6e ----------------------------------------------- */
 
 static uint16_t scale_byte_pct(uint8_t pct)
 {
@@ -176,13 +346,149 @@ uint16_t g7_trigger_curve(const uint8_t cfg[G7_TRIGGER_CFG_LEN], uint16_t val)
     return (uint16_t)r4;
 }
 
-uint16_t g7_trigger_process(g7_trigger_t *t, uint16_t raw_adc,
-                            const uint8_t cfg[G7_TRIGGER_CFG_LEN])
+/* ---- hair trigger 0x1e11c3c ---------------------------------------------- */
+
+void g7_trigger_hair_thresholds(const uint8_t cfg[G7_TRIGGER_CFG_LEN],
+                                uint16_t *press, uint16_t *release)
 {
-    uint16_t xformed = g7_trigger_transform(raw_adc);
-    uint16_t filtered = g7_trigger_filter_step(&t->filter, xformed);
-    if (filtered >= 13u) {
-        t->endstop = 0;
+    uint8_t p = cfg[G7_TRIGGER_CFG_HAIR_PRESS];
+    uint8_t r = cfg[G7_TRIGGER_CFG_HAIR_RELEASE];
+    *press = p ? (uint16_t)(((uint32_t)p * 1023u) / 100u) : 10u;
+    *release = (r == 100u) ? 1012u : (uint16_t)(((uint32_t)r * 1023u) / 100u);
+}
+
+uint16_t g7_trigger_hair(g7_trigger_hair_t *h, uint8_t mode, uint16_t press,
+                         uint16_t release, uint16_t v)
+{
+    if (v >= G7_TRIGGER_MAX) {
+        h->state = 1;
+        h->armed = 1;
+        h->extreme = G7_TRIGGER_MAX;
+        return G7_TRIGGER_MAX;
     }
-    return g7_trigger_curve(cfg, filtered);
+    if (v == 0) {
+        h->state = 0;
+        h->armed = 0;
+        h->extreme = 0;
+        return 0;
+    }
+    if (mode == 1u) {
+        /* Dynamic: re-arm from wherever the finger stops. */
+        if (!h->state) {
+            if (v < h->extreme) {
+                h->extreme = v;
+                return 0;
+            }
+            if ((uint16_t)(v - h->extreme) >= press) {
+                h->state = 1;
+                h->extreme = v;
+                return G7_TRIGGER_MAX;
+            }
+            return 0;
+        }
+        if (v > h->extreme) {
+            h->extreme = v;
+            return G7_TRIGGER_MAX;
+        }
+        if ((uint16_t)(h->extreme - v) >= (uint16_t)(G7_TRIGGER_MAX - release)) {
+            h->state = 0;
+            h->extreme = v;
+            return 0;
+        }
+        return G7_TRIGGER_MAX;
+    }
+    if (mode == 2u) {
+        /* Static: press at >= release point, let go at <= press point. */
+        if (!h->state) {
+            if (v < release) {
+                h->armed = 1;
+                return 0;
+            }
+            if (h->armed) {
+                h->state = 1;
+                h->armed = 0;
+                return G7_TRIGGER_MAX;
+            }
+            return 0;
+        }
+        if (v > press) {
+            h->armed = 1;
+            return G7_TRIGGER_MAX;
+        }
+        h->state = 0;
+        h->armed = 0;
+        return 0;
+    }
+    h->state = 0;
+    h->extreme = 0;
+    return 0;
+}
+
+uint16_t g7_trigger_output(g7_trigger_t *t,
+                           const uint8_t cfg[G7_TRIGGER_CFG_LEN], int endstop)
+{
+    if (endstop) {
+        /* Trigger-stop micro-switch (key1 bit29/30): stock 0x1e57d3a forces
+         * 1023 and sets b[S+0x5f8/0x5fc], which also bypasses hair trigger. */
+        t->hair.state = 1;
+        t->hair.extreme = G7_TRIGGER_MAX;
+        t->out = G7_TRIGGER_MAX;
+        return t->out;
+    }
+    uint16_t v = g7_trigger_curve(cfg, t->lin);
+    uint8_t hb = cfg[G7_TRIGGER_CFG_HAIR];
+    if (hb & 0x80u) {
+        uint16_t p, r;
+        g7_trigger_hair_thresholds(cfg, &p, &r);
+        v = g7_trigger_hair(&t->hair, (uint8_t)(hb & 0x7Fu), p, r, v);
+    }
+    t->out = v;
+    return v;
+}
+
+/* ---- our EEPROM record ---------------------------------------------------- */
+
+void g7_trigrec_encode(const g7_trigrec_t *r, uint8_t out[G7_TRIGREC_SIZE])
+{
+    for (unsigned i = 0; i < G7_TRIGREC_SIZE; i++) {
+        out[i] = 0;
+    }
+    out[0] = 'G';
+    out[1] = 'T';
+    out[2] = G7_TRIGREC_VERSION;
+    out[3] = r->flags;
+    for (unsigned k = 0; k < 2; k++) {
+        out[4 + 4 * k] = (uint8_t)(r->rest[k] & 0xFFu);
+        out[5 + 4 * k] = (uint8_t)(r->rest[k] >> 8);
+        out[6 + 4 * k] = (uint8_t)(r->full[k] & 0xFFu);
+        out[7 + 4 * k] = (uint8_t)(r->full[k] >> 8);
+    }
+    uint16_t c = g7_lkrec_crc16(out, 30);
+    out[30] = (uint8_t)(c & 0xFFu);
+    out[31] = (uint8_t)(c >> 8);
+}
+
+int g7_trigrec_decode(const uint8_t in[G7_TRIGREC_SIZE], g7_trigrec_t *r)
+{
+    int erased = 1;
+    for (unsigned i = 0; i < G7_TRIGREC_SIZE; i++) {
+        if (in[i] != 0xFFu) {
+            erased = 0;
+            break;
+        }
+    }
+    if (erased) {
+        return 0;
+    }
+    uint16_t c = (uint16_t)(in[30] | (in[31] << 8));
+    if (in[0] != 'G' || in[1] != 'T' || in[2] != G7_TRIGREC_VERSION ||
+        c != g7_lkrec_crc16(in, 30)) {
+        return -1;
+    }
+    r->flags = in[3];
+    for (unsigned k = 0; k < 2; k++) {
+        r->rest[k] = (uint16_t)(in[4 + 4 * k] | (in[5 + 4 * k] << 8));
+        r->full[k] = (uint16_t)(in[6 + 4 * k] | (in[7 + 4 * k] << 8));
+    }
+    return 1;
 }

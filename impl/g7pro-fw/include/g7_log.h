@@ -30,4 +30,10 @@ void g7_log(const char *fmt, ...);
  * to a sys_timer if task creation fails). */
 void g7_log_init(void);
 
+/* Console-health monitor (notes/18 "console jam"): call every app_core loop.
+ * RAM reads only; records a stalled log task (with its stack) or a stuck
+ * CDC IN endpoint, and logs the record once output flows again.  CDC
+ * `usbdiag` prints the live state and the last record. */
+void g7_log_watch(void);
+
 #endif /* G7_LOG_H */

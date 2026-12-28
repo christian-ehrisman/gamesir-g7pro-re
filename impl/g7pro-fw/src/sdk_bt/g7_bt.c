@@ -21,13 +21,19 @@
 #include "edr_hid_user.h"
 #include "app_comm_bt.h"
 #include "user_cfg.h"
+#include "g7_boot.h"
 #include "string.h"
 
 #include "g7_bt.h"
+#include "g7_rumble_target.h"
 #include "g7_hid.h"
 #include "g7_log.h"
+#include "g7_hostsel.h"
+#include "g7_lkrec.h"
 
 /* SDK/stack symbols without public headers. */
+extern void log_early_init(int buf_size);
+extern void os_time_dly(int ticks);
 extern void bt_pll_para(u32 osc, u32 sys, u8 low_power, u8 xosc);
 extern void g7_sdp_set_identity(u16 vid, u16 pid, u16 version, const char *name);
 extern void user_hid_regiser_wakeup_send(void *cbk);
@@ -134,26 +140,69 @@ static const edr_sniff_par_t g7_sniff_param = {
 };
 
 static edr_init_cfg_t g7_edr_config = {
-    .page_timeout = 8000,
-    .super_timeout = 8000,
+    /* Both ms.  btstack_hci_init (btstack.a hci_vendor.c) passes them to
+     * lmp_hci_write_page_timeout / lmp_hci_write_super_timeout; the btctrler
+     * converts ms*1000/625 to slots for each page (__page_enable) and each
+     * link (create_link_connection, LMP_supervision_timeout from the master).
+     * Were 8000/8000: a lost link was noticed after 8 s and each page ran 8 s.
+     * Register: notes/16 §3, notes/21. */
+    .page_timeout = 2560,   /* covers both page trains vs a 1.28 s scan */
+    .super_timeout = 1000,  /* notice a lost link within ~1 s */
     .io_capabilities = 3,
     .passkey_enable = 0,
     .authentication_req = 2,
     .oob_data = 0,
     .sniff_param = &g7_sniff_param,
     .class_type = BD_CLASS_GAMEPAD,
-    .report_map = g7_hid_desc_unified,
-    .report_map_size = G7_HID_DESC_UNIFIED_LEN,
+#ifdef G7_BT_DESC_STOCK_GAMEPAD
+    /* Bisect #16: stock 78-byte gamepad descriptor only. */
+    .report_map = g7_hid_desc_gamepad,
+    .report_map_size = G7_HID_DESC_GAMEPAD_LEN,
+#else
+    /* Unified descriptor behind an empty GamePad collection (macOS primary
+     * usage for SDL/Moonlight, include/g7_hid.h). */
+    .report_map = g7_hid_desc_bt,
+    .report_map_size = G7_HID_DESC_BT_LEN,
+#endif
 };
 
+/* Diagnostic breadcrumb that reaches the CDC ring before the next SDK call
+ * can disable IRQs or wedge the task.  os_time_dly(1) lets the prio-5 log
+ * task flush the queued line (app_core runs at prio 1). */
+static void g7_bt_trace(uint32_t step, const char *what)
+{
+    g7_bt_step = step;
+    g7_btmark(G7_BTMARK_STEP, step);
+    g7_wdt_kick();
+    g7_log("btstep: 0x%x %s", (unsigned)step, what);
+    os_time_dly(1);
+}
+
 /* ---- Initcall arrays (stock runtime order) ------------------------------ */
+volatile uint32_t g7_bt_skip_mask = G7_BT_SKIP_DEFAULT;
+static uint32_t g7_initcall_idx;
+
 static void g7_run_initcall_list(initcall_t *begin, initcall_t *end)
 {
     for (initcall_t *p = begin; p < end; p++) {
+        uint32_t idx = g7_initcall_idx++;
         g7_bt_step++;
+        if (idx < 32u && (g7_bt_skip_mask & (1u << idx))) {
+            g7_log("btinit: 0x%x fn=%08x SKIPPED (idx %u)",
+                   (unsigned)g7_bt_step, (unsigned)(uintptr_t)*p,
+                   (unsigned)idx);
+            continue;
+        }
+        g7_log("btinit: 0x%x fn=%08x", (unsigned)g7_bt_step,
+               (unsigned)(uintptr_t)*p);
+        os_time_dly(1);
+        g7_wdt_kick();
+        g7_btmark(G7_BTMARK_INITCALL_PRE, (uint32_t)(uintptr_t)*p);
         if (*p) {
             (void)(*p)();
         }
+        g7_btmark(G7_BTMARK_INITCALL_POST, (uint32_t)(uintptr_t)*p);
+        g7_log("btinit: 0x%x done", (unsigned)g7_bt_step);
     }
 }
 
@@ -165,17 +214,51 @@ static void g7_run_initcalls(void)
     extern initcall_t module_initcall_begin[], module_initcall_end[];
     extern initcall_t late_initcall_begin[], late_initcall_end[];
 
-    g7_bt_step = 0x100;
+    g7_initcall_idx = 0u;
+    g7_bt_trace(0x100, "early_initcalls");
     g7_run_initcall_list(early_initcall_begin, early_initcall_end);
-    g7_bt_step = 0x200;
-    g7_run_initcall_list(platform_initcall_begin, platform_initcall_end);
-    g7_bt_step = 0x300;
+    g7_bt_trace(0x200, "platform_initcalls");
+    /* SAFETY: platform initcalls (syscfg_tools_init: syscfg_btif_init,
+     * syscfg_vm_init with VM erase/defrag/write paths, syscfg_file_init)
+     * are never run; syscfg_read/write are RAM-only wrappers instead. */
+    g7_initcall_idx += (uint32_t)(platform_initcall_end - platform_initcall_begin);
+    g7_log("btinit: platform initcalls skipped (n=%u, syscfg RAM-only)",
+           (unsigned)(platform_initcall_end - platform_initcall_begin));
+    g7_bt_trace(0x300, "initcalls");
     g7_run_initcall_list(initcall_begin, initcall_end);
-    g7_bt_step = 0x400;
+    g7_bt_trace(0x400, "module_initcalls");
     g7_run_initcall_list(module_initcall_begin, module_initcall_end);
-    g7_bt_step = 0x500;
+    g7_bt_trace(0x500, "late_initcalls");
     g7_run_initcall_list(late_initcall_begin, late_initcall_end);
-    g7_bt_step = 0x600;
+    g7_bt_trace(0x600, "initcalls_done");
+}
+
+/* ---- Poll-interval request (LMP QoS) ------------------------------------- */
+/* JieLi controller vendor hook (btctrler.a lmp.c): when non-zero, the LMP
+ * layer sends LMP_quality_of_service_req(poll interval, N_BC 2) to the
+ * master during link setup (after the master's max_slot_req).  macOS polls a
+ * slave only every ~30 ms otherwise, so 100 Hz reports arrive in clumps of
+ * ~3 (measured 2026-12-23, notes/19). */
+extern void lmp_vendor_qos_interval_config(u16 p_interval);
+
+/* Default 8 slots (5 ms): proved 2026-12-23 with a PacketLogger HCI trace -
+ * without it the Mac polls ~every 35 ms and 100 Hz reports arrive in clumps
+ * of ~3; with it they arrive every 10 ms (notes/19, notes/16). */
+#define G7_BT_QOS_DEFAULT_SLOTS 8u
+static u16 g7_qos_slots = G7_BT_QOS_DEFAULT_SLOTS;
+
+void g7_bt_qos_set(unsigned slots)
+{
+    if (slots != 0u && (slots < 6u || slots > 4096u)) {
+        return;
+    }
+    g7_qos_slots = (u16)slots;
+    lmp_vendor_qos_interval_config(g7_qos_slots);
+}
+
+unsigned g7_bt_qos_get(void)
+{
+    return g7_qos_slots;
 }
 
 /* ---- Send completion / in-flight tracking -------------------------------- */
@@ -185,6 +268,16 @@ static struct {
     volatile u8 in_flight;
 } g7_tx;
 
+/* send -> send-done latency histogram (ms): <3 <6 <12 <25 <50 >=50, and
+ * send-to-send gaps, for report pacing (notes/19, 2026-12-23) */
+volatile u32 g7_tx_lat_hist[6], g7_tx_lat_max, g7_tx_gap_hist[6];
+static u32 g7_tx_prev_send;
+
+static unsigned g7_lat_bin(u32 d)
+{
+    return d < 3u ? 0u : d < 6u ? 1u : d < 12u ? 2u : d < 25u ? 3u : d < 50u ? 4u : 5u;
+}
+
 static void g7_tx_done(void)
 {
     if (!g7_tx.in_flight) {
@@ -192,6 +285,11 @@ static void g7_tx_done(void)
     }
     g7_tx.in_flight = 0;
     g7_tx_done_total++;
+    u32 d = (u32)jiffies_msec() - g7_tx.t_send;
+    g7_tx_lat_hist[g7_lat_bin(d)]++;
+    if (d > g7_tx_lat_max) {
+        g7_tx_lat_max = d;
+    }
 }
 
 static u32 g7_hid_errs_seen;
@@ -207,17 +305,88 @@ static void g7_mirror_hid_errs(void)
 }
 
 /* ---- Output reports from the host --------------------------------------- */
+/* Bisect #14 probe: every packet the lib hands the user output callback
+ * (control + interrupt): {b0..b3, size|channel<<16}. */
+/* The lib's static `hid` (pointer to its single 24-byte HID conn record:
+ * +6 addr, +14 flags, +16 ctrl cid, +18 intr cid) is not linkable.  Its
+ * neighbour `hid_interrupt_callback` sits at +0x60 in the same lib .data
+ * block (fixed in the shipped lib; checked post-link in the Makefile) and
+ * holds our g7_bt_hid_output after user_hid_init().  Find it by scanning
+ * btstack .data once. */
+#define G7_LIB_HID_CB_OFF 0x60u
+extern u8 btstack_data_start[], btstack_data_end[];
+static void g7_bt_hid_output(u8 *packet, u16 size, u16 channel);
+static u8 *const *g7_lib_hid_pp;
+
+static u8 *g7_lib_hid_conn(void)
+{
+    if (!g7_lib_hid_pp) {
+        u32 *p = (u32 *)(((uintptr_t)btstack_data_start + G7_LIB_HID_CB_OFF + 3u) & ~(uintptr_t)3u);
+        u32 *e = (u32 *)btstack_data_end;
+        for (; p < e; p++) {
+            if (*p == (u32)(uintptr_t)g7_bt_hid_output) {
+                g7_lib_hid_pp = (u8 *const *)((u8 *)p - G7_LIB_HID_CB_OFF);
+                break;
+            }
+        }
+        if (!g7_lib_hid_pp) {
+            return 0;
+        }
+    }
+    u8 *c = *g7_lib_hid_pp;
+    if ((u32)(uintptr_t)c < 0x1000u || (u32)(uintptr_t)c >= 0x220000u) {
+        return 0;
+    }
+    return c;
+}
+volatile u8 g7_conn_snap[4][24];
+volatile u32 g7_ctrl_cid_fixups;
+volatile u32 g7_out_n;
+volatile u32 g7_out_ring[8][2];
+
 static void g7_bt_hid_output(u8 *packet, u16 size, u16 channel)
 {
     u8 *p = packet;
-    (void)channel;
+    {
+        u32 w = 0;
+        for (int i = 0; i < 4 && i < size; i++) {
+            w |= (u32)packet[i] << (8 * i);
+        }
+        u32 k = g7_out_n++ & 7u;
+        g7_out_ring[k][0] = w;
+        g7_out_ring[k][1] = (u32)size | ((u32)channel << 16);
+        /* Bisect #18 probe: snapshot the lib's single HID conn record
+         * (see g7_lib_hid_conn) as seen when this packet arrived. */
+        u8 *c = g7_lib_hid_conn();
+        if (c) {
+            if (k < 4) {
+                for (int i = 0; i < 24; i++) {
+                    g7_conn_snap[k][i] = c[i];
+                }
+            }
+            /* #18 fix: when the host opens HID during pairing, the lib's
+             * record gets the interrupt cid (+18) but its control cid (+16)
+             * stays 0, so __hid_conn_for_channel() fails and SET_PROTOCOL is
+             * dropped (macOS: "Failed to set protocol 2604", disconnect).
+             * This callback runs before that lookup: bind the cid here. */
+            u16 ctl = (u16)(c[16] | (c[17] << 8));
+            u16 itr = (u16)(c[18] | (c[19] << 8));
+            if ((c[14] & 1u) && ctl == 0 && channel != 0 && channel != itr) {
+                c[16] = (u8)channel;
+                c[17] = (u8)(channel >> 8);
+                g7_ctrl_cid_fixups++;
+            }
+        }
+    }
     if (size >= 2 && (p[0] == 0xa2 || (p[0] & 0xf0) == 0x50)) {
         p++;
         size--;
     }
-    /* Output reports (rumble/LEDs) are not handled yet. */
-    (void)p;
-    (void)size;
+    /* Output report 3: rumble (>= 5 B payload) or keyboard LEDs (1 B);
+     * g7_rumble_parse() tells them apart by length. */
+    if (size >= 2 && p[0] == 3) {
+        g7_rumble_post(p + 1, (unsigned)(size - 1));
+    }
 }
 
 /* ---- Start --------------------------------------------------------------- */
@@ -242,12 +411,17 @@ int g7_bt_start(void)
     u8 mac[6];
     int ret;
 
-    g7_bt_step = 1;
+    g7_bt_trace(1, "log_early_init");
+    /* SDK initcalls (sdfile_init) call printf/put_buf, which take the SDK
+     * log mutex via log_output_lock -> os_mutex_pend.  Without this the
+     * mutex is zeroed .bss and the app task blocks forever at step 0x102. */
+    log_early_init(1024);
+    g7_bt_trace(0x101, "log_early_init_done");
     g7_run_initcalls();
 
-    g7_bt_step = 2;
+    g7_bt_trace(2, "syscfg_read");
     ret = syscfg_read(CFG_BT_MAC_ADDR, mac, sizeof(mac));
-    g7_bt_step = 3;
+    g7_bt_trace(3, "mac name prep");
     if (ret != (int)sizeof(mac) || !g7_mac_valid(mac)) {
         static const u8 fallback[6] = {0x02, 'G', '7', 'P', 'R', 'O'};
         memcpy(mac, fallback, 6);
@@ -262,7 +436,7 @@ int g7_bt_start(void)
     memcpy(g7_bt_name, name, (size_t)nlen);
     g7_bt_name[nlen] = 0;
 
-    g7_bt_step = 4;
+    g7_bt_trace(4, "clk_get sys");
     /* Boot clock is already BT_NORMAL_HZ (24 MHz) before tick_timer_init();
      * only switch if it differs, since a runtime clk_set would re-clock the
      * already-programmed FreeRTOS tick timer and USB PLL domain. */
@@ -270,28 +444,33 @@ int g7_bt_start(void)
         (void)clk_set("sys", BT_NORMAL_HZ);
     }
     u32 sys_clk = (u32)clk_get("sys");
-    g7_bt_step = 5;
+    g7_bt_trace(5, "bt_pll_para");
     bt_pll_para(TCFG_CLOCK_OSC_HZ, sys_clk, 0, 0);
-    g7_bt_step = 6;
-
+    g7_bt_trace(6, "sdp_identity");
     g7_sdp_set_identity(0x3537, 0x1022, 0x0255, name);
-    g7_bt_step = 7;
+    g7_bt_trace(7, "btstack_edr_start_before_init");
     btstack_edr_start_before_init(&g7_edr_config, 0);
-    g7_bt_step = 8;
+    lmp_vendor_qos_interval_config(g7_qos_slots);   /* ask the Mac for a 5 ms poll */
+    g7_bt_trace(8, "user_hid_init");
     user_hid_init(g7_bt_hid_output);
-    g7_bt_step = 9;
+    g7_bt_trace(9, "bt_set_local_name");
     bt_set_local_name((char *)name, (u8)nlen);
-    g7_bt_step = 10;
+    {
+        extern int g7_lk_load(void);
+        g7_log("btstart: pairings loaded from EEPROM: %d", g7_lk_load());
+    }
+    g7_bt_trace(10, "btstack_init");
     btstack_init();
-    g7_bt_step = 11;
+    g7_bt_trace(11, "user_hid_regiser_wakeup_send");
 
     user_hid_regiser_wakeup_send(g7_tx_done);
+    g7_bt_trace(0x11, "hid_diy_set_sendbuf_size");
     if (!hid_diy_set_sendbuf_size(2 + 80)) {
         g7_bt_last_err = -1;
         g7_bt_step = 0xdead;
         return -1;
     }
-    g7_bt_step = 12;
+    g7_bt_trace(12, "g7_bt_start_done");
     return 0;
 }
 
@@ -318,6 +497,10 @@ int g7_bt_send(uint8_t rid, const uint8_t *payload, uint16_t len)
 
     g7_tx.t_send = (u32)jiffies_msec();
     g7_tx.in_flight = 1;
+    if (g7_tx_prev_send) {
+        g7_tx_gap_hist[g7_lat_bin(g7_tx.t_send - g7_tx_prev_send)]++;
+    }
+    g7_tx_prev_send = g7_tx.t_send;
     u32 errs_before = g7_hid_send_errs;
     vTaskSuspendAll();
     int r = edr_hid_data_send(rid, (u8 *)payload, len);
@@ -357,7 +540,7 @@ int g7_bt_busy(void)
 }
 
 /* ---- Poll: safety nets --------------------------------------------------- */
-#define G7_HID_RETRY_MS   1500u
+#define G7_HID_RETRY_MS   5000u
 #define G7_HID_RETRIES    3u
 #define G7_TX_STALL_MS    20000u
 #define G7_TX_RUNUP_MS    1000u
@@ -365,6 +548,290 @@ int g7_bt_busy(void)
 #define G7_RECONNECT_MS   1000u
 
 static u8 g7_recover_reconnect;
+static volatile u8 g7_bt_conn_req;
+
+void g7_bt_request_reconnect(void)
+{
+    g7_bt_conn_req = 1;
+}
+
+/* ---- Host selection by mode switch (notes/21) -----------------------------
+ * The switch picks the pairing role; `bthost host|dongle` pins it (RAM only,
+ * `bthost auto` follows the switch again). */
+extern void g7_lk_set_role(uint8_t role);
+extern uint8_t g7_lk_get_role(void);
+extern int g7_lk_role_of(const uint8_t addr[6]);
+extern int g7_lk_slot_info(uint32_t i, uint8_t *used, uint8_t *role, uint32_t *seq);
+extern void bt_comm_edr_get_remote_address(u8 *address);
+extern g7_modesw_t g7_sw;
+static u8 g7_sw_pos = G7_SW_UNKNOWN;
+static u8 g7_host_pin;            /* 0 = follow switch, else role + 1 */
+static volatile u8 g7_role_apply; /* role changed: act in g7_bt_poll */
+volatile u32 g7_role_switches;
+
+static uint8_t g7_role_wanted(void)
+{
+    return g7_host_pin ? (uint8_t)(g7_host_pin - 1u) : g7_modesw_role(g7_sw_pos);
+}
+
+static void g7_role_update(void)
+{
+    uint8_t r = g7_role_wanted();
+    if (r != g7_lk_get_role()) {
+        g7_lk_set_role(r);
+        g7_role_switches++;
+        g7_log("bthost: role -> %s", r == G7_LKREC_ROLE_DONGLE ? "dongle" : "host");
+        g7_role_apply = 1;
+    }
+}
+
+void g7_bt_switch_changed(unsigned pos)
+{
+    g7_sw_pos = (u8)pos;
+    g7_log("bthost: switch %s (raw %d)", g7_modesw_name(pos), (int)g7_sw.raw);
+    g7_role_update();
+}
+
+/* ---- Paging and re-paging while down (notes/21) --------------------------
+ * Our hosts never page us (the dongle by design, macOS rarely), so with no
+ * link the controller pages the newest pairing of the current role, for
+ * G7_REPAGE_WINDOW_MS after the link went down (or boot, Home, `btconn`, a
+ * switch move).  Without a pairing of this role it stays discoverable.
+ * - Lost link (Connection Timeout 0x08, LMP timeout, instant passed): page
+ *   G7_LOSS_PAGE_MS after the teardown.  The SDK's own immediate page was
+ *   refused (rc 3) and nothing followed until the 8 s fallback.
+ * - Page ended without a link: the next one after G7_REPAGE_GAP_MS.
+ * - Page command refused: again after G7_PAGE_RETRY_MS (G7_PAGE_RETRIES).
+ * - Page with no result after G7_PAGE_STUCK_MS: cancelled, next after the gap.
+ * - Otherwise (a host ended the link, missed events): every G7_REPAGE_MS.
+ * Register: notes/16 §3. */
+#define G7_REPAGE_MS         8000u    /* fallback when nothing is scheduled */
+#define G7_REPAGE_GAP_MS     300u     /* scan gap between back-to-back pages */
+#define G7_REPAGE_WINDOW_MS  300000u  /* then give up until Home */
+#define G7_LOSS_PAGE_MS      40u      /* lost link: teardown done, page */
+#define G7_PAGE_RETRY_MS     100u     /* page command refused: retry */
+#define G7_PAGE_RETRIES      10u
+#define G7_PAGE_STUCK_MS     3600u    /* page timeout 2560 ms + margin */
+extern int g7_lk_last_addr(uint8_t out[6]);
+static volatile u8 g7_repage_restart = 1;  /* start a window at boot */
+static u8 g7_repage_on;
+static uint32_t g7_repage_t0, g7_repage_last;
+volatile u32 g7_repage_n;
+static volatile u8 g7_page_end;       /* failed CONNECTION_COMPLETE seen */
+static volatile u8 g7_page_end_status;
+static uint32_t g7_page_t_start;
+static u8 g7_page_logs;
+
+/* Who asked for a page (logged): I = BT init, C = btconn/Home/role,
+ * L = lost link, G = after a failed page, R = fallback, X = tx-stall
+ * recovery, U = unknown. */
+volatile u8 g7_page_src = 'U';
+volatile u32 g7_page_starts, g7_page_refused, g7_page_cancels, g7_loss_pages;
+static volatile u8 g7_pg_inflight;    /* a page is out: its result first */
+static volatile uint32_t g7_pg_t;     /* when it went out */
+static volatile u8 g7_pg_due;         /* a page is wanted at g7_pg_at */
+static volatile uint32_t g7_pg_at;
+static volatile u8 g7_pg_why = 'R';
+static u8 g7_pg_tries;                /* refused in a row */
+static volatile uint32_t g7_link_up_ms;  /* last successful Connection Complete */
+
+/* Every page goes through here: the newest pairing of the current role from
+ * our link-key store (the library's VM "last device" ignores the role).
+ * Returns -1 without such a pairing, else the command's rc (0 = paging). */
+int g7_bt_page_last(void)
+{
+    static u8 addr[6];   /* the library may keep the pointer */
+    char src[2] = {(char)g7_page_src, 0};
+    g7_page_src = 'U';
+    if (!g7_lk_last_addr(addr)) {
+        return -1;
+    }
+    int rc = user_send_cmd_prepare(USER_CTRL_START_CONNEC_VIA_ADDR, 6, addr);
+    g7_page_starts++;
+    if (rc == 0) {
+        g7_pg_t = (uint32_t)jiffies_msec();
+        g7_pg_inflight = 1;
+    } else {
+        g7_page_refused++;
+    }
+    g7_log("bt: page start src=%s rc=%d", src, rc);
+    return rc;
+}
+
+static void g7_pg_schedule(u8 why, uint32_t delay_ms)
+{
+    g7_pg_at = (uint32_t)jiffies_msec() + delay_ms;
+    g7_pg_why = why;
+    g7_pg_due = 1;
+}
+
+/* A lost link: from g7_comm_edr.c (Connection Timeout as a connection
+ * delete or a failed Connection Complete) and from the Disconnection
+ * Complete below, which re-arms it so the page follows the teardown. */
+void g7_bt_link_lost(void)
+{
+    g7_repage_on = 1;
+    g7_repage_t0 = (uint32_t)jiffies_msec();
+    g7_pg_tries = 0;
+    g7_pg_schedule('L', G7_LOSS_PAGE_MS);
+}
+
+static int g7_reason_is_loss(u32 r)
+{
+    return r == ERROR_CODE_CONNECTION_TIMEOUT || r == 0x22u /* LMP response timeout */ ||
+           r == 0x28u /* instant passed */;
+}
+
+volatile uint32_t g7_bt_halted;
+
+int g7_bt_link_up(void)
+{
+    return (g7_bt_conn || g7_bt_acl_up) ? 1 : 0;
+}
+
+int g7_bt_pairing(void)
+{
+    extern int g7_lk_last_addr(uint8_t out[6]);
+    uint8_t a[6];
+    return (g7_bt_ready && !g7_bt_link_up() && !g7_lk_last_addr(a)) ? 1 : 0;
+}
+
+void g7_bt_halt(void)
+{
+    g7_bt_halted = 1;
+    g7_repage_on = 0;
+    g7_pg_due = 0;
+    g7_recover_reconnect = 0;
+    if (!g7_bt_started) {
+        return;
+    }
+    if (g7_bt_link_up()) {
+        /* Alone first: queued behind the scan-off commands it was dropped
+         * on the C2 (gp_power.c); scan goes off once the link is down. */
+        user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
+    } else {
+        if (g7_pg_inflight) {
+            user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+            g7_pg_inflight = 0;
+        }
+        bt_wait_phone_connect_control_ext(0, 0);
+    }
+}
+
+static void g7_repage_poll(u8 connected, uint32_t now_ms)
+{
+    if (!g7_bt_ready || g7_bt_halted) {
+        return;
+    }
+    if (connected || g7_bt_acl_up) {
+        g7_repage_on = 1;
+        g7_repage_t0 = now_ms;
+        g7_repage_last = now_ms;
+        g7_repage_restart = 0;
+        g7_pg_due = 0;
+        g7_pg_inflight = 0;
+        g7_pg_tries = 0;
+        return;
+    }
+    if (g7_repage_restart) {
+        /* The caller pages right now (btconn / role change / INIT_OK). */
+        g7_repage_restart = 0;
+        g7_repage_on = 1;
+        g7_repage_t0 = now_ms;
+        g7_repage_last = now_ms;
+        g7_page_t_start = now_ms;
+        g7_page_logs = 0;
+        g7_pg_due = 0;
+        return;
+    }
+    if (g7_page_end) {
+        /* Page ended without a link: next one after a short scan gap. */
+        g7_page_end = 0;
+        g7_pg_inflight = 0;
+        if (g7_page_logs < 3u) {
+            g7_page_logs++;
+            g7_log("bt: page ended status=%02x after %u ms", (unsigned)g7_page_end_status,
+                   (unsigned)(now_ms - g7_page_t_start));
+        }
+        if (!g7_pg_due) {
+            g7_pg_schedule('G', G7_REPAGE_GAP_MS);
+        }
+    }
+    if (g7_pg_inflight) {
+        if ((uint32_t)(now_ms - g7_pg_t) < G7_PAGE_STUCK_MS) {
+            return;
+        }
+        g7_pg_inflight = 0;
+        g7_page_cancels++;
+        g7_log("bt: page with no result after %u ms: cancelled", (unsigned)(now_ms - g7_pg_t));
+        user_send_cmd_prepare(USER_CTRL_PAGE_CANCEL, 0, NULL);
+        g7_pg_schedule('G', G7_REPAGE_GAP_MS);
+        return;
+    }
+    if (!g7_repage_on) {
+        g7_pg_due = 0;
+        return;
+    }
+    if ((uint32_t)(now_ms - g7_repage_t0) > G7_REPAGE_WINDOW_MS) {
+        g7_repage_on = 0;
+        g7_pg_due = 0;
+        g7_log("bt: reconnect window over (%u pages); press Home to retry",
+               (unsigned)g7_repage_n);
+        return;
+    }
+    u8 why;
+    if (g7_pg_due) {
+        if ((int32_t)(now_ms - g7_pg_at) < 0) {
+            return;
+        }
+        why = g7_pg_why;
+    } else if ((uint32_t)(now_ms - g7_repage_last) >= G7_REPAGE_MS) {
+        why = 'R';
+    } else {
+        return;
+    }
+    g7_pg_due = 0;
+    g7_repage_last = now_ms;
+    g7_page_t_start = now_ms;
+    g7_page_src = why;
+    int rc = g7_bt_page_last();
+    if (rc < 0) {
+        return;   /* no pairing of this role: discoverable (comm_edr) */
+    }
+    g7_repage_n++;
+    if (why == 'L') {
+        g7_loss_pages++;
+    }
+    if (rc > 0 && ++g7_pg_tries <= G7_PAGE_RETRIES) {
+        g7_pg_schedule(why, G7_PAGE_RETRY_MS);
+    } else if (rc == 0) {
+        g7_pg_tries = 0;
+    }
+}
+
+/* In g7_bt_poll: a link to a host of the other role is dropped (the tx-watch
+ * recovery then pages this role's host); with no link, page directly. */
+static void g7_role_poll(u8 connected)
+{
+    /* Halted (powering off, or the switch went to the middle): no role move,
+     * which would page the other role's host. */
+    if (!g7_role_apply || !g7_bt_ready || g7_bt_halted) {
+        return;
+    }
+    g7_role_apply = 0;
+    if (connected || g7_bt_acl_up) {
+        u8 a[6];
+        bt_comm_edr_get_remote_address(a);
+        if (g7_lk_role_of(a) != (int)g7_lk_get_role()) {
+            g7_log("bthost: dropping link of the other role");
+            user_send_cmd_prepare(USER_CTRL_DISCONNECTION_HCI, 0, NULL);
+            g7_recover_reconnect = 1;
+        }
+    } else {
+        g7_bt_conn_req = 1;
+    }
+}
+volatile u32 g7_bt_hid_hold;
 
 static void g7_bt_hid_retry(u8 connected, uint32_t now_ms)
 {
@@ -374,6 +841,19 @@ static void g7_bt_hid_retry(u8 connected, uint32_t now_ms)
         waiting = 0;
         tries = 0;
         return;
+    }
+    /* #20: the host is opening HID itself (pairing / host-initiated connect)
+     * when the lib's conn record already holds a ctrl or intr cid.  Initiating
+     * our own HID channels then collides (macOS refuses them, STATUS 530) and
+     * the HCI disconnect fallback kills a working session.  Hold off. */
+    {
+        const u8 *c = g7_lib_hid_conn();
+        if (c && (c[14] & 1u) &&
+            (c[16] | c[17] | c[18] | c[19])) {
+            waiting = 0;
+            g7_bt_hid_hold++;
+            return;
+        }
     }
     if (!waiting) {
         waiting = 1;
@@ -428,6 +908,7 @@ static void g7_bt_tx_watch(u8 connected, uint32_t now_ms)
         } else if ((uint32_t)(now_ms - down_ms) > G7_RECONNECT_MS) {
             g7_recover_reconnect = 0;
             down_ms = 0;
+            g7_page_src = 'X';
             bt_connect_phone_back_start();
         }
     } else if (connected || g7_bt_acl_up) {
@@ -442,18 +923,239 @@ static void g7_bt_tx_watch(u8 connected, uint32_t now_ms)
     }
 }
 
+/* ---- Bisect #8: app_core taskq probe -------------------------------------
+ * Our app_core task is a custom loop, not the SDK app_core message loop.  If
+ * the BT stack / sys_event / sys_timer post Q_EVENT/Q_CALLBACK messages to
+ * "app_core", they sit in our queue unprocessed.  Drain (non-blocking) and
+ * record them WITHOUT dispatching, so `bt` shows what the SDK expects us to
+ * run.  OS_TASKQ comes from os/os_error.h (enum value 13). */
+#define G7_OS_TASKQ OS_TASKQ
+volatile uint32_t g7_q_total;
+volatile uint32_t g7_q_by_type[5];   /* MSG, EVENT, CALLBACK, USER, other */
+volatile uint32_t g7_q_last_rc;
+static int g7_q_ring[4][4];
+static volatile uint32_t g7_q_seq;
+
+static void g7_bt_drain_q(void)
+{
+    int msg[8];
+    for (int n = 0; n < 8; n++) {
+        for (int i = 0; i < 8; i++) {
+            msg[i] = 0;
+        }
+        int rc = os_taskq_accept(8, msg);
+        g7_q_last_rc = (uint32_t)rc;
+        if (rc != G7_OS_TASKQ) {
+            return;
+        }
+        g7_q_total++;
+        uint32_t t = ((uint32_t)msg[0] >> 20) & 0xfu;  /* Q_MSG=1..Q_USER=4 */
+        g7_q_by_type[(t >= 1u && t <= 4u) ? t - 1u : 4u]++;
+        uint32_t k = g7_q_seq++ & 3u;
+        for (int i = 0; i < 4; i++) {
+            g7_q_ring[k][i] = msg[i];
+        }
+    }
+}
+
 void g7_bt_poll(uint32_t now_ms)
 {
+    g7_bt_drain_q();
     u8 connected = edr_hid_is_connected() ? 1u : 0u;
     g7_bt_conn = connected;
     g7_bt_tx_busy = edr_hid_is_busy() ? 1u : 0u;
     g7_mirror_hid_errs();
 
+    {
+        /* Persist new/deleted pairings to the EEPROM region (app_core). */
+        extern volatile uint32_t g7_lk_dirty;
+        extern void g7_lk_persist(void);
+        static uint32_t lk_t;
+        if (g7_lk_dirty && (uint32_t)(now_ms - lk_t) >= 1000u) {
+            lk_t = now_ms;
+            g7_lk_persist();
+        }
+    }
+    g7_role_poll(connected);
+    g7_repage_poll(connected, now_ms);
+    if (g7_bt_halted) {
+        /* Powering off: no HID retry, stall recovery or btconn page. */
+        g7_bt_conn_req = 0;
+        return;
+    }
+    if (g7_bt_conn_req) {
+        g7_bt_conn_req = 0;
+        g7_repage_restart = 1;
+        if (connected || g7_bt_acl_up) {
+            g7_log("btconn: already connected (hid=%u acl=%u)", connected, g7_bt_acl_up);
+        } else {
+            g7_page_src = 'C';
+            int rc = bt_connect_phone_back_start();
+            g7_log("btconn: rc=%d role=%s", rc,
+                   g7_lk_get_role() == G7_LKREC_ROLE_DONGLE ? "dongle" : "host");
+            if (!rc) {
+                /* No pairing of this role: discoverable + connectable. */
+                bt_wait_phone_connect_control(1);
+            }
+        }
+    }
     g7_bt_hid_retry(connected, now_ms);
     g7_bt_tx_watch(connected, now_ms);
 }
 
 /* ---- Stack events -------------------------------------------------------- */
+/* Every BT event, one line each (S = status, H = HCI, L = controller link
+ * event), plus the HCI trace below: at most 160 lines per 10 s together.
+ * CDC `btevlog 0|1` (RAM, default on).  Reconnect timing work, notes/21. */
+volatile u8 g7_bt_evlog = 1;
+
+static int g7_evlog_ok(void)
+{
+    static u32 win_ms, n;
+    if (!g7_bt_evlog) {
+        return 0;
+    }
+    u32 now = (u32)jiffies_msec();
+    if ((u32)(now - win_ms) > 10000u) {
+        win_ms = now;
+        n = 0;
+    }
+    return ++n <= 160u;
+}
+
+static void g7_evlog(char kind, u32 ev, u32 val)
+{
+    if (!g7_evlog_ok()) {
+        return;
+    }
+    char k[2] = {kind, 0};
+    g7_log("bt: ev %s %02x v=%02x", k, (unsigned)ev, (unsigned)val);
+}
+
+/* ---- Link trace (notes/21: fresh links dying ~0.25 s after connecting) -----
+ * Pass-through hooks (--wrap), logged under `btevlog`:
+ * - every HCI event the host stack receives: code, length and the fields
+ *   that carry no address or key (others: code and length only);
+ * - the controller task's link events (lmp_event_handler; 4 = role switch
+ *   machine, 12 = TX power request, 15 = AFH map, ...) except 5 (LMP PDU
+ *   received) and 11 (completed packets), which are only counted. */
+extern void __real_hci_event_handler(u8 *packet);
+extern void __real_lmp_event_handler(u32 *msg);
+volatile u32 g7_lmp_ev_n[16];
+
+void __wrap_lmp_event_handler(u32 *msg)
+{
+    u32 t = msg[1];
+    g7_lmp_ev_n[t & 15u]++;
+    if (t != 5u && t != 11u) {
+        g7_evlog('L', t, msg[2]);
+    }
+    __real_lmp_event_handler(msg);
+}
+
+/* ---- Role switch on links the controller pages (notes/21, notes/24) --------
+ * The SDK link manager asks to become slave on every link it pages when the
+ * local LMP feature "role switch" is on (lmp_master_init: conn+139 from
+ * hci_param[121] bit 0x20; lmp_master_stage_conn -> lmp_master_tx_role_switch_req;
+ * the stack's own Create Connection passes allow_role_switch 0, so that is
+ * not it; read from btctrler.a bitcode 2026-12-26). About 1 in 20 of those
+ * switches fail on the receiver link (Role Change 0x35, supervision timeout
+ * 0.5 s later, re-page 2-3 s). With the feature off on receiver pages the
+ * controller stays master and nobody asks to switch: 43 of 43 connects, no
+ * drops, ~0.3 s faster (HYPOTHESES, notes/21), so that is the default.
+ * `btrs [0|1|lib]`: the feature for pages to the receiver (dongle role): 0 =
+ * off (default), 1 = on, lib = never touched (the stack's own behaviour, as
+ * before 2026-12-26). Pages to a computer (host role) always get it on: the
+ * library default, unchanged. RAM only (every boot starts at 0). */
+#define G7_RS_LIB 2u
+extern void lmp_hci_set_role_switch_supported(bool enable);
+volatile u8 g7_rs_dongle = 0u;
+volatile u8 g7_rs_last_feat = 0xFFu, g7_rs_last_arg = 0xFFu;
+volatile u32 g7_rs_pages;
+extern void __real_lmp_hci_create_connection(const u8 *addr, u16 packet_type, u8 repetition_mode,
+                                             u8 reserved, u16 clk_offset, u8 allow_role_switch);
+
+void __wrap_lmp_hci_create_connection(const u8 *addr, u16 packet_type, u8 repetition_mode,
+                                      u8 reserved, u16 clk_offset, u8 allow_role_switch)
+{
+    g7_rs_last_arg = allow_role_switch;
+    if (g7_rs_dongle != G7_RS_LIB) {
+        u8 on = g7_lk_get_role() == G7_LKREC_ROLE_DONGLE ? g7_rs_dongle : 1u;
+        lmp_hci_set_role_switch_supported(on ? true : false);
+        g7_rs_last_feat = on;
+    }
+    g7_rs_pages++;
+    if (g7_evlog_ok()) {
+        g7_log("bt: page, role switch feature %s, allow_role_switch %u",
+               g7_rs_dongle == G7_RS_LIB ? "as the stack" : (g7_rs_last_feat ? "on" : "off"),
+               (unsigned)allow_role_switch);
+    }
+    __real_lmp_hci_create_connection(addr, packet_type, repetition_mode, reserved, clk_offset,
+                                     allow_role_switch);
+}
+
+static void g7_hci_trace(const u8 *p)
+{
+    static const char hx[] = "0123456789abcdef";
+    u32 code = p[0], len = p[1];
+    const u8 *q = p + 2;
+    u32 a = 0, na = 0, b = 0, nb = 0;   /* show q[a, a+na) and q[b, b+nb) */
+    switch (code) {
+    case 0x13: case 0x02: case 0x22: case 0x2f:   /* packets done, inquiry */
+        return;
+    case 0x0e:                                    /* command complete: failures */
+        if (len < 4u || q[3] == 0u) {
+            return;
+        }
+        na = 4;
+        break;
+    case 0x03: na = 3; b = 9; nb = 2; break;      /* status handle | type enc */
+    case 0x04: b = 6; nb = 4; break;              /* class, link type */
+    case 0x07: case 0x36: na = 1; break;          /* status */
+    case 0x12: na = 1; b = 7; nb = 1; break;      /* status | new role */
+    case 0x18: b = 22; nb = 1; break;             /* key type */
+    case 0x20: b = 6; nb = 1; break;              /* page scan rep. mode */
+    case 0x32: b = 6; nb = 3; break;              /* io cap, oob, auth req */
+    case 0x3d: b = 6; nb = 8; break;              /* host features */
+    case 0x05: case 0x06: case 0x08: case 0x09: case 0x0a: case 0x0b:
+    case 0x0c: case 0x0f: case 0x14: case 0x1b: case 0x1d: case 0x23:
+    case 0x30: case 0x38:
+        na = 12;
+        break;
+    default:
+        break;
+    }
+    if (!g7_evlog_ok()) {
+        return;
+    }
+    char t[(12 + 8) * 3 + 4];
+    u32 k = 0;
+    for (u32 i = a; i < a + na && i < len; i++) {
+        t[k++] = ' ';
+        t[k++] = hx[q[i] >> 4];
+        t[k++] = hx[q[i] & 15u];
+    }
+    if (nb) {
+        t[k++] = ' ';
+        t[k++] = '|';
+        for (u32 i = b; i < b + nb && i < len; i++) {
+            t[k++] = ' ';
+            t[k++] = hx[q[i] >> 4];
+            t[k++] = hx[q[i] & 15u];
+        }
+    }
+    t[k] = 0;
+    g7_log("hci: %02x [%u]%s", (unsigned)code, (unsigned)len, t);
+}
+
+void __wrap_hci_event_handler(u8 *packet)
+{
+    if (packet && g7_bt_evlog) {
+        g7_hci_trace(packet);
+    }
+    __real_hci_event_handler(packet);
+}
+
 static void g7_bt_event_handler(struct sys_event *e)
 {
     if (e->type != SYS_BT_EVENT) {
@@ -464,9 +1166,11 @@ static void g7_bt_event_handler(struct sys_event *e)
 
     if ((u32)e->arg == SYS_BT_EVENT_TYPE_CON_STATUS) {
         struct bt_event *bt = &e->u.bt;
+        g7_evlog('S', bt->event, bt->value);
         if (bt->event == BT_STATUS_INIT_OK) {
             g7_log("bt: init ok");
             btstack_edr_start_after_init(0);
+            g7_page_src = 'I';
             if (!bt_connect_phone_back_start()) {
                 bt_wait_phone_connect_control(1);
             }
@@ -476,10 +1180,23 @@ static void g7_bt_event_handler(struct sys_event *e)
         }
     } else if ((u32)e->arg == SYS_BT_EVENT_TYPE_HCI_STATUS) {
         struct bt_event *bt = &e->u.bt;
+        g7_evlog('H', bt->event, bt->value);
         if (bt->event == HCI_EVENT_CONNECTION_COMPLETE) {
             g7_bt_acl_up = (bt->value == ERROR_CODE_SUCCESS) ? 1u : 0u;
+            g7_pg_inflight = 0;
+            if (bt->value == ERROR_CODE_SUCCESS) {
+                g7_link_up_ms = (uint32_t)jiffies_msec();
+            } else {
+                g7_page_end_status = (u8)bt->value;
+                g7_page_end = 1;
+            }
         } else if (bt->event == HCI_EVENT_DISCONNECTION_COMPLETE) {
             g7_bt_acl_up = 0;
+            g7_log("bt: link down reason=%02x after %u ms up", (unsigned)bt->value,
+                   (unsigned)((uint32_t)jiffies_msec() - g7_link_up_ms));
+            if (g7_reason_is_loss(bt->value)) {
+                g7_bt_link_lost();
+            }
         }
         bt_comm_edr_hci_event_handler(bt);
     }
@@ -491,6 +1208,83 @@ SYS_EVENT_HANDLER(SYS_BT_EVENT, g7_bt_event_handler, 4);
 void g7_bt_console_cmd(const char *cmd)
 {
     if (!cmd) {
+        return;
+    }
+    if (strncmp(cmd, "btevlog", 7) == 0) {
+        const char *p = cmd + 7;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p == '0' || *p == '1') {
+            g7_bt_evlog = (u8)(*p - '0');
+        }
+        g7_log("btevlog: %u; pages %u (refused %u, cancelled %u, after loss %u); "
+               "link ev role %u txpwr %u afh %u",
+               (unsigned)g7_bt_evlog, (unsigned)g7_page_starts, (unsigned)g7_page_refused,
+               (unsigned)g7_page_cancels, (unsigned)g7_loss_pages, (unsigned)g7_lmp_ev_n[4],
+               (unsigned)g7_lmp_ev_n[12], (unsigned)g7_lmp_ev_n[15]);
+        return;
+    }
+    if (strncmp(cmd, "bthost", 6) == 0) {
+        const char *p = cmd + 6;
+        while (*p == ' ') {
+            p++;
+        }
+        if (strncmp(p, "auto", 4) == 0) {
+            g7_host_pin = 0;
+        } else if (strncmp(p, "host", 4) == 0) {
+            g7_host_pin = 1u + G7_LKREC_ROLE_HOST;
+        } else if (strncmp(p, "dongle", 6) == 0) {
+            g7_host_pin = 1u + G7_LKREC_ROLE_DONGLE;
+        } else if (*p) {
+            g7_log("bthost: usage: bthost [auto|host|dongle]");
+            return;
+        }
+        g7_role_update();
+        g7_log("bthost: switch=%s raw=%d %s role=%s switches=%u",
+               g7_modesw_name(g7_sw_pos), (int)g7_sw.raw,
+               g7_host_pin ? "pinned" : "auto",
+               g7_lk_get_role() == G7_LKREC_ROLE_DONGLE ? "dongle" : "host",
+               (unsigned)g7_role_switches);
+        {
+            extern volatile uint32_t g7_lk_zero_puts;
+            g7_log("bthost: zero-key puts ignored=%u repages=%u window=%s",
+                   (unsigned)g7_lk_zero_puts, (unsigned)g7_repage_n,
+                   g7_repage_on ? "on" : "over");
+        }
+        for (uint32_t i = 0; i < G7_LKREC_SLOTS; i++) {
+            u8 used, role;
+            uint32_t seq;
+            if (g7_lk_slot_info(i, &used, &role, &seq) && used) {
+                g7_log("bthost: slot %u role=%s seq=%u", (unsigned)i,
+                       role == G7_LKREC_ROLE_DONGLE ? "dongle" : "host", (unsigned)seq);
+            }
+        }
+        return;
+    }
+    if (strncmp(cmd, "btrs", 4) == 0) {
+        const char *p = cmd + 4;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p == '0' || *p == '1') {
+            g7_rs_dongle = (u8)(*p - '0');
+        } else if (strncmp(p, "lib", 3) == 0) {
+            if (g7_rs_dongle != G7_RS_LIB) {
+                lmp_hci_set_role_switch_supported(true);   /* the library's own state */
+            }
+            g7_rs_dongle = G7_RS_LIB;
+        }
+        g7_log("btrs: role switch feature on receiver pages %s; last page feature %u allow %u, "
+               "pages %u, role changes %u",
+               g7_rs_dongle == G7_RS_LIB ? "as the stack" : (g7_rs_dongle ? "on" : "off"),
+               (unsigned)g7_rs_last_feat, (unsigned)g7_rs_last_arg, (unsigned)g7_rs_pages,
+               (unsigned)g7_role_switches);
+        return;
+    }
+    if (strncmp(cmd, "btconn", 6) == 0) {
+        g7_bt_request_reconnect();
+        g7_log("bt: reconnect requested");
         return;
     }
     if (strncmp(cmd, "hidtest", 7) == 0) {
@@ -524,10 +1318,159 @@ void g7_bt_console_cmd(const char *cmd)
         g7_log("bt: retry=%u drop=%u unstick=%u step=0x%x",
                (unsigned)g7_bt_retry, (unsigned)g7_bt_drop,
                (unsigned)g7_bt_unstick, (unsigned)g7_bt_step);
+        {
+            extern volatile u16 g7_sniff_actual, g7_sniff_req_in, g7_sniff_req_out, g7_sniff_off;
+            extern volatile u32 g7_sniff_hook_n, g7_sniff_neg_n;
+            extern volatile u32 g7_sniff_upd_n, g7_sniff_state;
+            g7_log("bt: sniff actual=%u slots (n=%u) neg=%u in=%u out=%u off=%u upd=%u state=%u",
+                   (unsigned)g7_sniff_actual, (unsigned)g7_sniff_hook_n,
+                   (unsigned)g7_sniff_neg_n, (unsigned)g7_sniff_req_in,
+                   (unsigned)g7_sniff_req_out, (unsigned)g7_sniff_off,
+                   (unsigned)g7_sniff_upd_n, (unsigned)g7_sniff_state);
+            g7_log("bt: tx lat ms <3:%u <6:%u <12:%u <25:%u <50:%u >=50:%u max=%u",
+                   (unsigned)g7_tx_lat_hist[0], (unsigned)g7_tx_lat_hist[1],
+                   (unsigned)g7_tx_lat_hist[2], (unsigned)g7_tx_lat_hist[3],
+                   (unsigned)g7_tx_lat_hist[4], (unsigned)g7_tx_lat_hist[5],
+                   (unsigned)g7_tx_lat_max);
+            g7_log("bt: tx gap ms <3:%u <6:%u <12:%u <25:%u <50:%u >=50:%u",
+                   (unsigned)g7_tx_gap_hist[0], (unsigned)g7_tx_gap_hist[1],
+                   (unsigned)g7_tx_gap_hist[2], (unsigned)g7_tx_gap_hist[3],
+                   (unsigned)g7_tx_gap_hist[4], (unsigned)g7_tx_gap_hist[5]);
+        }
         g7_log("bt: mac=%02x:%02x:%02x:%02x:%02x:%02x name=%s",
                g7_bt_mac[0], g7_bt_mac[1], g7_bt_mac[2], g7_bt_mac[3],
                g7_bt_mac[4], g7_bt_mac[5], g7_bt_name);
+        {
+            extern volatile uint32_t g7_sev_total, g7_sev_bt, g7_sev_seq;
+            extern volatile uint32_t g7_sev_ring[8][2];
+            uint32_t seq = g7_sev_seq;
+            g7_log("sev: total=%u bt=%u", (unsigned)g7_sev_total,
+                   (unsigned)g7_sev_bt);
+            uint32_t n = seq < 8u ? seq : 8u;
+            for (uint32_t j = 0; j < n; j++) {
+                uint32_t k = (seq - n + j) & 7u;
+                g7_log("sev[%u]: %08x %08x", (unsigned)(seq - n + j),
+                       (unsigned)g7_sev_ring[k][0],
+                       (unsigned)g7_sev_ring[k][1]);
+            }
+        }
+        {
+            struct g7_task_rec { char name[9]; uint8_t prio; int8_t rc;
+                                 uint16_t stack; };
+            extern volatile uint32_t g7_task_n;
+            extern struct g7_task_rec g7_task_tab[16];
+            uint32_t tn = g7_task_n < 16u ? g7_task_n : 16u;
+            for (uint32_t j = 0; j < tn; j++) {
+                g7_log("task[%u]: %s prio=%u stk=%u rc=%d", (unsigned)j,
+                       g7_task_tab[j].name, (unsigned)g7_task_tab[j].prio,
+                       (unsigned)g7_task_tab[j].stack, (int)g7_task_tab[j].rc);
+            }
+            extern volatile uint32_t g7_tq_total, g7_tq_fail, g7_tq_seq;
+            extern volatile uint32_t g7_tq_ring[8][3];
+            uint32_t seq = g7_tq_seq;
+            g7_log("tq: total=%u fail=%u", (unsigned)g7_tq_total,
+                   (unsigned)g7_tq_fail);
+            uint32_t n = seq < 8u ? seq : 8u;
+            for (uint32_t j = 0; j < n; j++) {
+                uint32_t k = (seq - n + j) & 7u;
+                uint32_t nm = g7_tq_ring[k][0];
+                char c4[5];
+                for (int i = 0; i < 4; i++) {
+                    uint8_t ch = (uint8_t)(nm >> (8 * i));
+                    c4[i] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : '.';
+                }
+                c4[4] = 0;
+                g7_log("tq[%u]: %s %08x type=%08x rc=%d",
+                       (unsigned)(seq - n + j), c4, (unsigned)nm,
+                       (unsigned)g7_tq_ring[k][1], (int)g7_tq_ring[k][2]);
+            }
+        }
+        {
+            extern volatile uint32_t g7_btctrler_entered, g7_irq_n;
+            extern volatile uint32_t g7_irq_tab[16][2];
+            extern volatile uint32_t g7_pend_in[2], g7_pend_out[2],
+                g7_pend_last_msg[2];
+            extern volatile uint32_t g7_ctrl_n, g7_ctrl_ring[8][2];
+            g7_log("out: n=%u", (unsigned)g7_out_n);
+            for (uint32_t oi = (g7_out_n > 8 ? g7_out_n - 8 : 0); oi < g7_out_n; oi++) {
+                g7_log("out[%u]: %08x sz/ch=%08x", (unsigned)oi,
+                       (unsigned)g7_out_ring[oi & 7][0], (unsigned)g7_out_ring[oi & 7][1]);
+            }
+            for (int si = 0; si < 4 && si < (int)g7_out_n; si++) {
+                const volatile u8 *q = g7_conn_snap[si];
+                g7_log("conn@out%d: addr %02x%02x%02x%02x%02x%02x fl=%02x ctrl=%04x int=%04x +20=%04x +22=%04x",
+                       si, q[6], q[7], q[8], q[9], q[10], q[11], q[14],
+                       q[16] | (q[17] << 8), q[18] | (q[19] << 8),
+                       q[20] | (q[21] << 8), q[22] | (q[23] << 8));
+            }
+            g7_log("ctrl: n=%u cid_fixups=%u hid_hold=%u", (unsigned)g7_ctrl_n,
+                   (unsigned)g7_ctrl_cid_fixups, (unsigned)g7_bt_hid_hold);
+            for (uint32_t ci = (g7_ctrl_n > 8 ? g7_ctrl_n - 8 : 0); ci < g7_ctrl_n; ci++) {
+                g7_log("ctrl[%u]: %08x sz/ret=%08x", (unsigned)ci,
+                       (unsigned)g7_ctrl_ring[ci & 7][0], (unsigned)g7_ctrl_ring[ci & 7][1]);
+            }
+            extern volatile uint32_t g7_lk_gets, g7_lk_hits, g7_lk_puts, g7_lk_dels,
+                g7_lk_zero_puts;
+            extern struct { uint8_t used, id, addr[6], key[16], role; } g7_lk_tab[4];
+            g7_log("lk: get=%u hit=%u put=%u del=%u zero_put=%u", (unsigned)g7_lk_gets,
+                   (unsigned)g7_lk_hits, (unsigned)g7_lk_puts, (unsigned)g7_lk_dels,
+                   (unsigned)g7_lk_zero_puts);
+            {
+                extern volatile uint32_t g7_lk_dirty, g7_lk_loaded, g7_lk_load_rc,
+                    g7_lk_saves, g7_lk_save_errs;
+                extern volatile int32_t g7_lk_save_last_rc;
+                extern volatile uint32_t g7_eeprom_writes, g7_eeprom_write_errs,
+                    g7_eeprom_write_refused, g7_iic_busy_rejects;
+                g7_log("lkee: loaded=%u load_rc=%d dirty=%x saves=%u errs=%u last_rc=%d; "
+                       "ee writes=%u errs=%u refused=%u busy=%u",
+                       (unsigned)g7_lk_loaded, (int)g7_lk_load_rc, (unsigned)g7_lk_dirty,
+                       (unsigned)g7_lk_saves, (unsigned)g7_lk_save_errs, (int)g7_lk_save_last_rc,
+                       (unsigned)g7_eeprom_writes, (unsigned)g7_eeprom_write_errs,
+                       (unsigned)g7_eeprom_write_refused, (unsigned)g7_iic_busy_rejects);
+            }
+            for (int li = 0; li < 4; li++) {
+                if (g7_lk_tab[li].used) {
+                    const uint8_t *a = g7_lk_tab[li].addr;
+                    g7_log("lk[%d] id=%u role=%u %02x:%02x:%02x:%02x:%02x:%02x", li,
+                           g7_lk_tab[li].id, g7_lk_tab[li].role,
+                           a[5], a[4], a[3], a[2], a[1], a[0]);
+                }
+            }
+            extern volatile uint32_t g7_mutex_nocreate, g7_mutex_nocreate_last;
+            g7_log("mutex: uncreated pends=%u last=%08x",
+                   (unsigned)g7_mutex_nocreate,
+                   (unsigned)g7_mutex_nocreate_last);
+            g7_log("btctrler: entered=%u pend in/out=%u/%u last=%08x; "
+                   "btstack pend in/out=%u/%u last=%08x",
+                   (unsigned)g7_btctrler_entered, (unsigned)g7_pend_in[0],
+                   (unsigned)g7_pend_out[0], (unsigned)g7_pend_last_msg[0],
+                   (unsigned)g7_pend_in[1], (unsigned)g7_pend_out[1],
+                   (unsigned)g7_pend_last_msg[1]);
+            uint32_t n = g7_irq_n < 16u ? g7_irq_n : 16u;
+            for (uint32_t j = 0; j < n; j++) {
+                g7_log("irq[%u]: idx=%u prio=%u cpu=%u fn=%08x", (unsigned)j,
+                       (unsigned)(g7_irq_tab[j][0] & 0xffu),
+                       (unsigned)((g7_irq_tab[j][0] >> 8) & 0xffu),
+                       (unsigned)((g7_irq_tab[j][0] >> 16) & 0xffu),
+                       (unsigned)g7_irq_tab[j][1]);
+            }
+        }
+        g7_log("btq: total=%u msg=%u evt=%u cb=%u user=%u other=%u rc=%u",
+               (unsigned)g7_q_total, (unsigned)g7_q_by_type[0],
+               (unsigned)g7_q_by_type[1], (unsigned)g7_q_by_type[2],
+               (unsigned)g7_q_by_type[3], (unsigned)g7_q_by_type[4],
+               (unsigned)g7_q_last_rc);
+        {
+            uint32_t seq = g7_q_seq;
+            uint32_t n = seq < 4u ? seq : 4u;
+            for (uint32_t j = 0; j < n; j++) {
+                uint32_t k = (seq - n + j) & 3u;
+                g7_log("btq[%u]: %08x %08x %08x %08x", (unsigned)(seq - n + j),
+                       (unsigned)g7_q_ring[k][0], (unsigned)g7_q_ring[k][1],
+                       (unsigned)g7_q_ring[k][2], (unsigned)g7_q_ring[k][3]);
+            }
+        }
         return;
     }
-    g7_log("bt: cmds: bt | hidtest <rid>");
+    g7_log("bt: cmds: bt | btconn | hidtest <rid>");
 }

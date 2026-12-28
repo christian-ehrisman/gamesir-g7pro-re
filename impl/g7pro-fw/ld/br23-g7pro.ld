@@ -306,6 +306,9 @@ SECTIONS {
   .bss (NOLOAD) : ALIGN(32) {
     _bss_start = .;
     *(.bss) *(.bss*) *(COMMON) *(.volatile_ram)
+    /* Library virtual-RTC state, pulled in with the soft-off code (SDK
+     * sdk.ld .vir_timer, RAM only); unused here (power_param.virtual_rtc 0). */
+    *(.vir_rtc)
     . = ALIGN(32);
     btctler_bss_start = .;
     BTCTLER_CONTROLLER_BSS_START = .;

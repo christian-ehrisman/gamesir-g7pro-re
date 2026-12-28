@@ -16,6 +16,11 @@
 #include "bt_common.h"
 #include "edr_hid_user.h"
 #include "app_comm_bt.h"
+#include "g7_log.h"
+
+/* g7_bt.c: every page (role-aware, tracked) and the link-loss fast path. */
+extern int g7_bt_page_last(void);
+extern void g7_bt_link_lost(void);
 
 #if !TCFG_USER_EDR_ENABLE && (USER_SUPPORT_PROFILE_HID)
 #error "need disable USER_SUPPORT_PROFILE_XXX!!!!!!"
@@ -50,16 +55,23 @@ static const edr_sniff_par_t *g7_sniff_param(void)
     return sniff_param_info ? sniff_param_info : &edr_default_sniff_param;
 }
 
+/* Sniff diagnostics for `bt` (notes/19: report clumping ~37 ms on macOS). */
+volatile u16 g7_sniff_actual, g7_sniff_req_in, g7_sniff_req_out, g7_sniff_off;
+volatile u32 g7_sniff_hook_n, g7_sniff_neg_n, g7_sniff_upd_n, g7_sniff_state;
+
 void bt_sniff_param_hook(u8 *addr, u16 t_sniff)
 {
     (void)addr;
-    (void)t_sniff;
+    g7_sniff_actual = t_sniff;
+    g7_sniff_hook_n++;
 }
 
 void __attribute__((weak)) sniff_negotiation_hook(u16 *T_sniff, u16 *attemp, u16 *timeout, u8 negotiation)
 {
     static u8 negotiation_count;
     const edr_sniff_par_t *p = g7_sniff_param();
+    g7_sniff_neg_n++;
+    g7_sniff_req_in = *T_sniff;
     if (p->sniff_mode == SNIFF_MODE_ANCHOR) {
         if (negotiation == 1) {
             negotiation_count++;
@@ -73,6 +85,8 @@ void __attribute__((weak)) sniff_negotiation_hook(u16 *T_sniff, u16 *attemp, u16
     *T_sniff = p->max_interval_slots + negotiation_sniff_interval_offset;
     *attemp = p->attempt_slots;
     *timeout = p->timeout_slots;
+    g7_sniff_req_out = *T_sniff;
+    g7_sniff_off = negotiation_sniff_interval_offset;
 }
 
 u16 get_app_sniff_interval(void)
@@ -156,6 +170,8 @@ int bt_comm_edr_status_event_handler(struct bt_event *bt)
         break;
 
     case BT_STATUS_SNIFF_STATE_UPDATE:
+        g7_sniff_upd_n++;
+        g7_sniff_state = bt->value;
         if (bt->value == 0) {
             sys_auto_sniff_controle(1, bt->args);
         } else {
@@ -255,6 +271,11 @@ void sys_auto_sniff_controle(u8 enable, u8 *addr)
 
 void bt_wait_phone_connect_control_ext(u8 inquiry_en, u8 page_scan_en)
 {
+    extern volatile uint32_t g7_bt_halted;
+    if (g7_bt_halted) {             /* powering off: never visible again */
+        inquiry_en = 0;
+        page_scan_en = 0;
+    }
     if (inquiry_en) {
         user_send_cmd_prepare(USER_CTRL_WRITE_SCAN_ENABLE, 0, NULL);
     } else {
@@ -305,9 +326,10 @@ static void bt_hci_event_page_timeout(struct bt_event *bt)
 static void bt_hci_event_connection_timeout(struct bt_event *bt)
 {
     (void)bt;
-    if (!bt_connect_phone_back_start()) {
-        bt_wait_phone_connect_control_ext(1, 1);
-    }
+    /* Link lost (0x08).  The SDK paged again here at once: refused (rc 3,
+     * the link is still being torn down), then nothing until our 8 s
+     * fallback.  g7_bt.c pages right after the teardown (notes/21). */
+    g7_bt_link_lost();
 }
 
 static void bt_hci_event_connection_exist(struct bt_event *bt)
@@ -390,12 +412,12 @@ int bt_comm_edr_hci_event_handler(struct bt_event *bt)
     return 0;
 }
 
+/* 1 when a pairing of the current role exists and a page was asked for
+ * (g7_bt_page_last: our link-key store, never the library's VM "last
+ * device", which ignores the role), 0 when there is none. */
 int bt_connect_phone_back_start(void)
 {
-    if (connect_last_device_from_vm()) {
-        return 1;
-    }
-    return 0;
+    return g7_bt_page_last() >= 0;
 }
 
 void bt_comm_edr_get_remote_address(bd_addr_t address)

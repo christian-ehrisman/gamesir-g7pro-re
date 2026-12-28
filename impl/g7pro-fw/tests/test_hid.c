@@ -15,24 +15,87 @@ int main(void)
     /* Descriptor sizes and headers. */
     CHECK(sizeof(g7_hid_desc_gamepad) == 78);
     CHECK(sizeof(g7_hid_desc_composite) == 214);
-    CHECK(sizeof(g7_hid_desc_unified) == 246);
+    CHECK(sizeof(g7_hid_desc_unified) == 247);
+    /* BT copy: empty Generic Desktop / GamePad collection, then the
+     * unified bytes unchanged; <= 255 B for the SDK's one-byte SDP length. */
+    CHECK(sizeof(g7_hid_desc_bt) == 254 && sizeof(g7_hid_desc_bt) <= 255);
+    {
+        static const uint8_t pre[7] = {0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0xC0};
+        CHECK(memcmp(g7_hid_desc_bt, pre, sizeof(pre)) == 0);
+        CHECK(memcmp(g7_hid_desc_bt + G7_HID_DESC_BT_PREFIX_LEN, g7_hid_desc_unified,
+                     sizeof(g7_hid_desc_unified)) == 0);
+    }
+    /* Every descriptor must close all its collections (macOS refuses to
+     * create the HID device otherwise; bisect #14). */
+    {
+        const uint8_t *ds[4] = {g7_hid_desc_gamepad, g7_hid_desc_composite, g7_hid_desc_unified,
+                                g7_hid_desc_bt};
+        const unsigned ls[4] = {sizeof(g7_hid_desc_gamepad), sizeof(g7_hid_desc_composite),
+                                sizeof(g7_hid_desc_unified), sizeof(g7_hid_desc_bt)};
+        for (int k = 0; k < 4; k++) {
+            int depth = 0, neg = 0;
+            unsigned i = 0;
+            while (i < ls[k]) {
+                uint8_t b = ds[k][i];
+                unsigned sz = (b & 3) == 3 ? 4 : (b & 3);
+                if ((b & 0xFC) == 0xA0) depth++;
+                if ((b & 0xFC) == 0xC0) { depth--; if (depth < 0) neg = 1; }
+                i += 1 + sz;
+            }
+            CHECK(i == ls[k] && depth == 0 && !neg);
+        }
+    }
     CHECK(g7_hid_desc_gamepad[0] == 0x05 && g7_hid_desc_gamepad[1] == 0x01);
     CHECK(g7_hid_desc_gamepad[2] == 0x09 && g7_hid_desc_gamepad[3] == 0x05);
     CHECK(g7_hid_desc_gamepad[77] == 0xC0);
     CHECK(g7_hid_desc_composite[0] == 0x05 && g7_hid_desc_composite[1] == 0x01);
     CHECK(g7_hid_desc_composite[6] == 0x85 && g7_hid_desc_composite[7] == G7_HID_RID_KEYBOARD);
     CHECK(g7_hid_desc_composite[213] == 0xC0);
+    /* mouse first (macOS primary usage, notes/19), then gamepad, keyboard, consumer */
     CHECK(g7_hid_desc_unified[0] == 0x05 && g7_hid_desc_unified[1] == 0x01);
-    CHECK(g7_hid_desc_unified[2] == 0x09 && g7_hid_desc_unified[3] == 0x05);
-    CHECK(g7_hid_desc_unified[6] == 0x85 && g7_hid_desc_unified[7] == G7_HID_RID_GAMEPAD);
-    CHECK(g7_hid_desc_unified[79] == 0xC0); /* gamepad collection closes at 80 */
-    CHECK(g7_hid_desc_unified[80] == 0x05 && g7_hid_desc_unified[81] == 0x01);
-    CHECK(g7_hid_desc_unified[86] == 0x85 && g7_hid_desc_unified[87] == G7_HID_RID_KEYBOARD);
-    CHECK(g7_hid_desc_unified[245] == 0xC0);
+    CHECK(g7_hid_desc_unified[2] == 0x09 && g7_hid_desc_unified[3] == 0x02);
+    CHECK(g7_hid_desc_unified[6] == 0x85 && g7_hid_desc_unified[7] == G7_HID_RID_MOUSE);
+    CHECK(g7_hid_desc_unified[72] == 0xC0 && g7_hid_desc_unified[73] == 0xC0);
+    CHECK(g7_hid_desc_unified[74] == 0x05 && g7_hid_desc_unified[76] == 0x09 &&
+          g7_hid_desc_unified[77] == 0x05);
+    CHECK(g7_hid_desc_unified[80] == 0x85 && g7_hid_desc_unified[81] == G7_HID_RID_GAMEPAD);
+    CHECK(g7_hid_desc_unified[153] == 0xC0); /* gamepad collection closes */
+    /* [74, 154): the receiver's XInput build leaves exactly these bytes out
+     * (impl/g7pro-dongle/board/dg_usb.c DG_PAD_COL_AT / DG_PAD_COL_LEN). */
+    CHECK(g7_hid_desc_unified[154] == 0x05 && g7_hid_desc_unified[157] == 0x06);
+    CHECK(g7_hid_desc_unified[160] == 0x85 && g7_hid_desc_unified[161] == G7_HID_RID_KEYBOARD);
+    CHECK(g7_hid_desc_unified[221] == 0x06 && g7_hid_desc_unified[222] == 0x0C);
+    CHECK(g7_hid_desc_unified[246] == 0xC0);
+    /* Global items in effect at the mouse X/Y input: Physical Min/Max must be
+     * 0 (= use logical), else macOS scales relative motion to nothing (#H). */
+    {
+        const uint8_t *d = g7_hid_desc_unified;
+        int32_t pmin = 0, pmax = 0, rid = 0, found = 0;
+        unsigned nus = 0; uint32_t us[8];
+        for (unsigned i = 0; i < sizeof(g7_hid_desc_unified);) {
+            uint8_t p = d[i]; unsigned sz = p & 3u; if (sz == 3u) sz = 4u;
+            uint8_t tag = p & 0xFCu; int32_t v = 0;
+            for (unsigned k = 0; k < sz; k++) v |= (int32_t)d[i + 1 + k] << (8 * k);
+            if (sz == 1 && (v & 0x80)) v -= 0x100;
+            if (sz == 2 && (v & 0x8000)) v -= 0x10000;
+            if (tag == 0x34) pmin = v; else if (tag == 0x44) pmax = v;
+            else if (tag == 0x84) rid = v;
+            else if (tag == 0x08 && nus < 8u) us[nus++] = (uint32_t)v;
+            else if (tag == 0x80 || tag == 0xA0) {
+                if (tag == 0x80 && rid == G7_HID_RID_MOUSE && nus == 2u && us[0] == 0x30u) {
+                    found = 1;
+                    CHECK(pmin == 0 && pmax == 0);
+                }
+                nus = 0;
+            }
+            i += 1u + sz;
+        }
+        CHECK(found);
+    }
     CHECK(g7_hid_class_desc_gamepad[0] == 9 && g7_hid_class_desc_gamepad[1] == 0x21);
     CHECK(g7_hid_class_desc_gamepad[7] == 78 && g7_hid_class_desc_gamepad[8] == 0);
     CHECK(g7_hid_class_desc_composite[7] == 214 && g7_hid_class_desc_composite[8] == 0);
-    CHECK(g7_hid_class_desc_unified[7] == 246 && g7_hid_class_desc_unified[8] == 0);
+    CHECK(g7_hid_class_desc_unified[7] == 247 && g7_hid_class_desc_unified[8] == 0);
 
     g7_output_t out;
     memset(&out, 0, sizeof(out));

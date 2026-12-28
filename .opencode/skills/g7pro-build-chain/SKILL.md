@@ -46,11 +46,14 @@ If `scripts/setup-env.sh` reports missing modules or the VM isn't built, run
 | Task | Command |
 |---|---|
 | Host unit tests (ASan/UBSan) | `scripts/g7.sh test` |
-| Emulator smoke assertions | `scripts/g7.sh emu-test` (= `make -C impl/g7pro-fw emu-test`, uses patched `cache/pi32emu-src/target/release/pi32emu`) |
+| Emulator smoke + ELF safety assertions | `scripts/g7.sh emu-test` (= `make -C impl/g7pro-fw emu-test`, uses patched `cache/pi32emu-src/target/release/pi32emu`) |
+| **Full pre-flash safety gate** | `scripts/g7.sh preflight-flash` (`test` + `emu-test` + `g7pro.elf` stack/SRAM/noinit audit + `image-check`) |
 | Full BT stack link check | `scripts/g7.sh bt-link-check` (= `make -C impl/g7pro-fw bt-link-check`) |
 | Cross-build ELF + raw bin | `scripts/g7.sh build` |
-| Pack slot-B flash image | `scripts/g7.sh pack` → `build/g7pro-flash.bin` (1 MiB) + `build/g7pro-slot.bin` (write at SPI `0x86000`) |
+| Pack slot-B flash image (runs pre-flash gate) | `scripts/g7.sh pack` → `build/g7pro-flash.bin` (1 MiB) + `build/g7pro-slot.bin` (write at SPI `0x86000`) |
 | Offline packer check | `scripts/g7.sh image-check` (stock verify + byte-identical roundtrip + pack + verify) |
+| Open G7 Browser Workbench (WebHID + WebSerial) | `scripts/g7.sh ui` (serves `tools/g7-workbench/index.html` on `http://127.0.0.1:8765` and opens Chrome) |
+| **Visual operator input prompt** (buttons / sticks / triggers) | `scripts/g7.sh ui-prompt "rotate the sticks twice then A and then B"` (opens workbench with step-by-step guided HUD & live verification; see `notes/12-ui-ux-workbench-spec.md`) |
 | Disassemble/stats raw firmware | `scripts/g7.sh disasm [file]` |
 | Run pi32v2 emulator | `scripts/g7.sh emu impl/g7pro-fw/build/g7pro.elf --steps 100 --regs` |
 | Raw compiler flags | `-target pi32v2 -mcpu=r3 -Os -flto` + `pi32v2-ld.lld -T ld/br23-g7pro.ld` |
@@ -84,6 +87,53 @@ Only when the controller is wired via USB-C, **not** through the dongle.
   `C:\Users\chris\AppData\Local\Temp\jl-uboot-tool\`. Avoid raw ssh unless the
   environment is unavailable.
 
+### Default iterate loop: `scripts/g7.sh dev-cycle` (Mac-only, no Pico)
+
+Validated 2026-12-21. Controller on the Mac running our firmware (`/dev/cu.usbmodemG7PRO*`):
+
+```sh
+scripts/g7.sh dev-cycle --cmd btstart --cmd bt --seconds 10   # build+flash+run
+scripts/g7.sh dev-cycle --no-flash --cmd bt                   # just re-read log / commands
+```
+
+It runs `preflight-flash` -> CDC `boot` -> UBOOT `4c4a:2342` ->
+`impl/flash-vm/flash.sh write-verify` (refuses anything outside slot B
+`[0x86000,0xFC000)` or unaligned, checks the stock backup sha256, then a full
+1 MiB read-back: boot chain/VM/BTIF/key_mac must equal stock, slot B must equal
+the image) -> the controller resets into firmware by itself -> boot log + CDC
+commands -> `$TMPDIR/opencode/g7-dev-<ts>.log` (+ `-readback.bin`). Cycle ≈ 70 s.
+Exit 5 = controller is neither in firmware nor UBOOT: only then ask the user for
+rear pinhole + Home/Logo. Use the Pico (`pico-br23-flasher`) only if dev-cycle fails.
+
+Build switch `G7_WIRED_HID` (notes/24; default 0 until the wired gamepad is verified live):
+1 = the wired gamepad (HID + CDC in the middle position, changes the USB bring-up: first
+flash only after Pico `info`), 0 = the CDC-only USB exactly as before it.
+
+### EEPROM write rule
+
+- 24C64 backup: `binaries/g7pro-official/backups/controller-eeprom-24c64-20261221.bin`
+  (sha256 `afc0314d…5f3d`). Writes only to `0x0C00–0x15FF` + `0x1C00–0x1EFF` (config blob, `g7_eemap.h`) and `0x1F00–0x1FFF` through `g7_eeprom_write_page()`
+  (page-bounded, ACK-polled, read-back verified, app_core context only). CDC `eewguard` must
+  print PASS on new images that touch the driver. Re-dump (`eedump` 128-byte chunks, retry
+  per chunk) and diff against the backup after any change to the write path.
+
+## Recovery path (change with care; no user approval needed)
+
+The user has delegated firmware decisions (2026-12-24): change, flash and test on
+your own judgement, also unattended; ask only for physical actions or preferences.
+Early boot is what makes `dev-cycle` work; keep it boring and change it only when
+the change is the fix, one change at a time, after `preflight-flash` passes and an
+independent recovery route (Pico `info`, power-on Xbox+Menu UBOOT) is confirmed;
+verify CDC `boot` live right after flashing.  It covers:
+`startup.S`, `crt_init.c`, `g7_guard_boot()`/`g7_setup_arch()` guard + clocks,
+USB/CDC bring-up (`g7_usb_start`, `g7_log_init`, CDC console), the CDC `boot`
+command / `g7_request_isp()`, the Home+Options combo, and the always-on 4 s
+watchdog (`wdt_init` at the end of `g7_setup_arch`, fed only by `g7_wdt_kick()`
+from the app_core loop / btstart trace points; SDK `wdt_clear` from the idle task
+is wrapped to a no-op). Put Bluetooth/SDK experiments **only behind `btstart`**
+(or another explicit CDC command), never on the boot path. `wdtest irq|block`
+self-tests the watchdog (both reset with `rst_src=0x4` and come back to firmware).
+
 ### Safety rules (do not skip)
 
 - Always confirm the backup exists and hashes to `e158b1b4…bc16` before any
@@ -104,9 +154,13 @@ Only when the controller is wired via USB-C, **not** through the dongle.
 - `impl/flash-vm/` — on-demand Alpine ARM64 VM scripts + `flash.sh`.
 - `scripts/setup-env.sh`, `scripts/env.sh`, `scripts/g7.sh` — environment +
   stable entrypoint.
+- If the controller cannot enter UBOOT via buttons/CDC (e.g. stuck in Code 43),
+  load skill **`pico-br23-flasher`** and use **`scripts/pico-flash.sh`** (`info`
+  then `flash`) with the Raspberry Pi Pico `USB_KEY` (`0x16EF`) adapter.
 - `notes/00-overview.md`, `notes/04-custom-firmware-path.md`,
   `notes/05-hardware-update-path-and-backup.md`,
-  `notes/06-macos-toolchain-and-env.md` — project findings/decisions.
+  `notes/06-macos-toolchain-and-env.md`,
+  `notes/10-sdk-and-uboot-reference.md` — project findings, SDK/UBOOT reference & invariants.
 - References (gitignored): `third_party/fw-AC63_BT_SDK/`,
   `third_party/c2-open-firmware/` (Apache-2.0 BR23 custom firmware),
   `third_party/chitu-pro2-cfw/` (GPL BR23 firmware with native macOS build),

@@ -8,6 +8,7 @@
 #include "g7_log.h"
 
 volatile uint32_t g7_bt_ready;
+volatile uint32_t g7_bt_skip_mask;
 volatile uint32_t g7_bt_conn;
 volatile uint32_t g7_bt_acl_up;
 volatile uint32_t g7_bt_tx_busy;
@@ -57,3 +58,68 @@ void g7_bt_console_cmd(const char *cmd)
     (void)cmd;
     g7_log("bt: emu stub; cmds: bt | hidtest <rid>");
 }
+
+volatile uint32_t g7_bt_halted;
+
+void g7_bt_halt(void)
+{
+    g7_bt_halted = 1;
+}
+
+int g7_bt_link_up(void)
+{
+    return 0;
+}
+
+int g7_bt_pairing(void)
+{
+    return 0;
+}
+
+void g7_softoff_now(void)
+{
+    for (;;) {
+        __asm__ volatile("idle");
+    }
+}
+
+uint32_t g7_wkup_pending(void)
+{
+    return 0;
+}
+
+int g7_pmu_adc(uint32_t sel, uint32_t n, uint32_t delay)
+{
+    (void)sel; (void)n; (void)delay;
+    return -1;
+}
+
+uint32_t g7_vbat_from_raw(uint32_t vbat_raw, uint32_t vbg_raw)
+{
+    (void)vbat_raw; (void)vbg_raw;
+    return 0;
+}
+
+void g7_bt_request_reconnect(void)
+{
+}
+
+void g7_bt_switch_changed(unsigned pos)
+{
+    (void)pos;
+}
+
+/* btqos stubs (the emulator has no BT controller) */
+static unsigned g7_emu_qos;
+void g7_bt_qos_set(unsigned slots) { g7_emu_qos = slots; }
+unsigned g7_bt_qos_get(void) { return g7_emu_qos; }
+
+/* Rumble motors (src/sdk_bt/g7_motor.c): the emulator only records duties. */
+#include "g7_motor.h"
+static unsigned g_emu_duty[G7_MOTOR_N];
+int g7_motor_hw_init(void) { return 0; }
+void g7_motor_hw_set(unsigned i, unsigned duty) { if (i < G7_MOTOR_N) g_emu_duty[i] = duty; }
+unsigned g7_motor_hw_duty(unsigned i) { return i < G7_MOTOR_N ? g_emu_duty[i] : 0u; }
+uint32_t g7_motor_hw_pr(unsigned i) { (void)i; return 0u; }
+uint32_t g7_motor_hw_clk(void) { return 0u; }
+void g7_motor_hw_off(void) { for (unsigned i = 0; i < G7_MOTOR_N; i++) g_emu_duty[i] = 0u; }

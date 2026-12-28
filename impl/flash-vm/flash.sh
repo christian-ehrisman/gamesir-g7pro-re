@@ -3,7 +3,8 @@
 # Device: controller in BR23 UBOOT mode (USB 4c4a:2342, BR23 UBOOT1.00).
 #
 #   flash.sh dump <host-out.bin> [addr] [len]   read flash to host file (default 0 0x100000)
-#   flash.sh write <host-in.bin> [addr]        write raw flash image at addr (default 0)
+#   flash.sh write <host-in.bin> [addr]        write slot-B image at addr (guarded to [0x86000,0xFC000))
+#   flash.sh write-verify <in> [addr]          same + full 1 MiB read-back vs image/stock (FLASH_READBACK_OUT=path keeps it)
 #   flash.sh reset                              reset chip back to app firmware
 #   flash.sh tool '<jluboottool args>'          run jluboottool with raw args
 set -euo pipefail
@@ -35,15 +36,64 @@ case "$cmd" in
         cp "$TMP/flash-dump.bin" "$out"
         echo "wrote $out ($(wc -c < "$out") bytes)"
         ;;
-    write)
-        in=${1:?usage: flash.sh write <host-in.bin> [addr]}
+    write|write-verify)
+        in=${1:?usage: flash.sh write|write-verify <host-in.bin> [addr]}
         addr=${2:-0}
         [ -f "$in" ] || { echo "no such file: $in" >&2; exit 1; }
-        # Start VM once, copy image, run write, keep same session.
+        # Hard Pre-Flash Safety Gate (AGENTS.md): only slot B [0x86000,0xFC000).
+        # jluboottool erases [addr&~0xFFF, roundup4k(addr+len)) (64 KiB blocks
+        # only when 64K-aligned and fully inside), so a 4K-aligned addr with
+        # addr+len <= 0xFC000 never touches boot chain/VM/BTIF/key_mac.
+        len=$(wc -c < "$in" | tr -d ' ')
+        a=$((addr)); e=$(( (a + len + 0xFFF) & ~0xFFF ))
+        if [ $((a & 0xFFF)) -ne 0 ] || [ "$a" -lt $((0x86000)) ] || [ "$e" -gt $((0xFC000)) ] || [ "$len" -eq 0 ]; then
+            printf 'REFUSED: write [0x%x,0x%x) outside slot B [0x86000,0xFC000) or unaligned\n' "$a" "$e" >&2
+            exit 3
+        fi
+        BK="$ROOT/binaries/g7pro-official/backups/controller-v255-full-flash.bin"
+        want=e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16
+        got=$(shasum -a 256 "$BK" 2>/dev/null | cut -d' ' -f1)
+        [ "$got" = "$want" ] || { echo "REFUSED: stock backup sha256 mismatch ($got)" >&2; exit 3; }
+        printf 'slot-B write: erase+write [0x%x,0x%x) (%d bytes)\n' "$a" "$e" "$len"
+        # Start VM once, copy image, run write (+ full read-back), same session.
         if ! vm_running; then "$HERE/vm-start.sh" --usb; fi
-        trap '"$HERE/vm-stop.sh" >/dev/null 2>&1 || true' EXIT
+        TMP=$(mktemp -d)
+        trap 'rm -rf "$TMP"; "$HERE/vm-stop.sh" >/dev/null 2>&1 || true' EXIT
+        # Wrong-chip guard: the dongle also enumerates as "BR23 UBOOT1.00".
+        # Read the first 4 KiB (boot header, never written) and require it to
+        # equal the controller's stock backup before any erase/write.
+        vm_ssh "$PREP; cd ~/jl-uboot-tool && $JLT 'read 0 0x1000 /tmp/flash-hdr.bin' && doas chmod 644 /tmp/flash-hdr.bin"
+        vm_scp dev@127.0.0.1:/tmp/flash-hdr.bin "$TMP/hdr.bin"
+        if ! cmp -s "$TMP/hdr.bin" <(head -c 4096 "$BK"); then
+            echo "REFUSED: flash [0,0x1000) does not match the controller backup (wrong chip? the dongle is also BR23 UBOOT)" >&2
+            exit 3
+        fi
+        echo "chip check: boot header == controller backup"
         vm_scp "$in" dev@127.0.0.1:/tmp/flash-write.bin
-        vm_ssh "$PREP; cd ~/jl-uboot-tool && $JLT 'write $addr /tmp/flash-write.bin'"
+        if [ "$cmd" = write ]; then
+            vm_ssh "$PREP; cd ~/jl-uboot-tool && $JLT 'write $addr /tmp/flash-write.bin'"
+        else
+            vm_ssh "$PREP; cd ~/jl-uboot-tool && $JLT 'write $addr /tmp/flash-write.bin' && $JLT 'read 0 0x100000 /tmp/flash-rb.bin' && doas chmod 644 /tmp/flash-rb.bin"
+            vm_scp dev@127.0.0.1:/tmp/flash-rb.bin "$TMP/rb.bin"
+            out=${FLASH_READBACK_OUT:-}
+            [ -n "$out" ] && cp "$TMP/rb.bin" "$out"
+            python3 - "$TMP/rb.bin" "$BK" "$in" "$a" <<'PY'
+import sys
+rb, bk, img = (open(p, 'rb').read() for p in sys.argv[1:4])
+a = int(sys.argv[4]); e = a + len(img); e4 = (e + 0xFFF) & ~0xFFF
+ok = len(rb) == 0x100000
+for name, lo, hi in (("boot chain", 0, 0x86000), ("VM", 0xFC000, 0xFE000),
+                     ("BTIF", 0xFE000, 0xFF000), ("key_mac", 0xFF000, 0x100000)):
+    same = rb[lo:hi] == bk[lo:hi]; ok &= same
+    print(f"readback {name:10s} [{lo:#07x},{hi:#07x}) {'== stock' if same else 'DIFFERS FROM STOCK'}")
+same = rb[a:e] == img; ok &= same
+print(f"readback slot B     [{a:#07x},{e:#07x}) {'== image' if same else 'DIFFERS FROM IMAGE'}")
+tail = rb[e:e4] == b"\xff" * (e4 - e); ok &= tail
+print(f"readback slot tail  [{e:#07x},{e4:#07x}) {'erased' if tail else 'NOT ERASED'}")
+print("READBACK VERIFY", "OK" if ok else "FAILED")
+sys.exit(0 if ok else 4)
+PY
+        fi
         ;;
     reset)
         run_in_vm "$PREP; cd ~/jl-uboot-tool && $JLT reset" || true

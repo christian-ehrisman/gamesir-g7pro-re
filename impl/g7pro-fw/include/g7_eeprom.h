@@ -43,6 +43,20 @@ void g7_eeprom_boot_read(void);
  * negative on range/bus error.  Never writes. */
 int g7_eeprom_read(uint16_t addr, uint8_t *buf, uint16_t len);
 
+/* Layout of our region: 0x1F00..0x1F7F link keys (g7_lkrec.h), 0x1F80 trigger
+ * record (g7_trigger.h G7_TRIGREC_ADDR); stock trigger factory cal at
+ * 0x1740/0x1760 is read-only.
+ * Page write restricted to the areas in g7_eemap.h (0x0C00-0x15FF,
+ * 0x1C00-0x1FFF; one 32-byte page, no straddling), with ACK polling and
+ * read-back verify. */
+int g7_eeprom_write_page(uint16_t addr, const uint8_t *buf, uint16_t len);
+
+/* IMU registers on the same bus (8-bit reg address).  dev = 8-bit address,
+ * only 0xD0/0xD2/0xD4/0xD6 accepted (never the EEPROM).  0 ok, -2 refused,
+ * -3 NACK/bus error, -4 busy. */
+int g7_imu_read(uint8_t dev, uint8_t reg, uint8_t *buf, uint16_t len);
+int g7_imu_write(uint8_t dev, uint8_t reg, uint8_t val);
+
 /* Read the whole 8 KiB device into g7_eeprom_dump_buf (on demand).  Returns
  * 0 on success, negative on error; updates g7_eeprom_dump_ok/len. */
 int g7_eeprom_dump_all(void);

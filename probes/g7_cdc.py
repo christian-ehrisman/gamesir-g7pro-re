@@ -22,9 +22,10 @@ import time
 def pick_port(explicit):
     if explicit:
         return explicit
-    c = sorted(glob.glob("/dev/cu.usbmodem*"))
+    # only the controller: a Pico flasher (usbmodem11xx) may be attached too
+    c = sorted(glob.glob("/dev/cu.usbmodemG7PRO*"))
     if not c:
-        sys.exit("no /dev/cu.usbmodem* device found")
+        sys.exit("no /dev/cu.usbmodemG7PRO* controller port found (use --port)")
     return c[0]
 
 

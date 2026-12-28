@@ -345,10 +345,31 @@ int edr_hid_tx_buff_is_ok(void)
 
 /* GET_REPORT on the HID control channel: answer with the current (zeroed)
  * state of the requested unified report ID. */
+/* Bisect #14 probe: every control-channel packet the lib hands us:
+ * {b0|b1<<8|b2<<16|b3<<24, size|ret<<16}. */
+volatile u32 g7_ctrl_n;
+volatile u32 g7_ctrl_ring[8][2];
+
+static int g7_ctrl_parse(u16 channel, const u8 *packet, int size, int *respond_buf_ptr);
+
 int hid_ctrl_data_parse_hook(u16 channel, const u8 *packet, int size, int *respond_buf_ptr)
+{
+    int r = g7_ctrl_parse(channel, packet, size, respond_buf_ptr);
+    u32 w = 0;
+    for (int i = 0; i < 4 && i < size; i++) {
+        w |= (u32)packet[i] << (8 * i);
+    }
+    u32 k = g7_ctrl_n++ & 7u;
+    g7_ctrl_ring[k][0] = w;
+    g7_ctrl_ring[k][1] = ((u32)size & 0xffffu) | ((u32)r << 16);
+    return r;
+}
+
+static int g7_ctrl_parse(u16 channel, const u8 *packet, int size, int *respond_buf_ptr)
 {
     int respone_len = 0;
     static u8 hid_respone_buffer[16];
+    (void)channel;
     if (size < 2) {
         return 0;
     }

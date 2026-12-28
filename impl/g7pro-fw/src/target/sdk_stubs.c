@@ -10,11 +10,21 @@
  *    _start/exception_irq_handler) out of the link.  It is called from
  *    btctrler.a(bredr_frame.c.o) only when a BT firmware-update jump is
  *    requested, which this firmware never does yet.
+ *  - log_print(): strong no-op override of the SDK's weak debug logger.
+ *    system.a's implementation manages a mutex and can re-enable IRQs; with
+ *    log_early_init() disabled it must never run from USB/BT ISRs.
  */
 #include <stdint.h>
 
 void app_load_common_code(void)
 {
+}
+
+void log_print(int level, const char *tag, const char *format, ...)
+{
+    (void)level;
+    (void)tag;
+    (void)format;
 }
 
 /* apps/common/device/usb/device/user_setup.c calls this efuse hook to decide

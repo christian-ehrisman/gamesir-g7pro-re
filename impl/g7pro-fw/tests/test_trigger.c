@@ -10,6 +10,265 @@ static int checks;
     if (!(cond)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
 } while (0)
 
+static uint16_t xf(uint16_t raw) { return g7_trigger_transform(raw); }
+
+static void feed_n(g7_trigger_t *t, uint16_t v, unsigned n)
+{
+    for (unsigned i = 0; i < n; i++) {
+        (void)g7_trigger_feed(t, v);
+    }
+}
+
+/* 10 ms ticks: l alternates raw l0/l1, r holds raw rv; returns the new time. */
+static uint32_t hold(g7_trigger_t *l, g7_trigger_t *r, uint16_t l0, uint16_t l1,
+                     uint16_t rv, unsigned ticks, uint32_t now)
+{
+    for (unsigned i = 0; i < ticks; i++, now += 10) {
+        (void)g7_trigger_feed(l, xf(i & 1u ? l1 : l0));
+        (void)g7_trigger_feed(r, xf(rv));
+        g7_trigger_common_mode(l, r, now);
+    }
+    return now;
+}
+
+static void test_pipeline(void)
+{
+    /* Stock factory records read from this controller's EEPROM backup. */
+    const uint8_t lt_rec[6] = {0x07, 0xc0, 0x01, 0x84, 0xa6, 0x6a};
+    const uint8_t rt_rec[6] = {0x07, 0xc9, 0x01, 0xf1, 0xa6, 0x6a};
+    uint16_t r = 0, f = 0;
+    CHECK(g7_trigger_parse_stock_cal(lt_rec, &r, &f) == 0 && r == 1984 && f == 388);
+    CHECK(g7_trigger_parse_stock_cal(rt_rec, &r, &f) == 0 && r == 1993 && f == 497);
+    const uint8_t bad_sent[6] = {0x07, 0xc0, 0x01, 0x84, 0xa6, 0x6b};
+    CHECK(g7_trigger_parse_stock_cal(bad_sent, &r, &f) == -1);
+    const uint8_t short_span[6] = {0x07, 0xc0, 0x06, 0x00, 0xa6, 0x6a};
+    CHECK(g7_trigger_parse_stock_cal(short_span, &r, &f) == -1);
+    const uint8_t erased[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    CHECK(g7_trigger_parse_stock_cal(erased, &r, &f) == -1);
+
+    /* Linearisation: d = 1596 - 160 = 1436, square-law breakpoints. */
+    const uint16_t R = 1984, F = 388;
+    const uint32_t d = 1436;
+    uint16_t bp1 = (uint16_t)(R - d * 1 / 25), bp2 = (uint16_t)(R - d * 4 / 25);
+    uint16_t bp4 = (uint16_t)(R - d * 16 / 25), bp5 = (uint16_t)(F + 144);
+    CHECK(g7_trigger_linearize(R, F, R) == 0);
+    CHECK(g7_trigger_linearize(R, F, 4092) == 0);
+    CHECK(g7_trigger_linearize(R, F, R - 1) == 3);   /* steep start: 1023/(5*57) */
+    CHECK(g7_trigger_linearize(R, F, bp1) == 204);
+    CHECK(g7_trigger_linearize(R, F, bp2) == 409);
+    CHECK(g7_trigger_linearize(R, F, bp4) == 818);
+    CHECK(g7_trigger_linearize(R, F, bp5) == 1023);
+    CHECK(g7_trigger_linearize(R, F, 0) == 1023);
+    /* Square law: a quarter of the travel gives about half the output. */
+    uint16_t q = g7_trigger_linearize(R, F, (uint16_t)(R - d / 4));
+    CHECK(q >= 490 && q <= 520);
+    /* Monotonic over the whole domain, never above 1023. */
+    {
+        uint16_t prev = 0;
+        int mono = 1;
+        for (int v = 4092; v >= 0; v--) {
+            uint16_t o = g7_trigger_linearize(R, F, (uint16_t)v);
+            if (o < prev || o > 1023) {
+                mono = 0;
+            }
+            prev = o;
+        }
+        CHECK(mono);
+    }
+    /* Degenerate spans fall back to linear / saturate. */
+    CHECK(g7_trigger_linearize(1000, 900, 950) == 511);
+    CHECK(g7_trigger_linearize(900, 1000, 800) == 1023);
+
+    /* Feed: warm-up, factory cal, live rest + margin. Live values from the
+     * controller: LT rest raw 507, full raw 988. */
+    g7_trigger_t lt, rt;
+    g7_trigger_init(&lt);
+    g7_trigger_init(&rt);
+    CHECK(g7_trigger_set_cal(&lt, 1984, 388, G7_TRIG_CAL_STOCK) == 0);
+    CHECK(g7_trigger_set_cal(&rt, 1993, 497, G7_TRIG_CAL_STOCK) == 0);
+    CHECK(g7_trigger_set_cal(&rt, 1000, 900, G7_TRIG_CAL_OURS) == -1);
+    CHECK(rt.cal_src == G7_TRIG_CAL_STOCK);
+    for (unsigned i = 0; i < 8; i++) {
+        CHECK(g7_trigger_feed(&lt, xf(507)) == 0);
+    }
+    CHECK(lt.ready == 1 && lt.rest == xf(507) && lt.full == 388);
+    CHECK(g7_trigger_feed(&lt, xf(507)) == 0);
+    CHECK(g7_trigger_feed(&lt, xf(509)) == 0);      /* 8 counts < margin 32 */
+    CHECK(g7_trigger_feed(&lt, xf(988)) == 1023);   /* full press */
+    uint16_t mid = g7_trigger_feed(&lt, xf(700));
+    CHECK(mid > 300 && mid < 1023);
+    /* Stock >3 hysteresis: a 3-count wobble does not move the output. */
+    uint16_t v700 = xf(700);
+    CHECK(g7_trigger_feed(&lt, (uint16_t)(v700 + 3)) == mid);
+    CHECK(g7_trigger_feed(&lt, (uint16_t)(v700 + 4)) < mid);
+    /* Released further (stopper removed / drift up) -> rest follows. */
+    feed_n(&lt, xf(500), G7_TRIG_UP_TICKS);
+    CHECK(lt.rest == xf(500));
+
+    /* Pressed while booting with a factory cal -> stored rest is used. */
+    g7_trigger_t pb;
+    g7_trigger_init(&pb);
+    (void)g7_trigger_set_cal(&pb, 1984, 388, G7_TRIG_CAL_STOCK);
+    feed_n(&pb, xf(900), 8);
+    CHECK(pb.rest == 1984);
+    feed_n(&pb, xf(507), G7_TRIG_UP_TICKS);
+    CHECK(pb.rest == xf(507));
+
+    /* Uncalibrated: stock default span 512, extended by the deepest press. */
+    g7_trigger_t au;
+    g7_trigger_init(&au);
+    feed_n(&au, xf(507), 8);
+    CHECK(au.full == xf(507) - 512);
+    CHECK(g7_trigger_feed(&au, xf(700)) == 1023);   /* short default span */
+    (void)g7_trigger_feed(&au, xf(988));
+    CHECK(au.full == xf(988));
+    CHECK(g7_trigger_feed(&au, xf(700)) < 1023);    /* range learned */
+
+    /* Common-mode drift: both triggers sink by 18 raw (as measured live). */
+    g7_trigger_init(&lt);
+    g7_trigger_init(&rt);
+    (void)g7_trigger_set_cal(&lt, 1984, 388, G7_TRIG_CAL_STOCK);
+    (void)g7_trigger_set_cal(&rt, 1993, 497, G7_TRIG_CAL_STOCK);
+    feed_n(&lt, xf(507), 9);
+    feed_n(&rt, xf(502), 9);
+    (void)g7_trigger_feed(&lt, xf(525));
+    (void)g7_trigger_feed(&rt, xf(520));
+    CHECK(lt.lin > 0 && rt.lin > 0);                /* drift reads as a press */
+    uint32_t now = 1000;
+    for (unsigned i = 0; i < 250; i++, now += 10) {
+        (void)g7_trigger_feed(&lt, xf(525));
+        (void)g7_trigger_feed(&rt, xf(520));
+        g7_trigger_common_mode(&lt, &rt, now);
+    }
+    CHECK(lt.rezeros == 1 && lt.rest == xf(525) && rt.rest == xf(520));
+    CHECK(g7_trigger_feed(&lt, xf(525)) == 0 && g7_trigger_feed(&rt, xf(520)) == 0);
+    /* One trigger held lightly (the other at rest) is never re-zeroed. */
+    for (unsigned i = 0; i < 500; i++, now += 10) {
+        (void)g7_trigger_feed(&lt, xf(560));
+        (void)g7_trigger_feed(&rt, xf(520));
+        g7_trigger_common_mode(&lt, &rt, now);
+    }
+    CHECK(lt.rezeros == 1 && lt.lin > 0);
+    /* Both held, but by clearly different amounts (LT beyond the solo
+     * band): no re-zero either. */
+    for (unsigned i = 0; i < 500; i++, now += 10) {
+        (void)g7_trigger_feed(&lt, xf(550));
+        (void)g7_trigger_feed(&rt, xf(565));
+        g7_trigger_common_mode(&lt, &rt, now);
+    }
+    CHECK(lt.rezeros == 1 && rt.rezeros == 1);
+
+    /* One trigger alone comes back 18 raw short of its power-on rest and
+     * stays (live 2026-12-26, cal 2000/96: raw 505 at boot, 523/524 after
+     * a full pull, RT unmoved): re-zeroed after 5 s still, not before. */
+    g7_trigger_init(&lt);
+    g7_trigger_init(&rt);
+    (void)g7_trigger_set_cal(&lt, 2000, 96, G7_TRIG_CAL_OURS);
+    (void)g7_trigger_set_cal(&rt, 2012, 32, G7_TRIG_CAL_OURS);
+    feed_n(&lt, xf(505), 9);
+    feed_n(&rt, xf(520), 9);
+    CHECK(lt.rest == xf(505) && rt.rest == xf(520));
+    now = 100000;
+    now = hold(&lt, &rt, 523, 524, 520, 400, now);
+    CHECK(lt.rezeros == 0 && lt.lin > 0);            /* 4 s: still a press */
+    now = hold(&lt, &rt, 523, 524, 520, 200, now);
+    CHECK(lt.rezeros == 1 && rt.rezeros == 0);
+    CHECK(lt.rest == xf(523) || lt.rest == xf(524));
+    CHECK(g7_trigger_feed(&lt, xf(523)) == 0 && g7_trigger_feed(&lt, xf(524)) == 0);
+    /* A light hold that moves (3 raw steps) is never re-zeroed. */
+    now = hold(&lt, &rt, 540, 543, 520, 800, now);
+    CHECK(lt.rezeros == 1 && lt.lin > 0);
+    /* Still and within the band of both rests: followed once more ... */
+    now = hold(&lt, &rt, 543, 543, 520, 600, now);
+    CHECK(lt.rezeros == 2 && lt.rest == xf(543));
+    /* ... but not past SOLO_BAND below the calibrated rest (no ratchet). */
+    now = hold(&lt, &rt, 563, 563, 520, 1000, now);
+    CHECK(lt.rezeros == 2 && lt.lin > 0);
+    /* A real press releases back to rest without any re-zero involved. */
+    now = hold(&lt, &rt, 900, 900, 520, 50, now);
+    now = hold(&lt, &rt, 543, 543, 520, 5, now);
+    CHECK(lt.lin == 0 && lt.rezeros == 2);
+
+    /* Hair trigger, stock defaults (10, 90): press 102, release 920. */
+    uint8_t cfg[G7_TRIGGER_CFG_LEN];
+    memset(cfg, 0, sizeof(cfg));
+    cfg[G7_TRIGGER_CFG_HAIR_PRESS] = 10;
+    cfg[G7_TRIGGER_CFG_HAIR_RELEASE] = 90;
+    uint16_t hp, hr;
+    g7_trigger_hair_thresholds(cfg, &hp, &hr);
+    CHECK(hp == 102 && hr == 920);
+    cfg[G7_TRIGGER_CFG_HAIR_PRESS] = 0;
+    cfg[G7_TRIGGER_CFG_HAIR_RELEASE] = 100;
+    g7_trigger_hair_thresholds(cfg, &hp, &hr);
+    CHECK(hp == 10 && hr == 1012);
+
+    g7_trigger_hair_t h;
+    memset(&h, 0, sizeof(h));
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 0) == 0);
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 50) == 0);
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 150) == 1023);  /* +150 from low */
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 300) == 1023);
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 250) == 1023);  /* -50 < 103 */
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 190) == 0);     /* -110 >= 103 */
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 220) == 0);     /* +30 */
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 300) == 1023);  /* +110 from 190 */
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 1023) == 1023);
+    CHECK(g7_trigger_hair(&h, 1, 102, 920, 0) == 0);
+
+    memset(&h, 0, sizeof(h));
+    CHECK(g7_trigger_hair(&h, 2, 102, 920, 500) == 0);     /* arms */
+    CHECK(g7_trigger_hair(&h, 2, 102, 920, 950) == 1023);
+    CHECK(g7_trigger_hair(&h, 2, 102, 920, 500) == 1023);  /* hysteresis */
+    CHECK(g7_trigger_hair(&h, 2, 102, 920, 50) == 0);
+    CHECK(g7_trigger_hair(&h, 2, 102, 920, 500) == 0);
+    CHECK(g7_trigger_hair(&h, 3, 102, 920, 500) == 0);     /* unknown mode */
+
+    /* Output stage with stock default descriptor (5/95 deadzones). */
+    memset(cfg, 0, sizeof(cfg));
+    cfg[1] = 10; cfg[2] = 1; cfg[3] = 5; cfg[4] = 95; cfg[5] = 0; cfg[6] = 100;
+    cfg[12] = 1; cfg[13] = 10; cfg[14] = 90;
+    g7_trigger_t o;
+    g7_trigger_init(&o);
+    o.lin = 40;                                        /* inside 5% deadzone */
+    CHECK(g7_trigger_output(&o, cfg, 0) == 0);
+    o.lin = 1000;                                      /* past 95% */
+    CHECK(g7_trigger_output(&o, cfg, 0) == 1023);
+    o.lin = 511;
+    uint16_t lin_out = g7_trigger_output(&o, cfg, 0);
+    CHECK(lin_out > 480 && lin_out < 540);
+    o.lin = 0;
+    CHECK(g7_trigger_output(&o, cfg, 1) == 1023);      /* trigger stop */
+    cfg[12] = 0x81;                                    /* hair on, dynamic */
+    o.lin = 0;
+    CHECK(g7_trigger_output(&o, cfg, 0) == 0);
+    o.lin = 250;
+    CHECK(g7_trigger_output(&o, cfg, 0) == 1023);
+    o.lin = 120;
+    CHECK(g7_trigger_output(&o, cfg, 0) == 0);
+
+    /* Our EEPROM record. */
+    g7_trigrec_t rec = { G7_TRIGREC_F_CAL | G7_TRIGREC_F_HAIR_R,
+                         {2064, 2084}, {140, 68} }, back;
+    uint8_t buf[G7_TRIGREC_SIZE];
+    g7_trigrec_encode(&rec, buf);
+    memset(&back, 0, sizeof(back));
+    CHECK(g7_trigrec_decode(buf, &back) == 1);
+    CHECK(back.flags == rec.flags && back.rest[0] == 2064 && back.rest[1] == 2084 &&
+          back.full[0] == 140 && back.full[1] == 68);
+    int all_bad = 1;
+    for (unsigned i = 0; i < G7_TRIGREC_SIZE; i++) {
+        uint8_t c[G7_TRIGREC_SIZE];
+        memcpy(c, buf, sizeof(c));
+        c[i] ^= 0x01;
+        if (g7_trigrec_decode(c, &back) != -1) {
+            all_bad = 0;
+        }
+    }
+    CHECK(all_bad);
+    memset(buf, 0xff, sizeof(buf));
+    CHECK(g7_trigrec_decode(buf, &back) == 0);
+}
+
 int main(void)
 {
     /* 12-bit inverted hall transform: ((raw << 2) ^ 0xffc) & 0xffff. */
@@ -19,58 +278,10 @@ int main(void)
     CHECK(g7_trigger_transform(0x100) == 0x0BFC);
     CHECK(g7_trigger_transform(0x200) == 0x07FC);
 
-    /* Filter: first 8 calls return 0 (warm-up), then sum>>3 average. */
-    g7_trigger_t tr;
-    g7_trigger_init(&tr);
-    CHECK(tr.endstop == 1);
-    for (unsigned i = 0; i < 8; i++) {
-        CHECK(g7_trigger_filter_step(&tr.filter, 100) == 0);
-    }
-    CHECK(tr.filter.ready == 1 && tr.filter.count == 0);
-    CHECK(g7_trigger_filter_step(&tr.filter, 100) == 100);
-    /* 7 old samples of 100 + one new sample of 0 -> (700)>>3 = 87. */
-    CHECK(g7_trigger_filter_step(&tr.filter, 0) == 87);
-    /* Deadband: stored value updates when |avg - stored| > 3. */
-    /* After warm-up, first ready call avg=100 sets value=100; next call
-     * (seven 100s + one 0) returns 87 and updates value to 87. */
-    CHECK(tr.filter.value == 87);
-    /* Feed 8 samples of 100 then verify stored deadband holds small changes. */
-    g7_trigger_filter_t f;
-    g7_trigger_filter_init(&f);
-    for (unsigned i = 0; i < 8; i++) {
-        (void)g7_trigger_filter_step(&f, 1000);
-    }
-    CHECK(f.value == 0); /* warm-up never stores */
-    CHECK(g7_trigger_filter_step(&f, 1000) == 1000);
-    CHECK(f.value == 1000);
-    /* New sample 1008 -> avg=(7*1000+1008)>>3=1001, diff 1 <= 3: stored
-     * value stays 1000 while return is the new average. */
-    CHECK(g7_trigger_filter_step(&f, 1008) == 1001);
-    CHECK(f.value == 1000);
-    /* New sample 900 -> avg ~= 987, diff 13 > 3: stored updates. */
-    uint16_t avg = g7_trigger_filter_step(&f, 900);
-    CHECK(avg == 988);
-    CHECK(f.value == 988);
-
-    /* End-stop clears when filtered raw >= 13. */
-    g7_trigger_t t2;
-    g7_trigger_init(&t2);
     uint8_t ident[G7_TRIGGER_CFG_LEN];
     memset(ident, 0, sizeof(ident));
     ident[G7_TRIGGER_CFG_ENABLE] = 0;
     ident[G7_TRIGGER_CFG_CURVE_MODE] = (uint8_t)-1;
-    /* Fill filter with xformed=0 (high raw 1023) -> filtered raw stays 0. */
-    for (unsigned i = 0; i < 9; i++) {
-        (void)g7_trigger_process(&t2, 1023, ident);
-    }
-    CHECK(t2.endstop == 1);
-    /* Now xformed = 100 (raw = (100 ^ 0xffc) >> 2 = 0x3bf? compute) */
-    uint16_t raw100 = (uint16_t)((100u ^ 0xFFCu) >> 2);
-    CHECK(g7_trigger_transform(raw100) == 100);
-    for (unsigned i = 0; i < 8; i++) {
-        (void)g7_trigger_process(&t2, raw100, ident);
-    }
-    CHECK(t2.endstop == 0);
 
     /* Curve: disabled identity. */
     CHECK(g7_trigger_curve(ident, 0) == 0);
@@ -161,6 +372,7 @@ int main(void)
     cfg[G7_TRIGGER_CFG_CURVE_EN] = 1;
     CHECK(g7_trigger_curve(cfg, 128) == 192);
 
+    test_pipeline();
     printf("test_trigger: %d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

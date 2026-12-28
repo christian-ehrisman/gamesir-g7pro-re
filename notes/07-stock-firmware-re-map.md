@@ -473,7 +473,7 @@ the generic pin init).
 | Peripheral | Controller / pins | Evidence |
 |---|---|---|
 | Rumble motors (MCPWM) | `JL_MCPWM=0x1e3000`; ch0/timer0 **PA0 100 Hz**, ch1/timer1 **PB0 18 kHz**, ch2/timer2 **PB7 140 Hz**, ch4/timer4 **PA9 18 kHz** | init `0x1e07f16` ("motro init" `0x1e25c12`, callers `0x1e0c0da`/`0x1e0e8ec`); duty `0x1e07ad2` (`cmpl/ch = tmr_pr*duty/10000`, cached `0xf980+0x9bc+2*ch`); helpers `0x1e07a52/0x1e07a92/0x1e07b46/0x1e07b68`; wrapper `0x1e13a9a`; profile intensity bytes `[ptr+0x200..0x203]` mapped at `0x1e16ebc` (ch2←0xf8, ch0←0xfa, ch1←0xfc, ch4←0xfe); close `0x1e0acf0`, `0x1e0ad08` |
-| RGB LED (SPI1) | **PC5 DO/MOSI, PC4 CLK, PC3 DI/MISO**, 6.7 MHz master | `0x1e07a00` stages 27-byte table at `0xf980+0xf2e4`, expands each byte MSB-first into 8 SPI bytes (`0xC0/0xFC`) in 216-byte buffer `0xf980+0x2520`, zeros `0xf980+0x25f8/25f9`, calls `0x1e079cc(len=218)`; `0x1e079cc` sets busy `b[0xf980+0x524]=1`, configures SPI1 `CON=0x1e1d00`, addr `0xf980+0x2520`, calls RAM helpers `0x1e535e0/0x1e535fc`; pins via IOMAP `CON1` `0x1e511c` bit4 + row `0x1e2da77` `{PC3,PC5,PC4}`; IRQ15 prio3 handler `0x1e11c14`; `0x1e07a3e` clears RGB table |
+| RGB LED (SPI1) | **PC5 DO/MOSI**, PC4 CLK (IOMAP only; **PC4 is physically the mode-switch ADC input**, measured 2026-12-23, notes/21), PC3 DI/MISO, 6.7 MHz master | `0x1e07a00` stages 27-byte table at `0xf980+0xf2e4`, expands each byte MSB-first into 8 SPI bytes (`0xC0/0xFC`) in 216-byte buffer `0xf980+0x2520`, zeros `0xf980+0x25f8/25f9`, calls `0x1e079cc(len=218)`; `0x1e079cc` sets busy `b[0xf980+0x524]=1`, configures SPI1 `CON=0x1e1d00`, addr `0xf980+0x2520`, calls RAM helpers `0x1e535e0/0x1e535fc`; pins via IOMAP `CON1` `0x1e511c` bit4 + row `0x1e2da77` `{PC3,PC5,PC4}`; IRQ15 prio3 handler `0x1e11c14`; `0x1e07a3e` clears RGB table |
 | PLED / status LED | **PA5** output high | app-core init `0x1e491ca..0x1e49242` clears `JL_PLED(0x1e5200)` `CON0..CON3`, sets `CON3 |= 0x10` then `CON3 |= 0x40` (=> `0x50`), P33 reg `0xa6=2`, `b[0xf980+0xadc+14]=4`, logs `[PWM_LED] clock = ...`, state `+13=5/+15=1/+12=1`, callback `[+16]=0x1e279d0+0x1f8`; notes: `0x1e0ad80` is **PMU LDO15 init**, not PLED |
 | Sticks (hjc723 UART2) | **UART2 RX PA3** (`IO_PORTA_03`), TX unused (`tx=-1`), 470,588 baud requested (wire ≈500 kbaud, inferred) | `0x1e0be38..0x1e0be80` builds `uart_platform_data_t` at `sp+4`: `tx=-1`, `rx=3`, `rx_cbuf=0xf980+0x169c` size `0x40`, `frame_length=4`, `rx_timeout=1`, `isr_cbfun=0x4782` → boot-RAM VA `0x1e56846`, packed config `0xe5c78`; calls `0x1e074b2` (uart_dev_open), handle `[0xf980+0x1698]`; UART2 branch `0x1e07670..0x1e07746` base `0x1e2200`, IOMAP `0x1e5124` bit11, state `0xf980+0x244c`, callbacks `0x1e1f81a/836/8ce/980`, `CON0=0x3400`, IRQ20 prio3 handler `0x1e1f9ba`; baud `0x1e0727a`, OTCNT `0x1e0733e=0x1770`; ISR `0x1e56846` parses 4-byte frames `[ID,val_hi,val_lo,CRC8 poly 0x31 init 0]` (CRC helper RAM `0x01c63cb4`), IDs `0xAA=LX, 0x55=LY, 0xCC=RX, 0x33=RY`, stores `h[0xf980+0xb6f..0xb72]` (LY/RX inverted in `0x1e08d62`/`0x1e08e52`); stick processing `0x1e0865e` from `0x1e08d00` for states `0xf980+0x150c`/`0x155a`, center `0x2000`, span `0x3ffe`, ±`0x1333` |
 | I²C bus (EEPROM / IMU / SCC) | **SCL PB4, SDA PB6**, 480 kHz | `0x1e07ffa` IOMAP `CON1` group 2, `JL_IIC=0x1e2400`, BAUD 480 kHz, IRQ22 prio3 handler `0x1e096c6`, flags `b[0xf980+0x52c]/+0x530`; helpers `0x1e099fc` read, `0x1e09af6` write; EEPROM **24C64** `0xa0/0xa1` (`0x1e09808` read, `0x1e0a8b8` write), sensor record EEPROM `0x1840` len 3 `{sensor_id<=0xc,0x6a,0xa6}` checked `0x1e0c884..0x1e0c94c`; IMU dispatcher `0x1e0a046(id)` table `0x1e0a06e` IDs `0..12` (0 QMI8658 0xd4, 1 LSM6DS3TR 0xd6, 2 LSM6DSVD 0xd6, 3 ICM42607C 0xd2, 4 LSM6DSOETR3 0xd6, 5 no-op, 6 BMI160 probe 0xd1, 7 BMI120 probe 0xd3, 8 ICM42670L 0xd2 reg75=0x63, 9 SCS3308TR 0xd6 reg0f=0x64, 10 BMI325 probe 0x45, 11 BMI423 0xd2, 12 BMI323 probe 0x43); SCC auth I²C `0x40` write/`0x41` read, CRC16 table `0x1e262c8`, routines `0x1e095d4/0x1e09666/0x1e096d0` |
@@ -781,6 +781,12 @@ PMU LDO15 init (not PLED).
 
 ### 4.3 Sticks (hjc723 external chip / processing)
 
+- **Correction / live results (2026-12-21, notes/14-sticks.md):**
+  - PA6 ("pedestal power") powers the stick chip.
+  - The wire rate is 500000 (BAUD div 23 @ 48 MHz).
+  - The UART2 registers are 32-bit spaced (BAUD +8, OTCNT +0x10, RXSADR +0x1C, RXEADR +0x20, RXCNT +0x24, HRXCNT +0x28), not br23.h's packed layout.
+  - Raw LY falls pushing up and raw RX falls pushing right.
+
 - Strings: `hjc723 uart_dev_open() ...` (`0x1e2a860`, log call at
   `0x1e0be78`), `hjc723 uart false` (`0x1e28c87`, ref `0x1e0be90`),
   `hjc723 uart success` (`0x1e2932f`, ref `0x1e0be94`).
@@ -913,7 +919,8 @@ PMU LDO15 init (not PLED).
     They test key1 bit7 (ID8) and compare `dword[S+0x4bc]` (index 303) vs
     30001/120001, logging `"24G Carrier Mode enter sleep"` (`0x1e2ae3c`) —
     part of the 24G state machine, not triggers.
-- **Trigger zero/calibration state machine `0x1e16ebc`** (called at
+- **Correction (2026-12-21, notes/13):** `0x1e16ebc` is the rumble/trigger-motor state machine, not trigger calibration; the filter `0x1e167b4` holds the calibration (rest `h[T+4]`, full `h[T+6]`, EEPROM 0x1740/0x1760) and a square-root 5-segment linearisation, and the hair-trigger engine is `0x1e11c3c`. Full decode in `notes/13-hall-triggers.md`.
+- **(superseded) Trigger zero/calibration state machine `0x1e16ebc`** (called at
   `0x1e1920c`; wrappers `0x1e1720c`/`0x1e1726e`/`0x1e172cc`): first calls
   `0x1e133dc`, `0x1e1343c`, `0x1e1349c`, `0x1e134e6`; has 4 sub-states keyed
   by `b[0xf980+204..207]`, outputs `h[0xf980+248/250/252/254]`, raw inputs
@@ -994,8 +1001,9 @@ PMU LDO15 init (not PLED).
   output high (`0x1e4922c..`), state `+13=5/+15=1/+12=1`, callback
   `[+16]=0x1e279d0+0x1f8`; `PWM_LED` logs at `0x1e2e628`. `0x1e0ad80` is PMU
   LDO15 init, not PLED.
-- Open: which physical LED groups map to SPI1 vs PLED vs PA5; player LED
-  bit mapping.
+- **Resolved 2026-12-22 (notes/17):** the SPI1 chain is the 4-pixel Xbox-button
+  ring (0 TL, 1 TR, 2 BL, 3 BR), white on the "G" byte and amber on the "R" byte
+  (not RGB). PLED/PA5 drives nothing visible.
 
 ### 4.8 Config storage: VM/syscfg, SDFILE/BTIF/cfg_tool
 
