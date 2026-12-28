@@ -1693,7 +1693,7 @@ where useful; `r13 = 0xf980`. This section refines/extends §4.12 and is
 authoritative where they differ (trigger `desc[7]` is remap enable, not a
 table index; the table is `0x1e1a028`). Profile layout/defaults and button
 slots are independently cross-checked against OpenSir's host GIP capture in
-`notes/10-opensir-cross-check.md`.
+`notes/26-opensir-cross-check.md`.
 
 **Default profile initializers** `0x1e0a93c..0x1e0ab8c` (called in dongle init
 `0x1e0caa6..0x1e0cab8`; `r6 = 0x136c0`, profile1 = `r6+0x3050 = 0x16710`):

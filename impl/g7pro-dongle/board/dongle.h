@@ -1,4 +1,4 @@
-/* dongle.h: custom firmware for the G7 Pro's USB receiver (notes/19).
+/* dongle.h: custom firmware for the G7 Pro's USB receiver (notes/25).
  * Derived from c2-open-firmware's boards/dongle (Apache-2.0). */
 #ifndef DONGLE_H
 #define DONGLE_H

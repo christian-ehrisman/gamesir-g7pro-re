@@ -1,5 +1,5 @@
 /* dg_bt.c: the G7 Pro receiver's Bluetooth: the public SDK's classic-BT HID
- * *device* library acting as the controller's host (notes/19). Derived from
+ * *device* library acting as the controller's host (notes/25). Derived from
  * c2-open-firmware's boards/dongle/dg_bt.c (Apache-2.0), where every odd-looking
  * choice below was found on hardware; the link protocol and SInput are gone:
  * our controller sends the same HID reports as to a PC, and they go to USB as

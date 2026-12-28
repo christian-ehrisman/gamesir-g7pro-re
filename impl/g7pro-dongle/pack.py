@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """pack.py APP.bin CFG_TOOL.bin LINK_ADDR OUT: the dongle's slot B image, the
-flash bytes [0x40000, 0x7D000) (notes/19).
+flash bytes [0x40000, 0x7D000) (notes/25).
 
 Slot B: directory header 0x40500, app area 0x40520 (ciphered with chip key
 0x4317), app.bin at area + 0xC0. Our own VM and BTIF areas sit at the top of

@@ -45,7 +45,7 @@ int g7_action_to_binding(uint8_t action, g7_binding_t *out);
  *
  * Verified from controller v2.55 disassembly (notes/07-stock-firmware-re-map.md
  * §4.12.2) and independently cross-checked against OpenSir's host-side GIP
- * settings capture (notes/10-opensir-cross-check.md).
+ * settings capture (notes/26-opensir-cross-check.md).
  * ------------------------------------------------------------------------- */
 
 #define G7_PROFILE_SIZE            0x1E0u

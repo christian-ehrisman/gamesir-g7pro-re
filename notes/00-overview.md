@@ -1,6 +1,61 @@
 # GameSir G7 Pro + 2.4 GHz dongle — overview
 
-Status: **firmware acquisition, first-pass analysis and PCB identification done (2026-12-19)**. Device not modified.
+## Current status (2026-12-28)
+
+Our own controller firmware (`impl/g7pro-fw/`) runs in slot B and is the daily driver; stock is
+restorable from the full backup. Working on the device, live-tested:
+
+- **Outputs:** Bluetooth Classic composite HID (gamepad + keyboard + mouse + media) to Mac and
+  Windows, the custom 2.4 GHz dongle (`impl/g7pro-dongle/`, XInput receiver for Windows, notes/25),
+  host select and reconnect (notes/21), rear-switch modes (notes/24).
+- **Inputs:** Hall triggers (13), sticks with drift re-zero (14), gyro engine (19), LED ring (17),
+  power/battery/sleep (22), rumble (23); every physical value is in the register (16).
+- **Configuration:** EEPROM config blob v1-v3 with remap, shift layers, turbo/latch, gyro and
+  **macros M1-M8** (notes/18), edited in the browser workbench (`scripts/g7.sh ui`, notes/12) or
+  from plain language with the `g7-config` skill (`scripts/g7.sh config`, incl. live `try`).
+- **Tooling:** `scripts/g7.sh dev-cycle` (Mac-only build → guarded flash → verify → test loop),
+  Pico USB_KEY recovery flasher (`tools/pico-br23-flasher/`, skill `pico-br23-flasher`).
+
+Open / paused: Moonlight streaming over Mac BT (paused by the user), the wired gamepad
+(`G7_WIRED_HID`, built but not live-verified), host battery reporting, the legacy
+`g7_engine.c` path (used only when no config is stored). Open hypotheses: `HYPOTHESES.csv`.
+
+## Notes index
+
+| note | topic |
+|---|---|
+| 00 | this overview |
+| 01 | firmware acquisition and unpacking |
+| 02 | stock controller firmware v2.55 |
+| 03 | stock dongle firmware v1.57 |
+| 04 | path to custom firmware (original plan) |
+| 05 | UBOOT update path and full stock backup |
+| 06 | macOS build chain and environment |
+| 07 | stock firmware RE map |
+| 08 | SDK target bring-up |
+| 09 | course corrections |
+| 10 | JieLi SDK, UBOOT/LoaderV2 and Pico-PIO-USB reference (read before searching `third_party/`) |
+| 11 | stage-2 Classic BT composite HID plan |
+| 12 | workbench UI/UX and transport spec |
+| 13 | Hall triggers |
+| 14 | analog sticks |
+| 15 | 2.4 GHz dongle backlog (superseded by 25) |
+| 16 | **physical-compensation register** |
+| 17 | LED ring |
+| 18 | config protocol, blob, remap engine, macros |
+| 19 | IMU, gyro engine, BT report pacing |
+| 20 | stock IMU processing and calibration |
+| 21 | controller side of the dongle: mode switch, host select |
+| 22 | power, sleep, battery |
+| 23 | rumble |
+| 24 | operating modes and the rear switch |
+| 25 | custom dongle firmware (**hard rules for the dongle**) |
+| 26 | OpenSir cross-check |
+
+## Background (2026-12-19)
+
+First-pass status at the time: firmware acquisition, first-pass analysis and PCB identification
+done. The sections below are kept as the original record.
 
 ## Target
 
@@ -109,7 +164,7 @@ yet.
   tying keyboard/mouse output to specific modes/poll rates. Full programmability
   means replacing the controller app (and optionally dongle app) on AC695X.
 
-## Recommended path
+## Recommended path (historical, 2026-12-19; step 2 is what was done)
 
 1. **Stock-config baseline** (zero risk): use GameSir's own HID modes /
    Nexus or g7ctl to confirm keyboard+mouse+gamepad work over Bluetooth and
@@ -126,13 +181,13 @@ See `04-custom-firmware-path.md` for tools, safety, and open items.
 ## Update (2026-12-19): UBOOT backup works without opening the controller
 
 The official button-combo firmware-upgrade mode (`Xbox + Menu` held while
-plugging USB-C) enumerates as `4c4a:2342` "BR23 UBOOT1.00" and exposes the
+powering on; the controller is battery-powered, so plugging USB-C alone does not reset it) enumerates as `4c4a:2342` "BR23 UBOOT1.00" and exposes the
 1 MiB SPI NOR flash over SCSI. Full stock flash backup saved at
 `binaries/g7pro-official/backups/controller-v255-full-flash.bin`
 (sha256 `e158b1b4...bc16`), and the controller was reset back to normal
 firmware. See `05-hardware-update-path-and-backup.md`.
 
-## Open questions / user help needed
+## Open questions (historical, 2026-12-19; all answered since)
 
 - Controller firmware is now confirmed live: wired PID `100A` `REV_0255` = 2.55; dongle 1.57.
 - For firmware dumping/flashing tests: connect controller by USB-C cable

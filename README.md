@@ -2,13 +2,24 @@
 
 ## Current target: GameSir G7 Pro + 2.4 GHz dongle
 
-Controller/dongle firmware acquisition, unpacking, and custom-firmware
-feasibility notes live in [`notes/00-overview.md`](notes/00-overview.md).
-Mac-native build/test environment and flashing VM notes: `notes/06-macos-toolchain-and-env.md`; firmware skeleton in `impl/g7pro-fw/`; `scripts/setup-env.sh` + `scripts/env.sh` set up the toolchain/SDK.
+Custom firmware for the GameSir G7 Pro (JieLi AC695X / BR23) and its 2.4 GHz dongle: keyboard,
+mouse and gamepad output over Bluetooth or the dongle, configured on the device (remap, shift
+layers, turbo, gyro, macros). Current status and an index of all notes:
+[`notes/00-overview.md`](notes/00-overview.md). Agent workflow and safety rules: `AGENTS.md`.
+
+| part | where |
+|---|---|
+| controller firmware | `impl/g7pro-fw/` (`scripts/g7.sh test`, `build`, `dev-cycle`) |
+| dongle firmware | `impl/g7pro-dongle/` (rules in `notes/25-custom-dongle.md`) |
+| browser workbench | `tools/g7-workbench/` (`scripts/g7.sh ui`) |
+| plain-language config tool | `tools/g7-config/` (`scripts/g7.sh config`, skill `g7-config`) |
+| Pico recovery flasher | `tools/pico-br23-flasher/` (`scripts/pico-flash.sh`) |
+| environment | `scripts/setup-env.sh`, `source scripts/env.sh` (notes/06) |
+
 Firmware images are not committed (proprietary vendor binaries); the scripts
 that carve and decode them from a user-supplied GameSir Nexus install are in
 `probes/` (`carve_nexus.py`, `ufw.py`, `jl_flash.py`, `hid_desc_scan.py`).
-See `HYPOTHESES.csv` for the current evidence ledger.
+See `HYPOTHESES.csv` for the evidence ledger.
 
 ---
 
@@ -42,6 +53,8 @@ ghidra_projects/   persistent Ghidra projects
 
 Skills (installed in `~/.agents/skills`, `~/.claude/skills` and `~/.config/opencode/skills`):
 `ghidra-decompile`, `kuna-decompiler`, `hypothesis-debugging`, `grill-me`, `grilling`.
+Project skills live in `.claude/skills/` (`g7pro-build-chain`, `pico-br23-flasher`, `g7-config`);
+`.opencode/skills/` links to them.
 
 ## Daily use
 

@@ -1,4 +1,4 @@
-# 19 — Custom dongle firmware (started 2026-12-22)
+# 25 — Custom dongle firmware (started 2026-12-22)
 
 User decision: our own firmware on the stock G7 Pro dongle. Stock compatibility and audio are out
 of scope. Supersedes the "backlog" status of path 2 in notes/15.

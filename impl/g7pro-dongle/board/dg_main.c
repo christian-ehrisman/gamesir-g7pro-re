@@ -1,4 +1,4 @@
-/* dg_main.c: the G7 Pro receiver's application (notes/19): start-up, the LED,
+/* dg_main.c: the G7 Pro receiver's application (notes/25): start-up, the LED,
  * the crash-loop guard's "stable" mark, the us clock, log commands.
  * Derived from c2-open-firmware's boards/dongle/dg_main.c (Apache-2.0). */
 #include "system/app_core.h"
@@ -89,7 +89,7 @@ int gp_log_board_command(const char *cmd)
 
 /* No button, so a dependable way back: if no host has ever set the USB device
  * up within DG_NO_HOST_S of the start, restart. A Pico sending USB_KEY is not
- * a host, and it catches a restarting chip (8 of 8, notes/19), while a cold
+ * a host, and it catches a restarting chip (8 of 8, notes/25), while a cold
  * plug-in is hit or miss. A computer sets the device up in well under a
  * second; once one has, this never fires again until the next power-up. */
 #define DG_NO_HOST_S        30

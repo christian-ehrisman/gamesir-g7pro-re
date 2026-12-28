@@ -35,7 +35,7 @@
 #define G7P_BR23_LOADER_CRC32 0x46f061e8u /* zlib CRC32 of br23loader.bin */
 #define G7P_BR23_FLASH_ID 0x00cd7114u
 #define G7P_BR23_CHIP_KEY 0x4317u
-/* The G7 Pro USB receiver ("dongle", notes/19): 512 KB flash, same chip key.
+/* The G7 Pro USB receiver ("dongle", notes/25): 512 KB flash, same chip key.
  * Only the sectors of its slot B, [0x40000, 0x7D000), may be written; its VM
  * (0x7DF00) and BTIF (0x7EF00) are above, its boot chain and slot A below. */
 #define G7P_DONGLE_FLASH_ID 0x00856013u

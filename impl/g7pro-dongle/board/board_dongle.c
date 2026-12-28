@@ -1,5 +1,5 @@
 /* board_dongle.c: the GameSir G7 Pro's USB receiver (AC695X, 512 KB flash) as
- * an SDK board (notes/19). Derived from c2-open-firmware's
+ * an SDK board (notes/25). Derived from c2-open-firmware's
  * boards/dongle/board_dongle.c (Apache-2.0).
  *
  * Differences from the C2 receiver: there is NO button, so nothing is read at

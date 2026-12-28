@@ -122,7 +122,7 @@ implement SBC/UAC/AEC/jack-detect/volume in custom firmware now.
   audio strings.
 - `notes/07-stock-firmware-re-map.md` §4.11 — 2.4G strings / carrier state
   machine; open question on controller 24G path.
-- `notes/10-opensir-cross-check.md` — report-rate field `+0x30`.
+- `notes/26-opensir-cross-check.md` — report-rate field `+0x30`.
 - `notes/11-stage2-bt-target-plan.md` — BT target plan / current BT stack.
 - `third_party/fw-AC63_BT_SDK/apps/spp_and_le/examples/{nonconn_24g,conn_24g}`;
   `include_lib/btctrler/btcontroller_modules.h`

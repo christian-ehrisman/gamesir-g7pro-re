@@ -1,6 +1,6 @@
 # Controller side of the dongle: mode switch and host selection
 
-Companion to `notes/19-custom-dongle.md` (dongle firmware, other session).
+Companion to `notes/25-custom-dongle.md` (dongle firmware, other session).
 Started 2026-12-23.
 
 ## Mode switch (measured)

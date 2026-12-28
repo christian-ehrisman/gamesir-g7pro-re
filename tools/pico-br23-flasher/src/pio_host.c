@@ -360,7 +360,7 @@ static void log_string(uint8_t daddr, const char *what, uint8_t idx) {
     dlog("  %s: \"%s\"", what, a);
 }
 
-/* The dongle's custom firmware (impl/g7pro-dongle, notes/19): its vendor HID
+/* The dongle's custom firmware (impl/g7pro-dongle, notes/25): its vendor HID
  * output report `0F 17 55 88` restarts it into the ROM bootloader. The write
  * goes to this exact VID/PID only. */
 #define DONGLE_FW_VID 0x3537

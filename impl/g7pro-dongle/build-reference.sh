@@ -6,7 +6,7 @@
 #   impl/g7pro-dongle/build-reference.sh <empty-work-dir>
 #
 # DO NOT FLASH the result to a G7 Pro dongle: its flash layout is the C2's
-# (app at 0x11000); the G7 Pro's differs (notes/19).
+# (app at 0x11000); the G7 Pro's differs (notes/25).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 W=${1:?usage: build-reference.sh <empty-work-dir>}

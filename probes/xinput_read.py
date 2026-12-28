@@ -8,7 +8,7 @@
   uv run probes/xinput_read.py watch [SECS]    # print state changes (buttons by name, axes)
   uv run probes/xinput_read.py rumble BIG SMALL [SECS]   # 0..255 each, then stop
 
-Needs Homebrew libusb. The receiver must be the XInput build (3537:01AE, notes/19).
+Needs Homebrew libusb. The receiver must be the XInput build (3537:01AE, notes/25).
 """
 import struct, sys, time
 import usb.core, usb.util

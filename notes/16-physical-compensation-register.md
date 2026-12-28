@@ -156,7 +156,7 @@ Columns: **value** · **where** · **why / basis** · **revisit if…**
 | logical → slot map L→0 R→2 LT→3 RT→1 (100/140 Hz = grips, 18 kHz = triggers) | `g_map` in g7_rumble_target.c | live `rumble id` 2026-12-25: slot 0 bottom left, 1 top right, 2 bottom right, 3 top left | a different G7 board revision, or a host test shows sides swapped |
 | CDC test cap 3 s; `rumble id` 400 ms on / 400 ms off, 2 s between slots, 70 % | g7_rumble_target.c | human factor: countable buzzes | buzz counts are hard to tell apart |
 
-### Dongle firmware (`impl/g7pro-dongle/board`, notes/19-custom-dongle.md)
+### Dongle firmware (`impl/g7pro-dongle/board`, notes/25-custom-dongle.md)
 
 | value | where | why / basis | revisit if… |
 |---|---|---|---|

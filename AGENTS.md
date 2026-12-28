@@ -21,7 +21,7 @@ Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose ans
 
 ## G7 Pro build chain (project-specific)
 
-- Read/use skill `g7pro-build-chain` (`.opencode/skills/g7pro-build-chain/SKILL.md`)
+- Read/use skill `g7pro-build-chain` (`.claude/skills/g7pro-build-chain/SKILL.md`)
   for all firmware build/test/disassembly/flashing work, and read
   `notes/10-sdk-and-uboot-reference.md` before searching `third_party/fw-AC63_BT_SDK/`
   or `third_party/jl-uboot-tool/`.
@@ -100,7 +100,7 @@ Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose ans
 
 ## Pico BR23 standalone recovery & flasher
 
-- Read/use skill `pico-br23-flasher` (`.opencode/skills/pico-br23-flasher/SKILL.md`)
+- Read/use skill `pico-br23-flasher` (`.claude/skills/pico-br23-flasher/SKILL.md`)
   whenever building, updating, testing, or running the Raspberry Pi Pico
   `USB_KEY` (`0x16EF`) + `Pico-PIO-USB` BR23 updater (`tools/pico-br23-flasher/`).
 - Stable entrypoint: **`scripts/pico-flash.sh`** — `status`, `test`, `build`,
@@ -111,6 +111,22 @@ Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose ans
   `br23loader.bin` sha256 `7384429e33ee1f340fbffe46aa928a0099c163e1374a40f6f9f27468a6f16ddf`.
 - Always run non-destructive `scripts/pico-flash.sh info` first when validating
   link/loader changes before triggering `scripts/pico-flash.sh flash`.
+
+## Custom dongle firmware (hard rules)
+
+Source `impl/g7pro-dongle/`, details `notes/25-custom-dongle.md`. Dongle = flash ID `856013`
+(512 KB); controller = `CD7114`. Backup `binaries/g7pro-official/backups/dongle-v157-full-flash-20261223.bin`
+holds this unit's VM/BTIF data: keep it private.
+
+- Before any Pico work with the dongle: `scripts/pico-flash.sh clear` with nothing on the Pico's
+  USB-A port, and confirm `state=EMPTY` (a pending store would auto-flash the controller image).
+- Never `pico-flash.sh stage`/`flash` the dongle, never `impl/flash-vm/flash.sh write` on it.
+- Never put the dongle in its bootloader on the Mac (CDC `boot`, report `0F 17 55 88`, `crash`
+  three times): `dev-cycle` accepts any UBOOT device and could write the controller image to it.
+- Write only slot B `[0x40000, 0x7D000)`; the dongle VM/BTIF sectors `0x7D000–0x7EFFF` and the boot
+  chain are off limits.
+- Reflash: `orb start; DG_NO_SEARCH=1 ./build.sh; orb stop`, then dongle into the Pico and
+  `./dg.py write build/dongle-slot.bin` (keeps pairing; `dg.py restore` = stock slot B).
 
 ## Tooling
 
