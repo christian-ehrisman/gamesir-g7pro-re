@@ -142,3 +142,8 @@ OK) on every dev-cycle.
   O_NONBLOCK on it (shared file status) and the read poll blocks: use `stty -f <path>`.
 - Live 2026-12-29 (node, same code as the page): status OK; 428 KB into slot A, 3.5 KiB/s,
   128 s, `ota end` verified, not committed.
+- Live 2026-12-29 in Chrome (user click-through, "Use the latest build"): 105 sectors with no
+  resends or errors, sent + verified in 125 s (`ota end` 6.7 s); View+Menu held ~5 s after the
+  callout → `commit ok slot=11000 version=1`; the page reopened the port by itself ~3.5 s after
+  the restart and showed "Done. The controller now runs copy A, version 1." (slot B header
+  zeroed). The next dev-cycle puts B back as usual.
