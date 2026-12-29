@@ -131,9 +131,18 @@ function tapTokens(actions) {
   const s3c = T.simulateCell(b3c.st, b3c.bytes, 0, 1, 'L4');
   check(s3c.length && s3c.every(x => x.text.startsWith('OK')) && /hold R4, then tap L4 -> mouse LEFT CLICK/.test(s3c[0].text),
         `shift button bound in another layer: simulated on the engine (${s3c.map(x => x.text)})`);
+  /* bound (tap) in its own layer: held with the button, simulated as "hold L4" */
   const b3d = build([{ op: 'shift', profile: 1, set: 2, trigger: 'L4', mode: 'HOLD' },
-                     { op: 'bind', profile: 1, layer: 'Shift 2', input: 'L4', slot: 'tap', action: 'KBD: Q' }]);
-  check(T.review(b3d.st, b3d.res).errors.some(e => /is_shift_key/.test(e)), 'shift button bound in its own layer: error');
+                     { op: 'bind', profile: 1, layer: 'Shift 2', input: 'L4', slot: 'tap', action: 'KBD: L-CTRL+L-ALT' }]);
+  const r3d = T.review(b3d.st, b3d.res);
+  check(r3d.errors.length === 0 && r3d.warnings.some(w => /holding L4 now sends .* for as long as it is held/.test(w)),
+        `own-layer binding allowed and explained (${r3d.errors} | ${r3d.warnings})`);
+  const s3d = T.simulateCell(b3d.st, b3d.bytes, 0, 2, 'L4');
+  check(s3d.length === 1 && s3d[0].ok && /hold L4 \(300 ms\) -> .*L-CTRL.*L-ALT.*Shift 2/.test(s3d[0].text),
+        `own-layer binding simulated (${s3d.map(x => x.text)})`);
+  const b3e = build([{ op: 'shift', profile: 1, set: 2, trigger: 'L4', mode: 'HOLD' },
+                     { op: 'bind', profile: 1, layer: 'Shift 2', input: 'L4', slot: 'hold', action: 'KBD: Q' }]);
+  check(T.review(b3e.st, b3e.res).errors.some(e => /only has a tap binding/.test(e)), 'own-layer non-tap slot: error');
 
   /* making a button with other bindings a shift button: they are named as ignored */
   const b3b = build([{ op: 'bind', profile: 1, layer: 'Base', input: 'M', slot: 'hold', action: 'KBD: Q' },

@@ -346,6 +346,17 @@ function simulateCell(st, bytes, pi, li, id) {
   const r = reach(p, li);
   if (!r) return [{ ok: true, text: `SKIP profile ${pi + 1}: ${id} in ${LAYERS[li]} not simulated, nothing turns ${LAYERS[li]} on (see warnings)` }];
   const i = BTN[id];
+  if (p.shifts.some(s => s.trigger === id && s.id === li)) {   /* a shift button's own binding: held with it */
+    if (c.tap === 'NONE') return res;
+    const last = steps => sim([`blob ${hex(bytes)}`, `profile ${pi}`, 'run 20', ...steps, 'report'])
+      .filter(l => l.startsWith('out')).pop().split(' ').slice(1);
+    const base = new Set(last(['run 300'])), got = last([`press ${i}`, 'run 300']);
+    const seen = got.filter(t => !base.has(t)), want = [...expectTokens(G7Cfg.parseAction(c.tap)), `layer:${li}`];
+    const ok = want.every(t => seen.includes(t));
+    res.push({ ok, text: `${ok ? 'OK  ' : 'FAIL'} profile ${pi + 1}: hold ${id} (300 ms) -> ${seen.map(tokenWords).join(' + ') || 'nothing'}` +
+                         (ok ? '' : `  (expected ${want.map(tokenWords).join(' + ')})`) });
+    return res;
+  }
   for (const slot of SLOTS) {
     if (c[slot] === 'NONE') continue;
     const kc = G7Cfg.parseAction(c[slot]);
@@ -716,10 +727,18 @@ function review(st, res) {
     const p = st.profiles[pi], c = p.layers[li][id], where = `Profile ${pi + 1} · ${LAYERS[li]} · ${id}`;
     const trigOf = p.shifts.find(s => s.trigger === id);
     const onlyTag = li === 0 && trigOf && SLOTS.every(a => (a === 'tap' ? /^SHIFT:/.test(c.tap) : c[a] === 'NONE'));
-    if (trigOf && cellUsed(c) && !onlyTag && (li === 0 || li === trigOf.id)) {
-      errors.push(`${where}: ${id} is the button for Shift ${trigOf.id}, and the firmware ignores its bindings in ` +
-                  `Base and in Shift ${trigOf.id} (g7_remap.c is_shift_key). Bind it in another Shift layer, give ` +
-                  `Shift ${trigOf.id} another button first (op "shift"), or bind a different input.`);
+    if (trigOf && cellUsed(c) && !onlyTag && li === 0) {
+      errors.push(`${where}: ${id} is the button for Shift ${trigOf.id}, and the firmware ignores its Base bindings ` +
+                  `(g7_remap.c is_shift_key). To have it send something while it holds Shift ${trigOf.id}, bind it in ` +
+                  `Shift ${trigOf.id} (tap); or give Shift ${trigOf.id} another button first (op "shift").`);
+    } else if (trigOf && cellUsed(c) && li === trigOf.id) {
+      if (SLOTS.some(a => a !== 'tap' && c[a] !== 'NONE')) {
+        errors.push(`${where}: in its own layer a shift button only has a tap binding, held for as long as the button ` +
+                    `is held. Use slot "tap".`);
+      } else {
+        warnings.push(`${where}: holding ${id} now sends ${say(c.tap)} for as long as it is held, and turns ` +
+                      `Shift ${trigOf.id} on as before.`);
+      }
     } else if (trigOf && cellUsed(c) && li > 0) {
       warnings.push(`${where}: ${id} is also the Shift ${trigOf.id} button. Pressed while ${LAYERS[li]} is already on, ` +
                     `it does this binding instead; pressed first, it turns Shift ${trigOf.id} on as before.`);
@@ -1071,9 +1090,10 @@ LAYERS: "Base", "Shift 1" .. "Shift 4".
   If several are on, the highest number wins.  The layer is fixed when an input is pressed.
   In a Shift layer, an input with NO binding there uses its Base bindings; an input with ANY
   binding there uses ONLY that layer's bindings (its other Base slots do not happen).
-  A shift button does nothing else, except in another Shift layer: pressed while that layer is
-  already on, a shift button bound there does that binding (e.g. hold R4 = Shift 1, then L4 = left
-  click, while L4 alone still turns Shift 2 on). Its Base and own-layer bindings are ignored.
+  A shift button does nothing else, except: bound (tap) in its OWN Shift layer, it sends that while
+  held (L4 = Shift 2 holding Ctrl+Alt); bound in ANOTHER Shift layer, pressed while that layer is
+  already on, it does that binding instead (hold R4 = Shift 1, then L4 = left click). Its Base
+  bindings are ignored.
 
 INPUTS (id: name):
 ${INPUTS.map(id => `  ${id}: ${LABEL[id]}`).join('\n')}
@@ -1192,7 +1212,7 @@ function makePlan(cur, next, res, opts, title) {
     for (const key of res.touched || []) {
       const [pi, li, id] = key.split('|').map((v, n) => (n < 2 ? Number(v) : v));
       if (!cellUsed(next.profiles[pi].layers[li][id])) continue;
-      if (next.profiles[pi].shifts.some(s => s.trigger === id && (li === 0 || li === s.id))) continue;
+      if (li === 0 && next.profiles[pi].shifts.some(s => s.trigger === id)) continue;
       sims.push(...simulateCell(next, enc.bytes, pi, li, id));
     }
     if (sims.length) out.push('Simulated on the firmware\'s button engine (src/core/g7_remap.c):', ...sims.map(s => '  ' + s.text));

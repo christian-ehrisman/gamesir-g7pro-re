@@ -355,6 +355,29 @@ static void test_shift_dual_role(void)
     step(BTN(L4), 10); step(BTN(L4) | BTN(R4), 10);
     CHECK(R.layer == 2 && OUT.mouse_buttons == 0);
     step(0, 10);
+
+    /* bound in its own layer: L4 holds Ctrl+Alt while it holds SHIFT2; A adds F1 */
+    b_begin(1, 0); b_profile(trig, mode, 1);
+    b_entry(1, G7_BTN_L4, 0, G7_RK_MSE, G7_MSE_LEFT);
+    b_entry(2, G7_BTN_L4, 0, G7_RK_KBD, 0x01E2);             /* SHIFT2: L4 -> L-CTRL + L-ALT */
+    b_entry(2, G7_BTN_A, 0, G7_RK_KBD, 0x053A);               /* SHIFT2: A -> CTRL+ALT+F1 */
+    b_end();
+    load(0);
+    step(BTN(L4), 10);
+    CHECK(R.layer == 2 && OUT.kbd_modifiers == 0x05 && OUT.kbd_key_count == 0);
+    step(BTN(L4), 300);
+    CHECK(R.layer == 2 && OUT.kbd_modifiers == 0x05);
+    step(BTN(L4) | BTN(A), 10);
+    CHECK(OUT.kbd_modifiers == 0x05 && has_key(0x3A) && OUT.gamepad_buttons == 0);
+    step(BTN(L4), 10);
+    CHECK(OUT.kbd_modifiers == 0x05 && OUT.kbd_key_count == 0);
+    step(0, 10);
+    CHECK(R.layer == 0 && OUT.kbd_modifiers == 0);
+    /* R4 held, then L4: still left click, no Ctrl+Alt */
+    step(BTN(R4), 10); step(BTN(R4) | BTN(L4), 10);
+    CHECK(R.layer == 1 && OUT.mouse_buttons == 0x01 && OUT.kbd_modifiers == 0);
+    step(0, 10); step(0, 10);
+    CHECK(OUT.mouse_buttons == 0 && R.as_key == 0);
 }
 
 static void test_shift_layers(void)

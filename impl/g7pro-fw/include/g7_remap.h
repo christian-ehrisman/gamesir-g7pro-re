@@ -11,7 +11,8 @@
  * per-cell turbo / latch, any input as a HOLD or TOGGLE shift key. A shift key's own
  * bindings are ignored, except in another layer: pressed while that layer is on, and
  * bound there, the press is that binding (e.g. hold R4 = SHIFT1, then L4 = SHIFT2 key
- * bound to left click in SHIFT1 clicks; L4 alone still turns SHIFT2 on).
+ * bound to left click in SHIFT1 clicks; L4 alone still turns SHIFT2 on). Bound in its
+ * own layer, it does that binding while it is held (L4 holds Ctrl+Alt and SHIFT2).
  *
  * ---- Config blob v1 (little endian), stored in EEPROM (g7_eemap.h) -------
  *   0  'G' 'C'

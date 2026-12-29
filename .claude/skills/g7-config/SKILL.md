@@ -166,9 +166,13 @@ The tool warns about each of these when it applies:
 
 - **Layer fallback.** In a Shift layer, an input with no binding there uses its Base bindings. An
   input with any binding there uses only that layer's bindings.
-- **Shift buttons.** A shift button does nothing else, except in another Shift layer: pressed while
-  that layer is on, it does its binding there (hold R4 = Shift 1, then L4 = left click; L4 alone
-  still turns Shift 2 on). Its Base and own-layer bindings are ignored (the plan errors).
+- **Shift buttons.** A shift button does nothing else, with two exceptions:
+  - bound (tap) in its **own** Shift layer, it sends that for as long as it is held, e.g. L4 =
+    Shift 2 holding Ctrl+Alt (`bind` Shift 2, L4, tap, `KBD: L-CTRL+L-ALT`), so an add-on sees
+    the modifiers before the next button;
+  - bound in **another** Shift layer, pressed while that layer is on, it does that binding
+    instead (hold R4 = Shift 1, then L4 = left click).
+  Its Base bindings are ignored (the plan errors).
 - **Highest layer wins.** If several Shift layers are on, the highest number wins.
 - **Tap timing.** With a hold or double-tap binding, a tap is sent on release, as a short press.
 - **Toggle on every press.** A toggle binding switches on or off with every press of that input.

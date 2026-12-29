@@ -382,3 +382,8 @@ idle: `g7_remap_t.as_key`). Example: profile 1, R4 = Shift 1, L4 = Shift 2, Shif
 left click: hold R4, then L4 = left click; L4 alone = the F-key layer. Its Base and own-layer
 bindings stay ignored (`g7-config` errors on them). Host test `test_shift_dual_role`.
 
+Own layer (same day): a shift button bound (tap) in its own layer sends that binding while it is
+held, with the layer (`own_layer()`, key layer forced to it). Use: L4 = Shift 2 holds Ctrl+Alt, so
+the WoW add-on Pocket Bar sees the modifiers as soon as L4 is down; A then adds F1. Base bindings
+on a shift button are still ignored.
+

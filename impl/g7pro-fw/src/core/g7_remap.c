@@ -301,6 +301,17 @@ static const g7_rcell_t *cell_at(const g7_remap_t *r, unsigned layer, unsigned i
     return c;
 }
 
+/* Layer (1-4) that input i turns on, or 0. */
+static unsigned own_layer(const g7_remap_t *r, unsigned i)
+{
+    for (unsigned k = 0; k < 4u; k++) {
+        if (r->prof.shift_trig[k] == i) {
+            return k + 1u;
+        }
+    }
+    return 0;
+}
+
 static int is_shift_key(const g7_remap_t *r, unsigned i)
 {
     for (unsigned k = 0; k < 4u; k++) {
@@ -595,12 +606,15 @@ void g7_remap_tick(g7_remap_t *r, uint32_t now, const g7_input_t *in, g7_output_
         int down = (p & G7_BIT(i)) != 0;
         int was = (pp & G7_BIT(i)) != 0;
 
-        if (is_shift_key(r, i) && !(r->as_key & G7_BIT(i))) {
+        /* A shift button bound in its own layer does that binding while it holds the layer
+         * (e.g. L4 = SHIFT2 holding Ctrl+Alt); otherwise it does nothing else. */
+        unsigned own = (r->as_key & G7_BIT(i)) ? 0u : own_layer(r, i);
+        if (own && r->prof.cell[own][i].set == 0u) {
             k->phase = PH_IDLE;
             k->prev_eff = 0;
             continue;
         }
-        if ((i == G7_BTN_LT || i == G7_BTN_RT) && !(r->as_key & G7_BIT(i)) &&
+        if ((i == G7_BTN_LT || i == G7_BTN_RT) && !is_shift_key(r, i) &&
             trigger_plain(cell_at(r, r->layer, i), i) &&
             (k->phase == PH_IDLE && k->toggled == 0u && k->latched == 0u &&
              !before(now, k->pulse_until))) {
@@ -615,7 +629,7 @@ void g7_remap_tick(g7_remap_t *r, uint32_t now, const g7_input_t *in, g7_output_
         if (down && !was) {
             const g7_rcell_t *c0;
             if (k->phase != PH_WAIT_DBL) {
-                k->layer = r->layer;
+                k->layer = own ? (uint8_t)own : r->layer;
             }
             c0 = cell_at(r, k->layer, i);
             if (c0->set & (1u << G7_ACT_TOGGLE)) {
