@@ -30,6 +30,11 @@
 #include "g7_log.h"
 #include "g7_hostsel.h"
 #include "g7_lkrec.h"
+#include "g7_lq.h"
+
+/* Link quality (CDC `lq`, notes/28); the scan side runs in app_main. */
+extern g7_lq_t g7_lq;
+extern s8 bredr_get_rssi_for_address(u8 *address);
 
 /* SDK/stack symbols without public headers. */
 extern void log_early_init(int buf_size);
@@ -285,6 +290,7 @@ static void g7_tx_done(void)
     }
     g7_tx.in_flight = 0;
     g7_tx_done_total++;
+    g7_lq_done(&g7_lq, (u32)jiffies_msec());
     u32 d = (u32)jiffies_msec() - g7_tx.t_send;
     g7_tx_lat_hist[g7_lat_bin(d)]++;
     if (d > g7_tx_lat_max) {
@@ -504,6 +510,9 @@ int g7_bt_send(uint8_t rid, const uint8_t *payload, uint16_t len)
     u32 errs_before = g7_hid_send_errs;
     vTaskSuspendAll();
     int r = edr_hid_data_send(rid, (u8 *)payload, len);
+    if (r == 0 && g7_hid_send_errs == errs_before) {
+        g7_lq_sent(&g7_lq, g7_tx.t_send);   /* before the stack can report it done */
+    }
     xTaskResumeAll();
     g7_mirror_hid_errs();
 
@@ -958,6 +967,78 @@ static void g7_bt_drain_q(void)
     }
 }
 
+static uint32_t g7_lq_mon_until, g7_lq_mon_t;
+static uint32_t g7_lq_mon_prev[5];   /* reports, slow, lost, downs, rssi_n */
+static int32_t g7_lq_mon_prev_sum;
+
+static uint32_t g7_lq_slow(void)      /* delays >= 50 ms */
+{
+    return g7_lq.delay_hist[4] + g7_lq.delay_hist[5] + g7_lq.delay_hist[6];
+}
+
+static void g7_lq_mon_mark(void)
+{
+    g7_lq_mon_prev[0] = g7_lq.reports;
+    g7_lq_mon_prev[1] = g7_lq_slow();
+    g7_lq_mon_prev[2] = g7_lq.lost_taps;
+    g7_lq_mon_prev[3] = g7_lq.link_downs;
+    g7_lq_mon_prev[4] = g7_lq.rssi_n;
+    g7_lq_mon_prev_sum = g7_lq.rssi_sum;
+    g7_lq.sec_delay_max = 0;
+    g7_lq.sec_rssi_min = 127;
+}
+
+/* Signal strength 10x a second, and the `lq mon` line once a second. */
+static void g7_lq_poll(uint32_t now_ms, u8 connected)
+{
+    static uint32_t rssi_t;
+    if (connected && (uint32_t)(now_ms - rssi_t) >= 100u) {
+        u8 a[6];
+        rssi_t = now_ms;
+        bt_comm_edr_get_remote_address(a);
+        g7_lq_rssi(&g7_lq, bredr_get_rssi_for_address(a));
+    }
+    if (!g7_lq_mon_until || (uint32_t)(now_ms - g7_lq_mon_t) < 1000u) {
+        return;
+    }
+    g7_lq_mon_t = now_ms;
+    uint32_t n = g7_lq.rssi_n - g7_lq_mon_prev[4];
+    int avg = n ? (int)((g7_lq.rssi_sum - g7_lq_mon_prev_sum) / (int32_t)n) : 0;
+    g7_log("lq %u: rep %u slow %u dmax %u lost %u rssi %d/%d up %u downs %u",
+           (unsigned)((now_ms - g7_lq.t0_ms) / 1000u),
+           (unsigned)(g7_lq.reports - g7_lq_mon_prev[0]),
+           (unsigned)(g7_lq_slow() - g7_lq_mon_prev[1]),
+           (unsigned)g7_lq.sec_delay_max,
+           (unsigned)(g7_lq.lost_taps - g7_lq_mon_prev[2]),
+           n ? (int)g7_lq.sec_rssi_min : 0, avg, (unsigned)connected,
+           (unsigned)(g7_lq.link_downs - g7_lq_mon_prev[3]));
+    g7_lq_mon_mark();
+    if ((int32_t)(now_ms - g7_lq_mon_until) >= 0) {
+        g7_lq_mon_until = 0;
+        g7_log("lq: monitor off");
+    }
+}
+
+static void g7_lq_print(uint32_t now_ms)
+{
+    g7_log("lq: %u s, reports %u, link downs %u (last reason %02x), presses while down %u, lost taps %u",
+           (unsigned)((now_ms - g7_lq.t0_ms) / 1000u), (unsigned)g7_lq.reports,
+           (unsigned)g7_lq.link_downs, (unsigned)g7_lq.last_down_reason,
+           (unsigned)g7_lq.down_presses, (unsigned)g7_lq.lost_taps);
+    g7_log("lq: delay ms <6:%u <12:%u <25:%u <50:%u <100:%u <250:%u >=250:%u max=%u n=%u",
+           (unsigned)g7_lq.delay_hist[0], (unsigned)g7_lq.delay_hist[1],
+           (unsigned)g7_lq.delay_hist[2], (unsigned)g7_lq.delay_hist[3],
+           (unsigned)g7_lq.delay_hist[4], (unsigned)g7_lq.delay_hist[5],
+           (unsigned)g7_lq.delay_hist[6], (unsigned)g7_lq.delay_max, (unsigned)g7_lq.delay_n);
+    g7_log("lq: rssi dBm >=-50:%u >=-60:%u >=-70:%u >=-80:%u >=-90:%u <-90:%u min=%d avg=%d max=%d n=%u",
+           (unsigned)g7_lq.rssi_hist[0], (unsigned)g7_lq.rssi_hist[1],
+           (unsigned)g7_lq.rssi_hist[2], (unsigned)g7_lq.rssi_hist[3],
+           (unsigned)g7_lq.rssi_hist[4], (unsigned)g7_lq.rssi_hist[5],
+           g7_lq.rssi_n ? (int)g7_lq.rssi_min : 0,
+           g7_lq.rssi_n ? (int)(g7_lq.rssi_sum / (int32_t)g7_lq.rssi_n) : 0,
+           g7_lq.rssi_n ? (int)g7_lq.rssi_max : 0, (unsigned)g7_lq.rssi_n);
+}
+
 void g7_bt_poll(uint32_t now_ms)
 {
     g7_bt_drain_q();
@@ -965,6 +1046,7 @@ void g7_bt_poll(uint32_t now_ms)
     g7_bt_conn = connected;
     g7_bt_tx_busy = edr_hid_is_busy() ? 1u : 0u;
     g7_mirror_hid_errs();
+    g7_lq_poll(now_ms, connected);
 
     {
         /* Persist new/deleted pairings to the EEPROM region (app_core). */
@@ -1192,6 +1274,7 @@ static void g7_bt_event_handler(struct sys_event *e)
             }
         } else if (bt->event == HCI_EVENT_DISCONNECTION_COMPLETE) {
             g7_bt_acl_up = 0;
+            g7_lq_link_down(&g7_lq, (u8)bt->value);
             g7_log("bt: link down reason=%02x after %u ms up", (unsigned)bt->value,
                    (unsigned)((uint32_t)jiffies_msec() - g7_link_up_ms));
             if (g7_reason_is_loss(bt->value)) {
@@ -1208,6 +1291,45 @@ SYS_EVENT_HANDLER(SYS_BT_EVENT, g7_bt_event_handler, 4);
 void g7_bt_console_cmd(const char *cmd)
 {
     if (!cmd) {
+        return;
+    }
+    if (strncmp(cmd, "lq", 2) == 0 && (cmd[2] == 0 || cmd[2] == ' ')) {
+        const char *p = cmd + 2;
+        uint32_t now = (uint32_t)jiffies_msec();
+        while (*p == ' ') {
+            p++;
+        }
+        if (strncmp(p, "reset", 5) == 0) {
+            g7_lq_reset(&g7_lq, now);
+            g7_lq_mon_mark();
+            g7_log("lq: counters reset");
+        } else if (strncmp(p, "mon", 3) == 0) {
+            p += 3;
+            while (*p == ' ') {
+                p++;
+            }
+            unsigned secs = 0;
+            while (*p >= '0' && *p <= '9') {
+                secs = secs * 10u + (unsigned)(*p++ - '0');
+            }
+            if (!secs) {
+                g7_lq_mon_until = 0;
+                g7_log("lq: monitor off");
+            } else {
+                if (secs > 3600u) {
+                    secs = 3600u;
+                }
+                g7_lq_mon_mark();
+                g7_lq_mon_t = now;
+                g7_lq_mon_until = now + secs * 1000u;
+                g7_log("lq: monitor on for %u s: rep = reports sent, slow = delays >= 50 ms, "
+                       "dmax = longest delay ms, lost = taps never seen, rssi = min/avg dBm", secs);
+            }
+        } else if (*p == 0) {
+            g7_lq_print(now);
+        } else {
+            g7_log("lq: usage: lq | lq reset | lq mon <seconds> (0 = off)");
+        }
         return;
     }
     if (strncmp(cmd, "btevlog", 7) == 0) {
@@ -1472,5 +1594,5 @@ void g7_bt_console_cmd(const char *cmd)
         }
         return;
     }
-    g7_log("bt: cmds: bt | btconn | hidtest <rid>");
+    g7_log("bt: cmds: bt | btconn | hidtest <rid> | lq [reset|mon <s>]");
 }

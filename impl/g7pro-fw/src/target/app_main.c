@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include "g7_board.h"
 #include "g7_boot.h"
+#include "g7_lq.h"
 #include "g7_bt.h"
 #include "g7_eeprom.h"
 #include "g7_engine.h"
@@ -681,6 +682,25 @@ static g7_input_t g_engine_in;
  * commit confirmation reads View+Menu from here (g7_ota_target.c). */
 uint32_t g7_app_buttons(void) { return g_engine_in.buttons; }
 static g7_output_t g_engine_out;
+g7_lq_t g7_lq;                     /* link quality (CDC `lq`, g7_bt.c, notes/28) */
+
+/* What the reports carry besides the buttons, as one number: a change in it
+ * is a change a report has to deliver.  noinline: inlined, it grew the
+ * app_core loop's frame and the compiler spilled with the 16-bit
+ * `[sp+128] = r9` form, which pi32emu cannot execute (emu-test trap). */
+__attribute__((noinline)) static uint32_t g7_lq_sig(const g7_output_t *o)
+{
+    uint32_t h = o->gamepad_buttons;
+    const int32_t v[] = { o->lx, o->ly, o->rx, o->ry, o->lt, o->rt, o->mouse_dx, o->mouse_dy,
+                          o->wheel, o->mouse_buttons, o->kbd_modifiers };
+    for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
+        h = h * 31u + (uint32_t)v[i];
+    }
+    for (unsigned i = 0; i < 10u; i++) {
+        h = h * 31u + o->kbd_keys[i];
+    }
+    return h;
+}
 /* Debounced key1 (raw bits + trigger virtual bits): M is not a logical ID. */
 static uint32_t g7_key1_accepted;
 static uint8_t g_rpt_buf[G7_RPT_COUNT][G7_RPT_BUF_MAX];
@@ -1106,6 +1126,12 @@ static void g7_app_core_task(void *arg)
                 g7_apply_test_override(now_ms, g7_bt_connected());
                 g7_bt_poll(now_ms);
                 up = g7_bt_connected();
+                static uint8_t lq_init;
+                if (!lq_init) {
+                    lq_init = 1;
+                    g7_lq_reset(&g7_lq, now_ms);
+                }
+                g7_lq_scan(&g7_lq, now_ms, g7_key1_logical, g7_lq_sig(&g_engine_out), up);
             }
             g7_mouse_accumulate(up);
             if (!up) {
@@ -1113,6 +1139,7 @@ static void g7_app_core_task(void *arg)
                     g_rpt_sent[i] = 0u;
                 }
             } else if ((wired_pad || !g7_bt_busy()) && !g7_power_off_pending()) {
+                int lq_clean = 1;      /* free link, nothing differed, nothing refused */
                 for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
                     if (!wired_pad && g7_bt_busy()) {
                         break;
@@ -1125,6 +1152,7 @@ static void g7_app_core_task(void *arg)
                     int rc = wired_pad ? g7_usb_hid_report(g_rpt_buf[i], len)
                                        : g7_bt_send(g_rpt_rid[i], &g_rpt_buf[i][1],
                                                     (uint16_t)(len - 1u));
+                    lq_clean = 0;
                     if (rc == 0) {
                         g7_buf_copy(g_rpt_last[i], g_rpt_buf[i], len);
                         g_rpt_sent[i] = 1u;
@@ -1132,6 +1160,9 @@ static void g7_app_core_task(void *arg)
                     } else {
                         break;
                     }
+                }
+                if (lq_clean && !wired_pad) {
+                    g7_lq_idle(&g7_lq);
                 }
             }
         }

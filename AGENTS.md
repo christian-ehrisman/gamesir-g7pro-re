@@ -232,6 +232,7 @@ python3 ~/ghidra_scripts/run_bridge.py --project <project> [--program <name>] \
 
 - `notes/` — Markdown notes (start with `notes/00-overview.md`).
 - `HYPOTHESES.csv` — hypothesis ledger (`hypothesis,test,conclusion,notes`), kept current.
+- `notes/TODO.md` — open items (add new ones there; remove them when done).
 - `probes/` — probe/helper scripts (`*.py` uv scripts, `*.rs`, C interposers).
 - `binaries/` — read-only copies of the artifacts under analysis (never edited in place).
 - `ghidra_projects/` — persistent Ghidra projects.

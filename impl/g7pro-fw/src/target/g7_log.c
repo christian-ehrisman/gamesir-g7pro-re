@@ -471,7 +471,7 @@ static void g7_log_command(char *cmd)
     if (g7_strcmp(c, "help") == 0) {
         g7_log("cmds: help boot reset pins keys eeprom eedump dump");
         g7_log("cmds: reprobe iicdiag pa1 <0|1> pa13 <0|1>");
-        g7_log("cmds: btstart [skipmask] | btauto [0|1] | btqos [slots] | bt | btconn | bthost [auto|host|dongle] | btevlog [0|1] | btrs [0|1|lib] | hidtest <rid>");
+        g7_log("cmds: btstart [skipmask] | btauto [0|1] | btqos [slots] | bt | btconn | bthost [auto|host|dongle] | btevlog [0|1] | btrs [0|1|lib] | hidtest <rid> | lq [reset|mon <s>]");
         g7_log("cmds: wdtest irq|block (watchdog self-test) | tstack <task> | eewguard | usbdiag | usbhid");
         g7_log("cmds: pwr [off|idle <min>|dly <0-15>] (battery, power-off)");
         g7_log("cmds: ota [status|begin <total> <crc32>|w <off> <len> <crc32>, d <base64>...|end|commit|abort|rd <addr> <len>] (two-slot update)");
@@ -632,6 +632,7 @@ static void g7_log_command(char *cmd)
                g7_strncmp(c, "bthost", 6) == 0 ||
                g7_strncmp(c, "btevlog", 7) == 0 ||
                g7_strncmp(c, "btrs", 4) == 0 ||
+               (g7_strncmp(c, "lq", 2) == 0 && (c[2] == ' ' || c[2] == '\0')) ||
                (g7_strncmp(c, "hidtest", 7) == 0 &&
                 (c[7] == ' ' || c[7] == '\t' || c[7] == '\0'))) {
         g7_bt_console_cmd(c);
