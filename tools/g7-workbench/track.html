@@ -462,6 +462,10 @@ function finish(why) {
 
   const body = JSON.stringify({ when: new Date().toISOString(), timeOrigin: performance.timeOrigin, why, raw,
     cpd: CPD, ppd: PPD, seq: SEQ, plan, startSet, ua: navigator.userAgent, results });
+  if (!/^(127\.0\.0\.1|localhost)$/.test(location.hostname)) {   // hosted copy: no local server
+    document.getElementById('saved').textContent = 'Results are kept only on screen here (saved to a file when run from scripts/g7.sh ui).';
+    return;
+  }
   fetch('/track-result', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })
     .then(r => r.text()).then(t => { document.getElementById('saved').textContent = 'Saved: ' + t; })
     .catch(e => { document.getElementById('saved').textContent = 'Not saved (' + e + ')'; });

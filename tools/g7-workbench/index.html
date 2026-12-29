@@ -1443,9 +1443,12 @@
   let logStickyUntil = 0;
   // Every console line, CDC line in (<) and out (>) also goes to the UI server, which
   // appends it to $TMPDIR/opencode/g7-wb-YYYYMMDD.log (the on-screen console shows one line).
+  // Only when served by that local server: the hosted copy (GitHub Pages) has none.
+  const WB_LOCAL = /^(127\.0\.0\.1|localhost)$/.test(location.hostname);
   const wbLogQueue = [];
   let wbLogTimer = null;
   function wbLog(dir, text) {
+    if (!WB_LOCAL) return;
     const d = new Date();
     wbLogQueue.push(`${d.toTimeString().slice(0, 8)}.${String(d.getMilliseconds()).padStart(3, '0')} ${dir} ${text}`);
     if (wbLogQueue.length > 5000) wbLogQueue.splice(0, wbLogQueue.length - 5000);
@@ -2239,7 +2242,7 @@
     if (f) fwSetImage(await f.arrayBuffer(), f.name);
   });
   // The local server (scripts/g7-ui.sh) offers the newest build as /g7pro-slot.bin.
-  fetch('g7pro-slot.bin', { method: 'HEAD', cache: 'no-store' }).then((r) => {
+  if (WB_LOCAL) fetch('g7pro-slot.bin', { method: 'HEAD', cache: 'no-store' }).then((r) => {
     if (!r.ok) return;
     const lm = r.headers.get('Last-Modified');
     if (lm) $fw('fw-use-build').title = `Built ${new Date(lm).toLocaleString()}`;

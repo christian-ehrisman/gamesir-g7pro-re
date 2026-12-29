@@ -1,0 +1,43 @@
+# Publishes the G7 Pro workbench (tools/g7-workbench/ only) to GitHub Pages.
+# Chrome/Edge open it at https://<owner>.github.io/<repo>/ and talk to the
+# controller over WebHID / Web Serial; nothing else in the repo is published.
+name: Workbench on GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "tools/g7-workbench/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the update code
+        run: node tools/g7-workbench/test-ota.js
+      - name: Site files
+        run: |
+          mkdir -p _site
+          cp tools/g7-workbench/index.html tools/g7-workbench/g7cfg.js \
+             tools/g7-workbench/g7ota.js tools/g7-workbench/track.html _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
