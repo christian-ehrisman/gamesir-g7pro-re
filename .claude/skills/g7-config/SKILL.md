@@ -59,6 +59,9 @@ Your job is only to turn the user's words into edits, run the tool, and show its
      could be Shift 2 or the second layer (Shift 1). Ask unless the user's wording settles it.
    - **Slot:** `tap` unless the user says hold, double tap or toggle.
    - **Side:** "Ctrl/Shift/Alt" mean the left key unless the user says right.
+   - **Keys the game can't see:** World of Warcraft (retail, Classic, Forever) ignores F13-F24,
+     and so do several other games. For WoW, suggest a modifier combo instead (e.g. `KBD: CTRL+ALT+F1`).
+     Checked 2026-12-28: F13 reached Windows (keycode 124) but WoW never bound it.
 4. Write the edits as a JSON array to a file in the scratchpad (format below), then run
    `scripts/g7.sh config plan <file>`.
 5. Read the result:
