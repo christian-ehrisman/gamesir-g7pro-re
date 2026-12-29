@@ -43,7 +43,7 @@ triggers/modes and 6-byte entries {layer, input, act|turbo<<4|latch<<5, kind, co
 | `cfg clear` | erases the 12-byte header → no stored config, legacy engine |
 | `cfg profile <p>` | switch active profile (RAM) |
 | `cfg read <off>` | 4 × `cfg: r off hex` (32 B), `cfg: r end len` |
-| `cfg press <in> <ms> [watch]` | `cfg: t start press …`, `cfg: o <t> b= m= k= mb= c= x= y= w= l=` per output change, `cfg: t end <t>` (output kept off the host; 2026-12-28, see Macros) |
+| `cfg press <in> <ms> [watch]` | `cfg: t start press …`, `cfg: o <t> b= m= k= mb= c= x= y= w= l=` per output or layer change, `cfg: t end <t>` (output kept off the host; 2026-12-28, see Macros) |
 | `cfg watch <ms>` | the same log for real presses (sent as usual) |
 
 All EEPROM writes run in app_core (`g7_cfg_tick`). Console commands only set request flags.
@@ -334,8 +334,10 @@ the 2026-12-26 backup.
 
 **Live test hooks (firmware, CDC, 2026-12-28).**
 - **`cfg press <input> <ms> [watch]`** ORs the input into the real buttons for `ms`. For `watch`
-  ms (default `ms+500`) it logs every change of the remap output:
+  ms (default `ms+500`) it logs every change of the remap output or of the active layer:
   `cfg: o <t> b= m= k=a,b,c,d mb= c=x,y x= y= w= l=`, then `cfg: t end`.
+  (Layer changes were added 2026-12-28: a shift button changes no output, so before that `try`
+  on a shift button reported DIFFERENT although the controller was right.)
   - Output is zeroed during the window, so nothing reaches the host.
   - Real presses in that window are dropped too.
 - **`cfg watch <ms>`** only logs, and real presses are sent as usual.

@@ -242,6 +242,7 @@ static volatile u16 g_t_ms, g_t_watch;
 static u32 g_t0, g_inj_end, g_watch_end, g_inj_bit;
 static u8 g_watch_on, g_quiet;
 static g7_output_t g_last;
+static u8 g_last_layer;               /* layer at the last watch_log line */
 
 static void test_start(u32 now)
 {
@@ -259,6 +260,7 @@ static void test_start(u32 now)
     g_inj_end = now + g_t_ms;
     static const g7_output_t zero;
     g_last = zero;
+    g_last_layer = 0;
     g7_log("cfg: t start %s in=%u ms=%u watch=%u prof=%u", g_quiet ? "press" : "watch",
            (unsigned)g_t_in, (unsigned)g_t_ms, (unsigned)g_t_watch, (unsigned)g_prof + 1u);
     g_t_req = 0;
@@ -282,7 +284,10 @@ static int out_same(const g7_output_t *a, const g7_output_t *b)
 
 static void watch_log(u32 now, const g7_output_t *o)
 {
-    if (!out_same(o, &g_last) || o->mouse_dx || o->mouse_dy || o->wheel) {
+    /* A shift button changes only the layer, not the output: log that too, or `try` never
+     * sees the layer turn on. */
+    if (!out_same(o, &g_last) || o->mouse_dx || o->mouse_dy || o->wheel ||
+        g_remap.layer != g_last_layer) {
         g7_log("cfg: o %u b=%x m=%x k=%x,%x,%x,%x mb=%x c=%x,%x x=%d y=%d w=%d l=%u",
                (unsigned)(now - g_t0), (unsigned)o->gamepad_buttons, (unsigned)o->kbd_modifiers,
                (unsigned)o->kbd_keys[0], (unsigned)o->kbd_keys[1], (unsigned)o->kbd_keys[2],
@@ -292,6 +297,7 @@ static void watch_log(u32 now, const g7_output_t *o)
                (int)o->mouse_dx, (int)o->mouse_dy, (int)o->wheel, (unsigned)g_remap.layer);
     }
     g_last = *o;
+    g_last_layer = g_remap.layer;
     if ((int32_t)(now - g_watch_end) >= 0) {
         g7_log("cfg: t end %u", (unsigned)(now - g_t0));
         g_watch_on = 0;
