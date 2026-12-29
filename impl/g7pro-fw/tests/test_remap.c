@@ -318,6 +318,45 @@ static void test_toggle_latch_turbo(void)
     CHECK(!(OUT.gamepad_buttons & BTN(RB)));
 }
 
+/* A shift button bound in another layer acts as that binding when pressed while that layer
+ * is on (hold R4 = SHIFT1, then L4 = SHIFT2 button bound to left click in SHIFT1). */
+static void test_shift_dual_role(void)
+{
+    uint8_t trig[4] = {G7_BTN_R4, G7_BTN_L4, 0xFF, 0xFF};
+    uint8_t mode[4] = {0, 0, 0, 0};
+    b_begin(1, 0); b_profile(trig, mode, 1);
+    b_entry(1, G7_BTN_L4, 0, G7_RK_MSE, G7_MSE_LEFT);        /* SHIFT1: L4 -> left click */
+    b_entry(2, G7_BTN_A, 0, G7_RK_KBD, 0x68);                 /* SHIFT2: A -> F13 */
+    b_end();
+    load(0);
+    /* L4 alone: still the SHIFT2 button */
+    step(BTN(L4), 10);
+    CHECK(R.layer == 2 && OUT.mouse_buttons == 0);
+    step(BTN(L4) | BTN(A), 10);
+    CHECK(has_key(0x68));
+    step(0, 10); step(0, 10);
+    CHECK(R.layer == 0 && OUT.kbd_key_count == 0);
+    /* R4 held, then L4: left click for as long as L4 is held, layer stays 1 */
+    step(BTN(R4), 10);
+    CHECK(R.layer == 1);
+    step(BTN(R4) | BTN(L4), 10);
+    CHECK(R.layer == 1 && OUT.mouse_buttons == 0x01);
+    step(BTN(R4) | BTN(L4), 50);
+    CHECK(R.layer == 1 && OUT.mouse_buttons == 0x01);
+    step(BTN(L4), 10);                                /* R4 let go first: L4 stays a click */
+    CHECK(R.layer == 0 && OUT.mouse_buttons == 0x01);
+    step(0, 10);
+    CHECK(OUT.mouse_buttons == 0 && R.as_key == 0);
+    /* and next time alone it is the SHIFT2 button again */
+    step(BTN(L4), 10);
+    CHECK(R.layer == 2 && OUT.mouse_buttons == 0);
+    step(0, 10);
+    /* L4 first, then R4: L4 is the SHIFT2 button (highest wins), R4 is not bound in SHIFT2 */
+    step(BTN(L4), 10); step(BTN(L4) | BTN(R4), 10);
+    CHECK(R.layer == 2 && OUT.mouse_buttons == 0);
+    step(0, 10);
+}
+
 static void test_shift_layers(void)
 {
     uint8_t trig[4] = {G7_BTN_L4, G7_BTN_R4, G7_BTN_M, G7_BTN_L5};
@@ -632,6 +671,7 @@ int main(void)
     test_tap_hold_dbl();
     test_toggle_latch_turbo();
     test_shift_layers();
+    test_shift_dual_role();
     test_v2_gyro();
     test_v3_macros();
     printf("test_remap: %d checks, %d failures\n", checks, fails);

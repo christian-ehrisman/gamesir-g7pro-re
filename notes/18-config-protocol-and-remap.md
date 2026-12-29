@@ -373,3 +373,12 @@ first macro build):
 - **Buttons → Macros chips** name M1-M8 from the store.
 - **Loading from the controller** brings the macros in. `encode(merge(decode(b))) == b` holds for
   v3.
+
+## Shift buttons with a second job (2026-12-28)
+
+A shift button bound in another Shift layer acts as that binding when it is pressed while that
+layer is already on (decided at the press, from last tick's layer; kept until it is released and
+idle: `g7_remap_t.as_key`). Example: profile 1, R4 = Shift 1, L4 = Shift 2, Shift 1 binds L4 to
+left click: hold R4, then L4 = left click; L4 alone = the F-key layer. Its Base and own-layer
+bindings stay ignored (`g7-config` errors on them). Host test `test_shift_dual_role`.
+

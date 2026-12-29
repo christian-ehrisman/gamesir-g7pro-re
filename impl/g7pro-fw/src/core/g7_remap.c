@@ -278,6 +278,7 @@ void g7_remap_init(g7_remap_t *r)
     r->shift_hold = 0;
     r->shift_tog = 0;
     r->bind_hold = 0;
+    r->as_key = 0;
     r->layer = 0;
     r->events = 0;
     r->greq = 0;
@@ -564,6 +565,15 @@ void g7_remap_tick(g7_remap_t *r, uint32_t now, const g7_input_t *in, g7_output_
         if (t >= G7_BTN_COUNT) {
             continue;
         }
+        /* Pressed while another layer is on (r->layer is still last tick's) that binds this
+         * button: the press is that binding, not this set's shift. */
+        if ((p & G7_BIT(t)) && !(pp & G7_BIT(t)) && r->layer != 0u && r->layer != k + 1u &&
+            r->prof.cell[r->layer][t].set != 0u) {
+            r->as_key |= G7_BIT(t);
+        }
+        if (r->as_key & G7_BIT(t)) {
+            continue;
+        }
         if (r->prof.shift_mode[k] == 0u) {
             r->shift_hold = (uint8_t)((p & G7_BIT(t)) ? (r->shift_hold | bit)
                                                       : (r->shift_hold & ~bit));
@@ -585,12 +595,12 @@ void g7_remap_tick(g7_remap_t *r, uint32_t now, const g7_input_t *in, g7_output_
         int down = (p & G7_BIT(i)) != 0;
         int was = (pp & G7_BIT(i)) != 0;
 
-        if (is_shift_key(r, i)) {
+        if (is_shift_key(r, i) && !(r->as_key & G7_BIT(i))) {
             k->phase = PH_IDLE;
             k->prev_eff = 0;
             continue;
         }
-        if ((i == G7_BTN_LT || i == G7_BTN_RT) &&
+        if ((i == G7_BTN_LT || i == G7_BTN_RT) && !(r->as_key & G7_BIT(i)) &&
             trigger_plain(cell_at(r, r->layer, i), i) &&
             (k->phase == PH_IDLE && k->toggled == 0u && k->latched == 0u &&
              !before(now, k->pulse_until))) {
@@ -669,6 +679,10 @@ void g7_remap_tick(g7_remap_t *r, uint32_t now, const g7_input_t *in, g7_output_
             if (eff & (1u << a)) {
                 apply(r, &c->b[a], (rising >> a) & 1u, &bind_hold, o);
             }
+        }
+        if (!down && k->phase == PH_IDLE && !before(now, k->pulse_until) && !k->toggled &&
+            !k->latched) {
+            r->as_key &= ~G7_BIT(i);                  /* done: a shift button again */
         }
     }
     macros_tick(r, now, o);

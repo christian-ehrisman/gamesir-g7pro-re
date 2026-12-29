@@ -701,10 +701,13 @@ function review(st, res) {
     const p = st.profiles[pi], c = p.layers[li][id], where = `Profile ${pi + 1} · ${LAYERS[li]} · ${id}`;
     const trigOf = p.shifts.find(s => s.trigger === id);
     const onlyTag = li === 0 && trigOf && SLOTS.every(a => (a === 'tap' ? /^SHIFT:/.test(c.tap) : c[a] === 'NONE'));
-    if (trigOf && cellUsed(c) && !onlyTag) {
-      errors.push(`${where}: ${id} is the button for Shift ${trigOf.id}, and the firmware ignores every other ` +
-                  `binding on a shift button (g7_remap.c is_shift_key). Give Shift ${trigOf.id} another button first ` +
-                  `(op "shift"), or bind a different input.`);
+    if (trigOf && cellUsed(c) && !onlyTag && (li === 0 || li === trigOf.id)) {
+      errors.push(`${where}: ${id} is the button for Shift ${trigOf.id}, and the firmware ignores its bindings in ` +
+                  `Base and in Shift ${trigOf.id} (g7_remap.c is_shift_key). Bind it in another Shift layer, give ` +
+                  `Shift ${trigOf.id} another button first (op "shift"), or bind a different input.`);
+    } else if (trigOf && cellUsed(c) && li > 0) {
+      warnings.push(`${where}: ${id} is also the Shift ${trigOf.id} button. Pressed while ${LAYERS[li]} is already on, ` +
+                    `it does this binding instead; pressed first, it turns Shift ${trigOf.id} on as before.`);
     }
     if (li > 0 && cellUsed(c)) {
       if (!reach(p, li)) warnings.push(`${where}: nothing turns ${LAYERS[li]} on in profile ${pi + 1}, so this binding is never used. Give it a button with op "shift".`);
@@ -1049,7 +1052,9 @@ LAYERS: "Base", "Shift 1" .. "Shift 4".
   If several are on, the highest number wins.  The layer is fixed when an input is pressed.
   In a Shift layer, an input with NO binding there uses its Base bindings; an input with ANY
   binding there uses ONLY that layer's bindings (its other Base slots do not happen).
-  A shift button does nothing else: every other binding on it is ignored by the firmware.
+  A shift button does nothing else, except in another Shift layer: pressed while that layer is
+  already on, a shift button bound there does that binding (e.g. hold R4 = Shift 1, then L4 = left
+  click, while L4 alone still turns Shift 2 on). Its Base and own-layer bindings are ignored.
 
 INPUTS (id: name):
 ${INPUTS.map(id => `  ${id}: ${LABEL[id]}`).join('\n')}
@@ -1168,7 +1173,7 @@ function makePlan(cur, next, res, opts, title) {
     for (const key of res.touched || []) {
       const [pi, li, id] = key.split('|').map((v, n) => (n < 2 ? Number(v) : v));
       if (!cellUsed(next.profiles[pi].layers[li][id])) continue;
-      if (next.profiles[pi].shifts.some(s => s.trigger === id)) continue;
+      if (next.profiles[pi].shifts.some(s => s.trigger === id && (li === 0 || li === s.id))) continue;
       sims.push(...simulateCell(next, enc.bytes, pi, li, id));
     }
     if (sims.length) out.push('Simulated on the firmware\'s button engine (src/core/g7_remap.c):', ...sims.map(s => '  ' + s.text));

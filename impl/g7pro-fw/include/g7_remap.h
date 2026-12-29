@@ -8,7 +8,10 @@
 
 /* Workbench remap model (notes/12 §7, notes/18): profiles x 5 swap sets (L0 base
  * + SHIFT 1..4) x 23 physical inputs x 4 activators (tap, hold, dbl, toggle),
- * per-cell turbo / latch, any input as a HOLD or TOGGLE shift key.
+ * per-cell turbo / latch, any input as a HOLD or TOGGLE shift key. A shift key's own
+ * bindings are ignored, except in another layer: pressed while that layer is on, and
+ * bound there, the press is that binding (e.g. hold R4 = SHIFT1, then L4 = SHIFT2 key
+ * bound to left click in SHIFT1 clicks; L4 alone still turns SHIFT2 on).
  *
  * ---- Config blob v1 (little endian), stored in EEPROM (g7_eemap.h) -------
  *   0  'G' 'C'
@@ -162,6 +165,8 @@ typedef struct {
     uint8_t shift_hold;      /* bits 0-3: hold-active shift sets (trigger keys) */
     uint8_t shift_tog;       /* bits 0-3: toggled shift sets */
     uint8_t bind_hold;       /* bits 0-3: shift sets held by SHIFT bindings (last tick) */
+    uint32_t as_key;         /* shift buttons pressed while another layer that binds them was on:
+                                they act as that binding until released (G7_BIT(input)) */
     uint8_t layer;           /* current layer 0..4 */
     uint8_t events;          /* G7_REMAP_EV_* raised this tick */
     uint8_t greq;            /* G7_GREQ_* from MSE 0x30..0x33 bindings this tick */

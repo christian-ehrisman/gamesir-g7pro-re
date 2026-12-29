@@ -113,6 +113,21 @@ function tapTokens(actions) {
                     { op: 'bind', profile: 1, layer: 'Base', input: 'R4', slot: 'hold', action: 'KBD: Q' }]);
   check(T.review(b3.st, b3.res).errors.some(e => /is_shift_key/.test(e)), 'binding a shift button: error');
 
+  /* ... but in another Shift layer it is allowed: pressed while that layer is on, it is that binding */
+  const b3c = build([{ op: 'shift', profile: 1, set: 1, trigger: 'R4', mode: 'HOLD' },
+                     { op: 'shift', profile: 1, set: 2, trigger: 'L4', mode: 'HOLD' },
+                     { op: 'bind', profile: 1, layer: 'Shift 1', input: 'L4', slot: 'tap', action: 'MSE: LEFT CLICK' }]);
+  const r3c = T.review(b3c.st, b3c.res);
+  check(r3c.errors.length === 0, `shift button bound in another layer: no error (${r3c.errors})`);
+  check(r3c.warnings.some(w => /also the Shift 2 button\. Pressed while Shift 1 is already on/.test(w)),
+        'shift button bound in another layer: explained');
+  const s3c = T.simulateCell(b3c.st, b3c.bytes, 0, 1, 'L4');
+  check(s3c.length && s3c.every(x => x.text.startsWith('OK')) && /hold R4, then tap L4 -> mouse LEFT CLICK/.test(s3c[0].text),
+        `shift button bound in another layer: simulated on the engine (${s3c.map(x => x.text)})`);
+  const b3d = build([{ op: 'shift', profile: 1, set: 2, trigger: 'L4', mode: 'HOLD' },
+                     { op: 'bind', profile: 1, layer: 'Shift 2', input: 'L4', slot: 'tap', action: 'KBD: Q' }]);
+  check(T.review(b3d.st, b3d.res).errors.some(e => /is_shift_key/.test(e)), 'shift button bound in its own layer: error');
+
   /* making a button with other bindings a shift button: they are named as ignored */
   const b3b = build([{ op: 'bind', profile: 1, layer: 'Base', input: 'M', slot: 'hold', action: 'KBD: Q' },
                      { op: 'shift', profile: 1, set: 2, trigger: 'M', mode: 'HOLD' }]);
