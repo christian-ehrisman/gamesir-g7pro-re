@@ -201,7 +201,13 @@ SECTIONS {
     driver_code_end = .;
     . = ALIGN(4);
 
-    *(.text) *(.text*) *(.LOG_TAG_CONST*) *(.rodata) *(.rodata.str*) *(.rodata*)
+    /* Every .rodata* except .rodata.cst*: those merged constant pools go to
+     * .data (SRAM) below.  LTO turns switches in SDK RAM code into tables
+     * there (spi_read_dma/spi_write_dma); read from XIP after sfc_suspend they
+     * stall the CPU until the watchdog fires (HYPOTHESES #36, notes/27).  The
+     * first matching rule wins, so .text must not match them. */
+    *(.text) *(.text*) *(.LOG_TAG_CONST*) *(.rodata) *(.rodata.str*)
+    *(.rodata.[!c]*) *(.rodata.c[!s]*) *(.rodata.cs[!t]*) *(.rodata[!.]*)
     . = ALIGN(4);
     __VERSION_BEGIN = .; KEEP(*(.sys.version)) __VERSION_END = .; *(.noop_version)
     . = ALIGN(4);

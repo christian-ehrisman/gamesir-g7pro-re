@@ -137,6 +137,15 @@ is wrapped to a no-op). Put Bluetooth/SDK experiments **only behind `btstart`**
 (or another explicit CDC command), never on the boot path. `wdtest irq|block`
 self-tests the watchdog (both reset with `rst_src=0x4` and come back to firmware).
 
+### Two-slot update from the running firmware (no UBOOT, notes/27)
+
+- `scripts/g7-ota.py status | send build/g7pro-slot.bin | commit | rd ADDR LEN` writes the
+  inactive slot over the CDC console (~2 min), verifies it, and installs only after the user
+  holds View+Menu 2 s (`commit` keeps the window open up to 5 min; announce it first).
+- dev-cycle works whichever slot is live: it writes B and zeroes A's header sector.
+- Code that runs in `.ram_code` must never reference XIP flash (`0x01E0xxxx`): with the SFC
+  suspended it stalls the CPU until the watchdog. `elf-safety-check` enforces this.
+
 ### Safety rules (do not skip)
 
 - Always confirm the backup exists and hashes to `e158b1b4…bc16` before any

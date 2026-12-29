@@ -677,6 +677,9 @@ static const g7_id_btn_t g7_id_btn_map[] = {
 
 static g7_engine_t g_engine;
 static g7_input_t g_engine_in;
+/* Physical buttons (G7_BIT(G7_BTN_*)) as of the last app_core tick: the OTA
+ * commit confirmation reads View+Menu from here (g7_ota_target.c). */
+uint32_t g7_app_buttons(void) { return g_engine_in.buttons; }
 static g7_output_t g_engine_out;
 /* Debounced key1 (raw bits + trigger virtual bits): M is not a logical ID. */
 static uint32_t g7_key1_accepted;

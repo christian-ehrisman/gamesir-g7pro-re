@@ -39,8 +39,13 @@ Prompt for grilling: *"Use skill /grill-me to ask me up to 5 questions whose ans
   (sha256 `e158b1b4f264257bd62555f9d53393661d88e289457e773868d870e3f640bc16`).
 - **Hard Pre-Flash Safety Gate (never skip before any live controller write):**
   1. Verify stock backup SHA-256 (`e158b1b4…bc16`); never cross-flash controller
-     and dongle firmware; only write slot B `[0x86000, 0xFC000)` — never touch
-     boot chain, VM (`0xFC000`), BTIF (`0xFE000`), or `key_mac` (`0xFF000`).
+     and dongle firmware; only write the app slots — slot B `[0x86000, 0xFC000)`
+     via UBOOT (`dev-cycle`/`flash.sh`, which then zeroes slot A's first sector
+     `[0x11000, 0x12000)` so B is the only bootable slot), slot A
+     `[0x11000, 0x86000)` only through the firmware's two-slot updater
+     (`ota`, `include/g7_ota.h`, notes/27; user decision 2026-12-29) — never
+     touch boot chain `[0, 0x11000)`, VM (`0xFC000`), BTIF (`0xFE000`), or
+     `key_mac` (`0xFF000`).
   2. Run `scripts/g7.sh preflight-flash` (passes ASan/UBSan host tests, both
      `pi32emu` normal + `Home+Options` ISP combo runs with `PORTA` `PA1=0`/
      `PA14=1` MMIO checks, target `g7pro.elf` split-stack/`.ram_code`/`.g7_noinit`

@@ -204,7 +204,9 @@ def slot_candidates(fw, base, tops, chipkey):
             sfc(plain, 0, len(plain), 0, chipkey)
             if crc16(plain) != d["dcrc"]:
                 continue
-            if crc16(fw[area:area + d["size"]]) != d["off"]:
+            # dirhead "off" = enc_crc | version << 16 (version bumped by the
+            # two-slot updater, include/g7_ota.h)
+            if crc16(fw[area:area + d["size"]]) != d["off"] & 0xFFFF:
                 continue
             head = parse_entry(plain, 0)
             if (not head["ok"] or head["name"] != "app_area_head"
@@ -212,6 +214,7 @@ def slot_candidates(fw, base, tops, chipkey):
                     or crc16(plain[32:head["size"]]) != head["dcrc"]):
                 continue
             out.append(dict(tops_index=i, top=t, name=t["name"], area=area,
+                            version=d["off"] >> 16,
                             dirhead_addr=area - 32, dirhead=d, plain=plain,
                             head=head))
     return out
@@ -222,10 +225,9 @@ def select_slot(fw, base, tops, chipkey, want=None):
     if not slots:
         raise ValueError("no valid app slot found")
     if want in (None, "auto"):
-        if len(slots) > 1:
-            # Prefer the live slot (stock has A erased; normally only one valid)
-            pass
-        return slots[0], slots
+        # UBOOT boots the valid slot with the highest header version (the
+        # two-slot updater zeroes the old header, so normally only one is valid)
+        return max(slots, key=lambda s: s["version"]), slots
     matches = [s for s in slots if s["name"] == want or s["name"].endswith(want)]
     if not matches:
         raise ValueError("requested slot %r not found (valid: %s)"
@@ -379,7 +381,7 @@ def pack(stock, custom_app, want_slot=None, expect_sha256=None):
     # Re-encrypt the complete SFC stream from the area start.
     encrypted = bytearray(plain)
     sfc(encrypted, 0, total, 0, key)
-    if crc16(encrypted) != slot["dirhead"]["off"] and custom_app == old_blob:
+    if crc16(encrypted) != slot["dirhead"]["off"] & 0xFFFF and custom_app == old_blob:
         raise AssertionError("re-encryption changed an unchanged stock slot")
 
     # Update the dirhead (ENC key 0xFFFF) over the whole stream.
@@ -443,7 +445,7 @@ def verify(fw, expected_app=None, want_slot=None):
     plain = slot["plain"]
     head = slot["head"]
     ok = ok and crc16(plain) == slot["dirhead"]["dcrc"]
-    ok = ok and crc16(fw[slot["area"]:slot["area"] + slot["dirhead"]["size"]]) == slot["dirhead"]["off"]
+    ok = ok and crc16(fw[slot["area"]:slot["area"] + slot["dirhead"]["size"]]) == slot["dirhead"]["off"] & 0xFFFF
     ok = ok and crc16(plain[32:head["size"]]) == head["dcrc"]
     for _, e in subs:
         ok = ok and e["ok"]

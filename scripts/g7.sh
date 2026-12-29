@@ -26,7 +26,7 @@ Usage: scripts/g7.sh <command> [args]
   vm-build              One-time Alpine flash VM build
   vm-run '<cmd>'        Run a command inside the on-demand flash VM
   vm-dump <out> [a] [n] Dump controller flash (UBOOT mode) to host file
-  vm-write <in> [addr]  Write slot-B image (guarded to [0x86000,0xFC000), UBOOT mode)
+  vm-write <in> [addr]  Write a slot image (guarded to [0x11000,0xFC000), UBOOT mode; 0x86000 also zeroes slot A)
   dev-cycle [--cmd C]... [--seconds N] [--no-flash]
                         Mac-only loop: preflight -> CDC boot -> guarded slot-B
                         write + full read-back verify -> firmware -> CDC cmds;

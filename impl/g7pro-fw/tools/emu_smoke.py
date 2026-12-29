@@ -114,6 +114,40 @@ def check_elf_invariants(syms: dict[str, int]) -> list[tuple[str, bool, str]]:
     ]
 
 
+# SRAM .ram_code functions allowed to name an XIP flash address: none of them
+# runs between the SDK's enter_spi_code()/exit_spi_code(), when flash is not
+# mapped and any XIP access stalls the CPU until the watchdog (notes/27).
+RAM_CODE_FLASH_REF_OK = {
+    "g7_enter_isp": "0x01E1FFFF is a register value, not a load",
+    "os_current_task": "RTOS helper, never called with the SFC suspended",
+    "prvIdleTask": "idle task wdt_time table, never called with the SFC suspended",
+}
+
+
+def check_ram_code_flash_refs(objdump: str, elf: str, text_end: int) -> tuple[str, bool, str]:
+    """No .ram_code function may materialise an XIP .text/.rodata address."""
+    out = subprocess.check_output([objdump, "-d", elf], text=True)
+    fn, in_ram, bad = None, False, {}
+    for line in out.splitlines():
+        m = re.match(r"^([0-9a-f]{8}) <(.+)>:", line)
+        if m:
+            addr = int(m.group(1), 16)
+            if not m.group(2).startswith(".L"):
+                fn = m.group(2)
+            in_ram = RAM_CODE_ORIGIN <= addr < RAM_CODE_LIMIT
+            continue
+        if not in_ram or fn in RAM_CODE_FLASH_REF_OK:
+            continue
+        for imm in re.findall(r"= (0x[0-9a-fA-F]+|-?\d+)\b", line):
+            v = int(imm, 0) & 0xFFFFFFFF
+            if XIP_ORIGIN <= v < text_end:
+                bad.setdefault(fn, set()).add(v)
+    detail = "; ".join(f"{f}: {', '.join(hex(v) for v in sorted(vs))}"
+                       for f, vs in sorted(bad.items())) or "none"
+    return ("SRAM .ram_code never loads XIP flash (SDK flash routines suspend the SFC)",
+            not bad, f"flash refs: {detail}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("elf")
@@ -140,10 +174,14 @@ def main() -> int:
     ap.add_argument("--min-ticks", type=int, default=100)
     ap.add_argument("--expect-isp-reason", type=int, default=None,
                     help="check g7_isp_reason after an early UBOOT trigger")
+    ap.add_argument("--objdump", default=None,
+                    help="also check that .ram_code never references XIP flash")
     args = ap.parse_args()
 
     syms = nm_symbols(args.nm, args.elf)
     elf_checks = check_elf_invariants(syms)
+    if args.objdump and "text_end" in syms:
+        elf_checks.append(check_ram_code_flash_refs(args.objdump, args.elf, syms["text_end"]))
     if args.elf_check_only:
         failed = [c for c in elf_checks if not c[1]]
         for name, ok, val in elf_checks:

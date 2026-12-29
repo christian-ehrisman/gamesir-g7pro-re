@@ -26,10 +26,10 @@ TARGET    := $(BUILD_DIR)/g7pro
 
 CROSS_SRCS := src/target/app_main.c src/target/board.c src/target/crt_init.c \
               src/target/sdk_glue.c src/target/sdk_stubs.c src/target/sdk_wraps.c \
-              src/target/g7_eeprom.c src/target/g7_log.c src/target/g7_adc.c src/target/g7_trig_target.c src/target/g7_stick_target.c src/target/g7_led_target.c src/target/g7_cfg_target.c src/target/g7_imu_target.c src/target/g7_power_target.c src/target/g7_rumble_target.c \
+              src/target/g7_eeprom.c src/target/g7_log.c src/target/g7_adc.c src/target/g7_trig_target.c src/target/g7_stick_target.c src/target/g7_led_target.c src/target/g7_cfg_target.c src/target/g7_imu_target.c src/target/g7_power_target.c src/target/g7_rumble_target.c src/target/g7_ota_target.c \
               src/core/g7_input.c src/core/g7_keys.c src/core/g7_hid.c \
               src/core/g7_trigger.c src/core/g7_action.c src/core/g7_store.c \
-              src/core/g7_engine.c src/core/g7_lkrec.c src/core/g7_stick.c src/core/g7_led.c src/core/g7_remap.c src/core/g7_gyro.c src/core/g7_eemap.c src/core/g7_hostsel.c src/core/g7_power.c src/core/g7_rumble.c src/core/g7_mode.c
+              src/core/g7_engine.c src/core/g7_lkrec.c src/core/g7_stick.c src/core/g7_led.c src/core/g7_remap.c src/core/g7_gyro.c src/core/g7_eemap.c src/core/g7_hostsel.c src/core/g7_power.c src/core/g7_rumble.c src/core/g7_mode.c src/core/g7_ota.c
 CROSS_ASM  := src/target/startup.S
 CROSS_OBJS := $(patsubst src/%.S,$(BUILD_DIR)/%.o,$(CROSS_ASM)) \
               $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(CROSS_SRCS))
@@ -294,7 +294,7 @@ bt-link-check: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS)
 # invariants on the production target ELF.
 pre-flash-check: test emu-test $(TARGET).elf
 	$(PYTHON) tools/emu_smoke.py --elf-check-only --nm $(TOOLCHAIN_BIN)/pi32v2-nm \
-		$(TARGET).elf
+		--objdump $(OBJDUMP) $(TARGET).elf
 
 ifeq ($(G7_SKIP_PREFLIGHT),1)
 PACK_PREFLIGHT_DEPS :=
@@ -336,6 +336,8 @@ test: | $(BUILD_DIR)
 	./$(BUILD_DIR)/test_action
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_store.c src/core/g7_store.c -o $(BUILD_DIR)/test_store
 	./$(BUILD_DIR)/test_store
+	$(HOST_CC) $(HOST_CFLAGS) tests/test_ota.c src/core/g7_ota.c -o $(BUILD_DIR)/test_ota
+	./$(BUILD_DIR)/test_ota
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_engine.c src/core/g7_engine.c src/core/g7_input.c -o $(BUILD_DIR)/test_engine
 	./$(BUILD_DIR)/test_engine
 	$(HOST_CC) $(HOST_CFLAGS) tests/test_lkrec.c src/core/g7_lkrec.c -o $(BUILD_DIR)/test_lkrec

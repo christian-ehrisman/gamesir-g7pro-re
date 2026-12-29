@@ -57,6 +57,8 @@ extern int os_task_create(void (*task)(void *p_arg), void *p_arg, u8 prio,
                           u32 stksize, int qsize, const char *name);
 extern void os_time_dly(int ticks);
 extern void p33_soft_reset(void);
+void g7_ota_console(const char *args);
+void g7_ota_poll(void);
 extern void local_irq_disable(void);
 extern void local_irq_enable(void);
 
@@ -472,6 +474,7 @@ static void g7_log_command(char *cmd)
         g7_log("cmds: btstart [skipmask] | btauto [0|1] | btqos [slots] | bt | btconn | bthost [auto|host|dongle] | btevlog [0|1] | btrs [0|1|lib] | hidtest <rid>");
         g7_log("cmds: wdtest irq|block (watchdog self-test) | tstack <task> | eewguard | usbdiag | usbhid");
         g7_log("cmds: pwr [off|idle <min>|dly <0-15>] (battery, power-off)");
+        g7_log("cmds: ota [status|begin <total> <crc32>|w <off> <len> <crc32>, d <base64>...|end|commit|abort|rd <addr> <len>] (two-slot update)");
         g7_log("cmds: rumble [off|id|<slot> <pct> [ms]|host L R LT RT|map L R LT RT]");
         g7_log("cmds: trig | trig hair <l|r> [0|1] | trig cal [next|abort|clear] | trig probe [pa6 <0|1>] | trig bench");
         g7_log("cmds: stick [reset|relearn|diag|trace|dump <ax> [from]|baud <div>|reopen|snap [ms]] led [off|all rrggbb|set|only <i> rrggbb|groups|n <k>|stock]");
@@ -620,6 +623,9 @@ static void g7_log_command(char *cmd)
     } else if (g7_strncmp(c, "rumble", 6) == 0 &&
                (c[6] == ' ' || c[6] == '\t' || c[6] == '\0')) {
         g7_rumble_console(c + 6);
+    } else if (g7_strncmp(c, "ota", 3) == 0 &&
+               (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
+        g7_ota_console(c + 3);
     } else if ((g7_strncmp(c, "bt", 2) == 0 &&
                 (c[2] == ' ' || c[2] == '\t' || c[2] == '\0')) ||
                g7_strncmp(c, "btconn", 6) == 0 ||
@@ -970,6 +976,7 @@ static void g7_log_task(void *priv)
         g7_usb_service();       /* WIRED: re-enumerate with the gamepad (notes/24) */
         g7_usb_hid_poll();
         g7_imu_poll();
+        g7_ota_poll();
         g7_log_flush(NULL);
         os_time_dly(1);
     }
