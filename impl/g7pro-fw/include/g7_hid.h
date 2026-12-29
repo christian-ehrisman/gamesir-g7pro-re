@@ -16,10 +16,11 @@
  * Unified Stage-2 descriptor: 247 B, one top-level report per collection:
  *   0x01 gamepad (10-byte payload), 0x03 keyboard (12 B), 0x02 consumer
  *   (4 B), 0x09 mouse (7 B), all without the unused vendor block.
- * Bluetooth descriptor: 254 B, an empty GamePad collection (no report)
+ * Bluetooth descriptor: 253 B, an empty GamePad collection (no report)
  * followed by the unified descriptor, so macOS publishes PrimaryUsage 1/5 and
  * SDL (Moonlight) lists the controller, while the mouse elements still come
- * before the real gamepad's.  Must stay <= 255 B (one-byte
+ * before the real gamepad's.  Its consumer usages are 0x6F..0xEA only (SDL
+ * counts each as a button and wraps button numbers above 255).  Must stay <= 255 B (one-byte
  * SDP length in the SDK).  The receiver keeps the unified descriptor.
  * Keep the report encoders in sync with the unified descriptor (host tests
  * assert the sizes). */
@@ -28,7 +29,8 @@
 #define G7_HID_DESC_COMPOSITE_LEN  214u
 #define G7_HID_DESC_UNIFIED_LEN    247u
 #define G7_HID_DESC_BT_PREFIX_LEN  7u
-#define G7_HID_DESC_BT_LEN         (G7_HID_DESC_BT_PREFIX_LEN + G7_HID_DESC_UNIFIED_LEN)
+/* prefix + unified with a 1 B shorter consumer collection (g7_hid.c) */
+#define G7_HID_DESC_BT_LEN         (G7_HID_DESC_BT_PREFIX_LEN + G7_HID_DESC_UNIFIED_LEN - 1u)
 
 extern const uint8_t g7_hid_desc_gamepad[G7_HID_DESC_GAMEPAD_LEN];
 extern const uint8_t g7_hid_desc_composite[G7_HID_DESC_COMPOSITE_LEN];

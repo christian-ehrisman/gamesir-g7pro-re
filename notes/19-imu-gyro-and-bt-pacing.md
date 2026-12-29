@@ -71,6 +71,36 @@ physical reality are in notes/16 §4b.
 - Firmware-only ways out rejected: a Multi-axis gamepad collection would turn the pad's buttons
   into pointer buttons (unclaimed Button elements go to the pointer); buttons above 14 do not help
   because the buttons are parsed before the axes.
+- Tried and reverted 2026-12-29 (HYPOTHESES #32): all pad inputs No Preferred, pad buttons in a
+  Consumer-page collection, triggers as Simulation Brake/Accelerator, no keyboard LED output.
+  macOS dropped GameControllerType/Support and SDL listed the pad without `SDL_JOYSTICK_MFI=0`,
+  but the face buttons became mouse clicks. The pad is driven by the closed DriverKit
+  `AppleUserHIDEventDriver` (dext `com.apple.AppleUserHIDDrivers`, user personality probe score 1
+  beats the kernel "HID Game Controller Pointing Driver"), and it sends every Button-page element
+  it does not claim as game controller to the pointer, Consumer ancestor or not (the public
+  IOHIDFamily-1633 `IOUserHIDEventDriver.cpp` does the same and also makes absolute X/Y an
+  absolute pointer). So on the Mac the pad's buttons are either an MFi game controller or mouse
+  buttons. Side facts: any device with keyboard LED outputs gets `GameControllerType 0` (Apple's
+  internal keyboard has it); a GamePad/Joystick usage pair plus GameControllerType is what the
+  MFi personality in `AppleGameControllerPersonality.kext` matches.
+- SDL never saw a button (2026-12-29, HYPOTHESES #33): the consumer array 0..0x3FF is 1024 IOKit
+  elements, SDL counts each as a button (1049), and SDL 3.4's IOKit backend passes the button
+  number to `SDL_SendJoystickButton(Uint8 button)`, so numbers wrap at 256 and the empty consumer
+  slots overwrite the pad. The BT descriptor's consumer usages are now 0x6F..0xEA (253 B, same
+  report): 149 buttons, measured A b1, B b3, X b5, Y b7, LB b9, RB b10, View b11, Menu b12,
+  LS b13, RS b14 (then Home b15 … M b21 by the same rule). Calculator/browser media keys no
+  longer work over BT; the dongle and USB keep 0..0x3FF.
+- Mac setup (user choice, 2026-12-29): `scripts/mac-sdl-env.sh install` puts a LaunchAgent
+  (`~/Library/LaunchAgents/local.g7pro.sdl-env.plist`) that runs `launchctl setenv` at login for
+  `SDL_JOYSTICK_MFI=0` and `SDL_GAMECONTROLLERCONFIG` (the measured map; GUID with name CRC 0,
+  because macOS sometimes leaves the product name empty after pairing and SDL then reports
+  `0x3537/0x1022` with CRC 0; SDL ignores the CRC only when the mapping has none). Apps must be
+  started after it runs. `uninstall` removes it.
+- Native support is VID/PID-based only: `AppleGameControllerPersonality.kext` (Xbox, PlayStation,
+  Switch, Luna, Steam Controller 2) and the signed MobileAsset
+  `/System/Library/AssetsV2/com_apple_MobileAsset_GameController_DB1` (GameControllers-Custom and
+  GameControllers-SDL bundles, matched on VendorID/ProductID/VersionNumber; GameSir only the X3,
+  3537:0105). A generic HID pad becomes a GCController only by matching one of those.
 - SDL index order (replayed from SDL's sort-by-usage, counts match SDL): axes a0 mouse X, a1 LX,
   a2 mouse Y, a3 LY, a4 LT (Z), a5 RX (Rx), a6 RY (Ry), a7 RT (Rz), a8 wheel; gamepad buttons
   usage 1..17 = b2 b5 b8 b11 b14 b16 b18 … b38 (A B X Y LB RB View Menu LS RS Home Share L4 R4 L5
@@ -80,9 +110,8 @@ physical reality are in notes/16 §4b.
   `gcmapping.N.mapping`; mapping = the string after the GUID) and saves any
   `SDL_GAMECONTROLLERCONFIG` mapping it is launched with. SDL hints come only from the
   environment, so `SDL_JOYSTICK_MFI=0` needs a launcher or a login `launchctl setenv`.
-- Next: live check (probe `SDL_JOYSTICK_MFI=0 python3 probes/sdl_pad_probe.py try "<mapping>"`)
-  plus R4 gyro pointer still moving; then store the mapping in Moonlight and pick how to set
-  `SDL_JOYSTICK_MFI=0` (user preference); then a Moonlight session to cpc.
+- Next: a Moonlight session to cpc over Mac BT with the login item active (the candidate mapping
+  above is superseded by the one in `scripts/mac-sdl-env.sh`).
 
 ## BT report pacing (2026-12-23)
 

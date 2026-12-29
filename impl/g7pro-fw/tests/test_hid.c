@@ -16,14 +16,28 @@ int main(void)
     CHECK(sizeof(g7_hid_desc_gamepad) == 78);
     CHECK(sizeof(g7_hid_desc_composite) == 214);
     CHECK(sizeof(g7_hid_desc_unified) == 247);
-    /* BT copy: empty Generic Desktop / GamePad collection, then the
-     * unified bytes unchanged; <= 255 B for the SDK's one-byte SDP length. */
-    CHECK(sizeof(g7_hid_desc_bt) == 254 && sizeof(g7_hid_desc_bt) <= 255);
+    /* BT copy: empty Generic Desktop / GamePad collection, then the unified
+     * bytes up to the consumer collection unchanged, then the consumer
+     * collection with usages 0x6F..0xEA (same report: RID 2, two 16-bit
+     * slots); <= 255 B for the SDK's one-byte SDP length. */
+    CHECK(sizeof(g7_hid_desc_bt) == 253 && sizeof(g7_hid_desc_bt) <= 255);
     {
         static const uint8_t pre[7] = {0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0xC0};
+        static const uint8_t cons_uni[] = {0x19, 0x00, 0x2A, 0xFF, 0x03, 0x15, 0x00, 0x26,
+                                           0xFF, 0x03, 0x75, 0x10, 0x95, 0x02, 0x81, 0x00};
+        static const uint8_t cons_bt[] = {0x19, 0x6F, 0x29, 0xEA, 0x15, 0x6F, 0x26, 0xEA,
+                                          0x00, 0x75, 0x10, 0x95, 0x02, 0x81, 0x00};
+        const unsigned head = 221; /* mouse + gamepad + keyboard */
         CHECK(memcmp(g7_hid_desc_bt, pre, sizeof(pre)) == 0);
-        CHECK(memcmp(g7_hid_desc_bt + G7_HID_DESC_BT_PREFIX_LEN, g7_hid_desc_unified,
-                     sizeof(g7_hid_desc_unified)) == 0);
+        CHECK(memcmp(g7_hid_desc_bt + G7_HID_DESC_BT_PREFIX_LEN, g7_hid_desc_unified, head) == 0);
+        /* consumer header (usage page, collection, RID 2) identical */
+        CHECK(memcmp(g7_hid_desc_bt + G7_HID_DESC_BT_PREFIX_LEN + head, g7_hid_desc_unified + head,
+                     9) == 0);
+        CHECK(memcmp(g7_hid_desc_unified + head + 9, cons_uni, sizeof(cons_uni)) == 0);
+        CHECK(memcmp(g7_hid_desc_bt + G7_HID_DESC_BT_PREFIX_LEN + head + 9, cons_bt,
+                     sizeof(cons_bt)) == 0);
+        CHECK(G7_HID_DESC_BT_PREFIX_LEN + head + 9 + sizeof(cons_bt) + 1 == sizeof(g7_hid_desc_bt));
+        CHECK(g7_hid_desc_bt[sizeof(g7_hid_desc_bt) - 1] == 0xC0);
     }
     /* Every descriptor must close all its collections (macOS refuses to
      * create the HID device otherwise; bisect #14). */

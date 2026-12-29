@@ -66,14 +66,17 @@ const uint8_t g7_hid_desc_composite[G7_HID_DESC_COMPOSITE_LEN] = {
     0x75, 0x08, 0x95, 0x01, 0x81, 0x01, 0x05, 0x07, 0x19, 0x00, 0x2A, 0xFF,   \
     0x00, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x0A, 0x81, 0x00,   \
     0x05, 0x08, 0x19, 0x01, 0x29, 0x03, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03,   \
-    0x91, 0x02, 0x95, 0x05, 0x91, 0x01, 0xC0,                                 \
-    /* [221, 247) consumer, RID 2 */                                          \
+    0x91, 0x02, 0x95, 0x05, 0x91, 0x01, 0xC0,
+
+/* [221, 247) consumer, RID 2: two 16-bit usage slots, usages 0..0x03FF. */
+#define G7_HID_CONSUMER_BYTES \
     0x06, 0x0C, 0x00, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02, 0x19, 0x00, 0x2A,   \
     0xFF, 0x03, 0x15, 0x00, 0x26, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x02, 0x81,   \
     0x00, 0xC0,
 
 const uint8_t g7_hid_desc_unified[G7_HID_DESC_UNIFIED_LEN] = {
     G7_HID_UNIFIED_BYTES
+    G7_HID_CONSUMER_BYTES
 };
 
 /* Bluetooth copy: an empty Generic Desktop / GamePad application collection,
@@ -84,13 +87,24 @@ const uint8_t g7_hid_desc_unified[G7_HID_DESC_UNIFIED_LEN] = {
  * after the first game-controller element (IOHIDEventDriver
  * parseGameControllerElement), so the real gamepad must stay after the mouse.
  * GamePad rather than Multi-axis: a second usage class makes SDL match the
- * device once per class and list it twice.  No items, so no report.  Keep the
- * total <= 255 B: the SDK's SDP builder writes the descriptor with a one-byte
+ * device once per class and list it twice.  No items, so no report.  The
+ * consumer collection differs (below).  Keep the total <= 255 B: the SDK's SDP builder writes the descriptor with a one-byte
  * length (25 xx, read back from RAM 2026-12-28).  The receiver's USB
  * descriptor stays g7_hid_desc_unified. */
 const uint8_t g7_hid_desc_bt[G7_HID_DESC_BT_LEN] = {
     0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0xC0,
     G7_HID_UNIFIED_BYTES
+    /* consumer, RID 2, same report, but usages 0x6F..0xEA only (brightness,
+     * transport, play/pause, mute, volume).  macOS lists every usage of an
+     * array as an element and SDL counts each one as a joystick button; SDL
+     * 3.4's IOKit backend sends button numbers as Uint8, so with the full
+     * 0..0x3FF range (1049 buttons) the always-zero consumer slots overwrote
+     * the pad's buttons and Moonlight saw none (2026-12-29).  124 usages keep
+     * SDL at 146 buttons.  Usages outside the range (calculator, browser keys)
+     * are ignored over Bluetooth. */
+    0x06, 0x0C, 0x00, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x02, 0x19, 0x6F, 0x29,
+    0xEA, 0x15, 0x6F, 0x26, 0xEA, 0x00, 0x75, 0x10, 0x95, 0x02, 0x81, 0x00,
+    0xC0,
 };
 
 const uint8_t g7_hid_class_desc_gamepad[G7_HID_CLASS_DESC_LEN] = {
