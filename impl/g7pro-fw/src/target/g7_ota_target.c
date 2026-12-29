@@ -52,6 +52,7 @@ extern uint32_t g7_app_buttons(void);
 
 static g7_ota_t s_ota;
 static int s_flash_ready;
+static u32 s_flash_id, s_flash_cap;
 static u8 s_buf[G7_OTA_SECTOR];
 static u32 s_need, s_have, s_off, s_crc, s_rx_ms;
 static u32 s_confirm_until, s_hold_since, s_reboot_at;
@@ -114,16 +115,13 @@ static const g7_ota_flash_t s_flash = { hal_read, hal_erase, hal_program, 0 };
  * variant, flash id and capacity (norflash_write refuses past capacity). */
 static int flash_ready(void)
 {
-    if (s_flash_ready) {
-        return 1;
+    if (!s_flash_ready) {
+        void *dev = 0;
+        norflash_open(0, &dev, 0);
+        norflash_ioctl(dev, NORFLASH_GET_ID, (u32)(uintptr_t)&s_flash_id);
+        norflash_ioctl(dev, NORFLASH_GET_CAPACITY, (u32)(uintptr_t)&s_flash_cap);
+        s_flash_ready = s_flash_cap == 0x100000u;
     }
-    void *dev = 0;
-    u32 id = 0, cap = 0;
-    norflash_open(0, &dev, 0);
-    norflash_ioctl(dev, NORFLASH_GET_ID, (u32)(uintptr_t)&id);
-    norflash_ioctl(dev, NORFLASH_GET_CAPACITY, (u32)(uintptr_t)&cap);
-    g7_log("ota: flash id=%06x capacity=%x", (unsigned)id, (unsigned)cap);
-    s_flash_ready = cap == 0x100000u;
     return s_flash_ready;
 }
 
@@ -177,7 +175,10 @@ static void cmd_status(void)
     u32 run = running_slot();
     g7_log("ota: running %x state=%d next=%x total=%x", (unsigned)run,
            s_ota.state, (unsigned)s_ota.next, (unsigned)s_ota.total);
-    if (!flash_ready()) {
+    int ready = flash_ready();
+    /* Every status shows it: the web flasher checks it is the controller (cd7114). */
+    g7_log("ota: flash id=%06x capacity=%x", (unsigned)s_flash_id, (unsigned)s_flash_cap);
+    if (!ready) {
         g7_log("ota: flash not ready");
         return;
     }

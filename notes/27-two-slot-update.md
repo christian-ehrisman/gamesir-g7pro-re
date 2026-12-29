@@ -119,4 +119,26 @@ OK) on every dev-cycle.
 - Missed confirm windows change nothing (state stays VERIFIED); `g7-ota.py commit` re-arms the
   firmware's 30 s window for up to 5 min (`--wait`).
 
-Next: the web flasher (Web Serial in the workbench) speaks this same protocol.
+## Web flasher (workbench Firmware page, 2026-12-29)
+
+- `tools/g7-workbench/g7ota.js` (UMD: `window.G7Ota` / `module.exports`) is the one copy of the
+  host side for the browser: crc16/crc32, header parse, `checkImage` (header, size, stream crc16
+  == enc_crc, ≤ 0x75000), `status` (+ `preflight`: answered, OTA support, flash id `cd7114`),
+  `writeImage` (abort → begin → stop-and-wait sectors, 3 tries each, → `ota end`), `commit`
+  (re-arms the 30 s window up to 5 min). Same rules as `g7-ota.py`: lines < 64 B, `\n` only, one
+  in flight.
+- `ota status` now always prints `ota: flash id=<id> capacity=<cap>` (cached after the first
+  call), so the page refuses anything that is not the controller.
+- Page (`index.html`, rail "Firmware"): slot table, "Use the latest build" (the UI server maps
+  `/g7pro-slot.bin` to `impl/g7pro-fw/build/`, server version `X-G7-Track: 3`) or Choose file,
+  Install with progress/time left, Cancel, the View+Menu callout, then reopens the port after
+  the restart (`navigator.serial.getPorts()`, permission kept) and shows the new running slot.
+  While it runs, `otaBusy` holds back every other console write (`imu mon` renewals, settings,
+  buttons) and the `ota: d` acks stay out of the file log.
+- Tests: `node tools/g7-workbench/test-ota.js` (offline: check values, stock slot B header,
+  build image, refused files, a mock firmware with lost/corrupted lines, cancel, commit re-arm);
+  `--live` = `ota status` on `/dev/cu.usbmodemG7PRO*`; `--live --send [file]` = write + verify
+  the spare slot without commit. Node gotcha: running `stty` with the port fd as stdin clears
+  O_NONBLOCK on it (shared file status) and the read poll blocks: use `stty -f <path>`.
+- Live 2026-12-29 (node, same code as the page): status OK; 428 KB into slot A, 3.5 KiB/s,
+  128 s, `ota end` verified, not committed.

@@ -143,6 +143,9 @@ self-tests the watchdog (both reset with `rst_src=0x4` and come back to firmware
   inactive slot over the CDC console (~2 min), verifies it, and installs only after the user
   holds View+Menu 2 s (`commit` keeps the window open up to 5 min; announce it first).
 - dev-cycle works whichever slot is live: it writes B and zeroes A's header sector.
+- Chrome/Edge (no scripts): workbench (`scripts/g7.sh ui`) → Firmware → Use the latest build /
+  Choose file → Install → user holds View+Menu. Host code `tools/g7-workbench/g7ota.js`, tests
+  `node tools/g7-workbench/test-ota.js [--live [--send]]`; keep it in step with `g7-ota.py`.
 - Code that runs in `.ram_code` must never reference XIP flash (`0x01E0xxxx`): with the SFC
   suspended it stalls the CPU until the watchdog. `elf-safety-check` enforces this.
 

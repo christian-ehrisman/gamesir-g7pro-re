@@ -147,6 +147,9 @@ To uphold the workspace's hard safety invariants (never corrupting stock calibra
    - Computes and transmits a `CRC16-CCITT`, reads back the written page, and transitions back to `SYNCED` only on a byte-for-byte match.
    - Surfaces `btauto` status and watchdog recovery telemetry (`WDT 4.0s`) in the status drawer if a previous boot skipped BT autostart.
 
+### 5.3 Firmware page (two-slot update over Pipe B)
+Rail **Firmware** (`v-firmware`): shows both firmware copies (version, size, which one runs), takes the newest build (served as `/g7pro-slot.bin` by `scripts/g7-ui.sh`) or a chosen `g7pro-slot.bin`, checks the file before sending, writes it into the spare copy with progress and time left, and asks the user to hold **View + Menu 2 s** to install; then it reopens the port after the restart and shows the new running copy. Every failure says that nothing was installed. While it runs no other console line is sent. Protocol and code: notes/27, `tools/g7-workbench/g7ota.js`.
+
 ---
 
 ## 6. Headless Agent-Directed Operator Prompt HUD (`window.g7Bench.prompt`)

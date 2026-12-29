@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${CPC_HOST:-cpc}"
 read -r -a OPTS <<<"${CPC_SSH_OPTS:--o IdentityAgent=none -o IdentitiesOnly=yes -i $HOME/.ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR}"
 REMOTE='AppData/Local/G7Workbench'            # relative to the user's home on cpc
-FILES=(index.html g7cfg.js track.html)
+FILES=(index.html g7cfg.js g7ota.js track.html)
 
 rsh() { ssh -x -a -T "${OPTS[@]}" "$HOST" 'powershell -NoProfile -ExecutionPolicy Bypass -Command -'; }
 

@@ -18,8 +18,10 @@ SERVER_LOG="${TMPDIR:-/tmp}/opencode/g7-workbench-server.log"
 # after a firmware/UI change (seen 2026-12-22: gyro preview never sent).
 # POST /track-result (track.html) is saved to $TMPDIR/opencode/g7-track-*.json.
 # POST /wb-log (workbench console + every CDC line in/out) is appended to
-# $TMPDIR/opencode/g7-wb-YYYYMMDD.log.  X-G7-Track is the server version: an
-# older server is replaced on the next launch.
+# $TMPDIR/opencode/g7-wb-YYYYMMDD.log.  GET/HEAD /g7pro-slot.bin is the newest
+# firmware build (impl/g7pro-fw/build), offered by the Firmware page.
+# X-G7-Track is the server version: an older server is replaced on the next
+# launch.
 serve_nostore() {
     python3 - "$WB_DIR" "$PORT" "${TMPDIR:-/tmp}/opencode" <<'PY'
 import functools, http.server, os, sys, time
@@ -28,11 +30,16 @@ try:
 except OSError:
     pass
 OUT = sys.argv[3]
+BUILD = os.path.normpath(os.path.join(sys.argv[1], "..", "..", "impl", "g7pro-fw", "build"))
 class H(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-G7-Track", "2")
+        self.send_header("X-G7-Track", "3")
         super().end_headers()
+    def translate_path(self, path):
+        if path.split("?", 1)[0] == "/g7pro-slot.bin":
+            return os.path.join(BUILD, "g7pro-slot.bin")
+        return super().translate_path(path)
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0))
         if self.path not in ("/track-result", "/wb-log") or not 0 < n <= 32 << 20:
@@ -60,7 +67,7 @@ PY
 ensure_server() {
     local hdr
     if hdr="$(curl -sSfI "http://127.0.0.1:${PORT}/index.html" 2>/dev/null)"; then
-        if grep -qi '^x-g7-track: 2' <<<"$hdr"; then
+        if grep -qi '^x-g7-track: 3' <<<"$hdr"; then
             return 0
         fi
         # an old caching server from a previous launch: replace it
@@ -68,7 +75,7 @@ ensure_server() {
         local pids
         pids="$(lsof -ti "tcp:${PORT}" -sTCP:LISTEN 2>/dev/null || true)"
         for pid in $pids; do
-            if ps -o command= -p "$pid" | grep -qE 'http.server|python'; then
+            if ps -o command= -p "$pid" | grep -qiE 'http.server|python'; then   # macOS: .../Python.app
                 kill "$pid" 2>/dev/null || true
             fi
         done
