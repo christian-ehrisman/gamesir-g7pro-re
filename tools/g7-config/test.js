@@ -108,6 +108,13 @@ function tapTokens(actions) {
   const w2 = T.review(b2.st, b2.res).warnings.join('\n');
   check(/Base hold \(keyboard Q\) will not happen/.test(w2), `lost Base slot warned: ${w2}`);
 
+  /* combos that close the focused window are warned (CTRL+ALT+F4 closed WoW, 2026-12-28) */
+  const bk = build([{ op: 'bind', profile: 1, layer: 'Base', input: 'X', slot: 'tap', action: 'KBD: CTRL+ALT+F4' },
+                    { op: 'bind', profile: 1, layer: 'Base', input: 'Y', slot: 'tap', action: 'KBD: CTRL+ALT+F9' }]);
+  const wk = T.review(bk.st, bk.res).warnings;
+  check(wk.some(w => /X · tap: .*Alt\+F4 closes the window/.test(w)), `Ctrl+Alt+F4 warned (${wk})`);
+  check(!wk.some(w => / Y · /.test(w)), 'Ctrl+Alt+F9 not warned');
+
   /* binding a shift button is an error (the firmware ignores it) */
   const b3 = build([{ op: 'shift', profile: 1, set: 1, trigger: 'R4', mode: 'HOLD' },
                     { op: 'bind', profile: 1, layer: 'Base', input: 'R4', slot: 'hold', action: 'KBD: Q' }]);

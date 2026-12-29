@@ -60,7 +60,9 @@ Your job is only to turn the user's words into edits, run the tool, and show its
    - **Slot:** `tap` unless the user says hold, double tap or toggle.
    - **Side:** "Ctrl/Shift/Alt" mean the left key unless the user says right.
    - **Keys the game can't see:** World of Warcraft (retail, Classic, Forever) ignores F13-F24,
-     and so do several other games. For WoW, suggest a modifier combo instead (e.g. `KBD: CTRL+ALT+F1`).
+     and so do several other games. For WoW, suggest a modifier combo instead (e.g. `KBD: CTRL+ALT+F1`),
+     but **never F4 with Ctrl or Alt**: Ctrl+Alt+F4 closed WoW (2026-12-28). The plan warns about
+     combos that close or quit what has focus; never call a combo "unused" without that check.
      Checked 2026-12-28: F13 reached Windows (keycode 124) but WoW never bound it.
 4. Write the edits as a JSON array to a file in the scratchpad (format below), then run
    `scripts/g7.sh config plan <file>`.

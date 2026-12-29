@@ -42,6 +42,21 @@ const PLAN_FILE = path.join(STATE, 'plan.json');
 const LAYERS = ['Base', 'Shift 1', 'Shift 2', 'Shift 3', 'Shift 4'];
 const SLOTS = ['tap', 'hold', 'dbl', 'toggle'];          /* = G7_ACT_* order */
 const SLOT_WORD = { tap: 'tap', hold: 'hold', dbl: 'double tap', toggle: 'toggle' };
+/* Key combos that close or quit what has focus (checked live 2026-12-28: CTRL+ALT+F4 closed WoW). */
+function riskyCombo(action) {
+  const m = /^KBD: (.+)$/.exec(action || '');
+  if (!m) return '';
+  const parts = m[1].split('+'), key = parts.pop();
+  const has = re => parts.some(p => re.test(p));
+  const ctrl = has(/CTRL$/), alt = has(/(ALT|OPTION)$/), gui = has(/(GUI|CMD|WIN)$/);
+  if (key === 'F4' && alt) return 'Alt+F4 closes the window that has focus (on Windows, also with Ctrl or Shift added)';
+  if (key === 'F4' && ctrl) return 'Ctrl+F4 closes the tab or document that has focus';
+  if ((key === 'W' || key === 'Q') && gui) return `Cmd+${key} closes or quits the app that has focus on a Mac`;
+  if (key === 'W' && ctrl) return 'Ctrl+W closes the tab or window that has focus';
+  if (key === 'TAB' && alt) return 'Alt+Tab switches away from the game';
+  if ((key === 'DEL' || key === 'DELETE') && ctrl && alt) return 'Ctrl+Alt+Delete opens the Windows security screen';
+  return '';
+}
 const LABEL = {
   A: 'A button', B: 'B button', X: 'X button', Y: 'Y button', LB: 'Left bumper', RB: 'Right bumper',
   LT: 'Left trigger', RT: 'Right trigger', L4: 'L4 back paddle', R4: 'R4 back paddle',
@@ -721,6 +736,10 @@ function review(st, res) {
     if (c.tap !== 'NONE' && (c.hold !== 'NONE' || c.dbl !== 'NONE')) {
       warnings.push(`${where}: because it also has a ${c.hold !== 'NONE' ? 'hold' : 'double-tap'} binding, the tap is sent ` +
                     `when the button is released (as a ${PULSE_MS} ms press), not while it is held.`);
+    }
+    for (const a of SLOTS) {
+      const why = riskyCombo(c[a]);
+      if (why) warnings.push(`${where} · ${a}: ${say(c[a])}: ${why}. Pick another key unless that is what you want.`);
     }
     if (c.toggle !== 'NONE' && SLOTS.some(a => a !== 'toggle' && c[a] !== 'NONE')) {
       warnings.push(`${where}: every press of ${id} also switches its toggle binding (${say(c.toggle)}) on or off, ` +
