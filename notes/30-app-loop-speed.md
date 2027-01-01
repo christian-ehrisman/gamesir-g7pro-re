@@ -165,6 +165,7 @@ before `clk_early_init`: unaffected. Power `delay_us` was already 96. ADC divide
 2. Interrupt-driven I²C so the FIFO drain overlaps the rest of the pass (IMU is still the biggest
    section, ~0.8 ms idle).
 3. Where the ~2.4 ms per report goes in the BT stack (btstack/btctrler tasks): profile per task.
+   **Not pursued** (user decision 2027-01-01: limited returns, see payoff below).
    What is known: the per-report cost halved with the clock (24 MHz: 8.8 ms per pass − ~4.0–4.5 ms
    idle ≈ 4.5 ms; 48 MHz: 5.1 − 2.6 ≈ 2.4 ms), so it is cycles (or flash-cache stalls, whose SFC clock
    also follows hsb), not waiting on the radio: ~110 k cycles per ~12-byte report at either clock,
@@ -174,7 +175,8 @@ before `clk_early_init`: unaffected. Power `delay_us` was already 96. ADC divide
    linker script, or calling a lower send layer. Payoff even on success is bounded: the 5 ms poll
    already caps the rate at 200/s (196 now); ~1–2 ms less latency per report, more only together
    with a 3.75 ms poll, plus battery.
-4. The ~40 ms p99 gaps (all settings): `lq` retransmit counts vs Mac-side scheduling (other links).
+4. **Next (own thread):** the ~40 ms p99 gaps (all settings): `lq` retransmit counts vs Mac-side
+   scheduling (other links). Handoff in notes/TODO.md.
    1 % of gaps at ~196/s is about two 40 ms stalls per second, probably more noticeable (gyro aim)
    than item 3. Candidates: retransmit bursts (Wi-Fi on the same channels), the Mac's other radio
    work (LE scanning for Handoff/AirDrop, other BT links), the controller's own page/inquiry scan.

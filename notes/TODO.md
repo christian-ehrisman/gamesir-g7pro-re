@@ -44,10 +44,18 @@ records the result (and delete them here).
 - Production Plan 1: LE starts with BT mode (not only CDC `ble start`), gamepad collection off the
   Classic descriptor on the Mac, identity choice (Vizier vs Xbox Elite/Series PnP for Paddle 1-4
   and rumble), mouse Appearance 0x03C2 kept for the 7.5 ms interval.
+- **Next (new thread): the ~40 ms p99 report gaps over Mac Classic BT** (notes/30 "Next" 4). At
+  ~196 reports/s 1 % of gaps ≥ ~40 ms ≈ two stalls per second while gyro aiming; seen at every
+  poll, loop period and clock (24 and 48 MHz), so not the controller's pass time. Bench: CDC
+  `loop bench 1` + `$TMPDIR/hid_rate 3537 1022 12 7 9 "Bluetooth"` (`probes/hid_rate.m`); let the
+  link settle >5 s after a reconnect. First tests: `lq` retransmit/delivery counters during a
+  bench (retransmit bursts = RF, e.g. Wi-Fi on the same channels); one run with Handoff and AirDrop
+  off on the Mac (its LE scanning) and other BT devices disconnected; whether the controller page/
+  inquiry scans while connected.
 - App loop speed (notes/30 "Next"; 48 MHz done and 6-slot poll tested without gain 2027-01-01):
-  (1) interrupt-driven I²C so the FIFO drain overlaps the rest of the pass; (2) profile the ~2.4 ms
-  of BT-stack CPU per Classic report; (3) the ~40 ms p99 report gaps. Blocking LE send
-  1.3-2.65 ms (LE build) still open.
+  interrupt-driven I²C so the FIFO drain overlaps the rest of the pass (optional, ~15 %). Blocking
+  LE send 1.3-2.65 ms (LE build) still open. Not pursued (user decision 2027-01-01, limited
+  returns): profiling the ~2.4 ms of BT-stack CPU per Classic report (notes/30 "Next" 3).
   Battery cost of 48 MHz + the 4 ms loop while connected: measure with `pwr hist`.
 - CDC `stick` (plain status) printed nothing 4 times in a row on 2027-01-01 (~100–190 s uptime,
   right after a bench), then worked 6/6 after a 64 ms USB console jam at 211 s; `stick x`, `clk`,
