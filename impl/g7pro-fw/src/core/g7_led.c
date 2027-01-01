@@ -85,6 +85,11 @@ void g7_led_render(g7_led_state_t *s, uint32_t now_ms, uint8_t (*px)[3])
         s->ev = G7_LED_EV_NONE;
         return;
     }
+    if (s->pwr == G7_LED_PWR_WAKE) {    /* holding Home to turn on */
+        for (int i = 0; i < G7_LED_RING; i++) px[i][G7_LED_A] = b;
+        s->ev = G7_LED_EV_NONE;
+        return;
+    }
     /* Low battery: the BT status in amber (notes/17). */
     const int st = s->pwr == G7_LED_PWR_LOW ? G7_LED_A : G7_LED_W;
     /* Base pattern. */

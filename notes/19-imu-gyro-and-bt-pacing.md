@@ -9,8 +9,9 @@ physical reality are in notes/16 §4b.
   (`g7_imu_read/_write`, bus lock, refuses EEPROM addresses). Stock sensor record id 2.
 - Init copied from stock v2.55 (`0x1e0a394`): CTRL3 BOOT, SW_RESET, BDU; CTRL4=0x02; CTRL2=0x08;
   CTRL6=0x04 (±2000 dps, 70 mdps/LSB); CTRL1=0x08; CTRL8=0x01 (±4 g, ~8192 LSB/g).
-  **Open:** ODR code 0x08 is 480 Hz in the LSM6DSV table as I read it, not 960 Hz. Unverified
-  (datasheet not machine-readable here); no register change made.
+  **Settled 2027-01-01:** ODR code 0x08 is **480 Hz** (ST `lsm6dsv16b_reg.h`: GY/XL_ODR_AT_480Hz
+  = 0x8, 960 Hz = 0x9). Measured: the gyro FIFO fills at 476 samples/s = 480 Hz × FREQ_FINE −4
+  (notes/30). No register change.
 - Output: 12 bytes from `0x22`: GX GY GZ AX AY AZ (int16 LE). Stock reads the same order
   (notes/20 §2, labels match ST axes 1:1).
 - Sampled once per app_core tick (10 ms OS tick), latest sample only.
@@ -96,6 +97,14 @@ physical reality are in notes/16 §4b.
   because macOS sometimes leaves the product name empty after pairing and SDL then reports
   `0x3537/0x1022` with CRC 0; SDL ignores the CRC only when the mapping has none). Apps must be
   started after it runs. `uninstall` removes it.
+- Stale Moonlight map (2026-12-29, HYPOTHESES #44): after a re-pair macOS had the name, SDL
+  built `03004535…` (CRC of "GameSir G7 Pro"), and Moonlight's saved `gcmapping` still held the
+  old unverified candidate map for exactly that GUID (`a:b2,b:b5,…`). SDL prefers an exact CRC
+  match, so ABXY were dead. Moonlight (`app/settings/mappingmanager.cpp`) keeps every map it was
+  launched with. `scripts/mac-sdl-env.sh install` (or `moonlight-clean`) now deletes its saved
+  maps for this pad with a non-zero CRC; the CRC-0 map then serves both GUIDs. A second
+  newline-separated map in `launchctl setenv` does not work: `launchctl getenv` showed both
+  lines, but Moonlight opened from the Dock had only the first in its environment.
 - Native support is VID/PID-based only: `AppleGameControllerPersonality.kext` (Xbox, PlayStation,
   Switch, Luna, Steam Controller 2) and the signed MobileAsset
   `/System/Library/AssetsV2/com_apple_MobileAsset_GameController_DB1` (GameControllers-Custom and
@@ -155,8 +164,8 @@ default MOUSE 25/20/6/75/80/15, WORLD):
   X is ~2.3× what the user was used to: sensitivity may need retuning.
 - Gravity gate (freeze > 100 °/s, slow 20–100 °/s, skip |a| off > 0.25 g) is flashed and
   host-tested; it only matters in the projection branch.
-- Also still open: single-sample 100 Hz IMU reads (FIFO averaging), possible intermittent
-  stutter source; the LSM6DSV ODR 0x08 = 480 vs 960 Hz question.
+- Single-sample 100 Hz IMU reads replaced 2027-01-01 by draining the gyro FIFO every pass (all
+  480 samples/s, mean rate over their exact span; notes/30). ODR question settled above.
 
 ## Tracking test, first run (2026-12-23, dongle, yaw+roll space, `scripts/g7.sh track`)
 Result file `$TMPDIR/opencode/g7-track-20261223-201736.json` (cpd 10, ppd 20, raw Pointer Lock).

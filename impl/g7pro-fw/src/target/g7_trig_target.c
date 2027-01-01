@@ -200,13 +200,13 @@ uint32_t g7_trig_tick(uint32_t key1_raw, uint32_t logical, uint32_t now_ms)
 
     g7_trig_ticks++;
     for (unsigned k = 0; k < 2 && !g7_adc_dead; k++) {
-        int raw = g7_adc_read_avg(ch[k], G7_TRIG_BURST);
+        int raw = g7_adc_read_avg_trig(ch[k], G7_TRIG_BURST);
         g_trig_raw[k] = (int16_t)raw;
         if (raw < 0) {
             g7_trig_adc_errs++;
             continue;
         }
-        (void)g7_trigger_feed(&g_trig[k], g7_trigger_transform((uint16_t)raw));
+        (void)g7_trigger_feed_ms(&g_trig[k], g7_trigger_transform((uint16_t)raw), now_ms);
     }
     g7_trigger_common_mode(&g_trig[0], &g_trig[1], now_ms);
     for (unsigned k = 0; k < 2; k++) {

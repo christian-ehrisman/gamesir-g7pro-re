@@ -26,7 +26,12 @@ extern service_record_item_t  sdp_record_item_end[];
 	const service_record_item_t  handler \
 		sec(.sdp_record_item)
 
-#if TCFG_USER_EDR_ENABLE
+#if TCFG_USER_EDR_ENABLE && TCFG_USER_BLE_ENABLE
+/* LE test build (G7_BLE=1, notes/29): without BT_BTSTACK_LE the library's
+ * btstack_bredr_le_init() skips the LE run loop and ble_profile_init(), so the
+ * GATT server stays BLE_ST_NULL and never advertises. */
+const int config_stack_modules = BT_BTSTACK_LE | BT_BTSTACK_CLASSIC;
+#elif TCFG_USER_EDR_ENABLE
 const int config_stack_modules = BT_BTSTACK_CLASSIC;
 #else
 const int config_stack_modules = 0;
@@ -87,20 +92,21 @@ static hid_sdp_info_t hid_sdp_info_config = {
     .extra_len           = 0,
 };
 
-void g7_sdp_set_identity(u16 vid, u16 pid, u16 version, const char *name)
+void g7_sdp_set_identity(u16 vid_source, u16 vid, u16 pid, u16 version, const char *name)
 {
     hid_sdp_info_config.vid_private = vid;
     hid_sdp_info_config.pid_private = pid;
     hid_sdp_info_config.ver_private = version;
     hid_sdp_info_config.service_name = (char *)name;
 
-    /* Device ID record: the u16 after attributes 0x0201 VID, 0x0202 PID
-     * and 0x0203 version. */
+    /* Device ID record: the u16 after attributes 0x0201 VID, 0x0202 PID,
+     * 0x0203 version and 0x0205 VID source (1 Bluetooth SIG, 2 USB-IF). */
     u8 *p = sdp_pnp_service_data_hid;
     for (int i = 0; i + 5 < (int)sizeof(sdp_pnp_service_data_hid); i++) {
         if (p[i] == 0x09 && p[i + 1] == 0x02 &&
-            p[i + 2] >= 1 && p[i + 2] <= 3 && p[i + 3] == 0x09) {
-            u16 v = p[i + 2] == 1 ? vid : p[i + 2] == 2 ? pid : version;
+            ((p[i + 2] >= 1 && p[i + 2] <= 3) || p[i + 2] == 5) && p[i + 3] == 0x09) {
+            u16 v = p[i + 2] == 1 ? vid : p[i + 2] == 2 ? pid :
+                    p[i + 2] == 3 ? version : vid_source;
             p[i + 4] = (u8)(v >> 8);
             p[i + 5] = (u8)(v & 0xFF);
         }

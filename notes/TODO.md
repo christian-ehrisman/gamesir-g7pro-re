@@ -17,11 +17,38 @@ records the result (and delete them here).
 
 ## Firmware: never tested live
 
-- [ ] Home+Options combo on running firmware (enters UBOOT; recovery path).
 - [ ] Wired USB gamepad mode (`G7_WIRED_HID`, `impl/g7pro-fw/Makefile`).
+
+## Measurements (saved 2026-12-31; nothing here was ever measured)
+
+- [ ] **CPU load and free RAM:** CDC command with an idle-task counter (% busy per 10 ms tick)
+  and the heap's current and lowest-ever free bytes.
+- [ ] **End-to-end BT delay to the Mac:** controller on USB (CDC) and BT at once; firmware
+  stamps each press on CDC, a Mac probe compares with the BT HID report's arrival.
+- [ ] **Battery life:** log VBAT over a long unplugged session (extend `pwr hist`, today
+  32 samples × 10 s) to get hours per charge.
 
 ## Small fixes and cleanup
 
 - [ ] Reword "Shift N turned on" (`tools/g7-config/g7-config.js`, `case 'layer'`).
 - [ ] Remove the unused legacy `impl/g7pro-fw/src/core/g7_engine.c`.
 - [ ] `g7-config` talking to the controller from Windows.
+
+## Mac Bluetooth: gamepad over BLE (notes/29, Plan 1)
+
+- Keep the LE pairing across power-off/reflash (today RAM-only: each reflash needs Forget + Connect
+  on the Mac). Needs an EEPROM home inside the allowed ranges and a syscfg mirror for the LE
+  bond items.
+- Rumble on LE with peripheral latency 44 (7.5 ms x 45 = 337 ms): host output may wait that long
+  when the controller is idle; measure, and check whether the LL can listen every event anyway.
+- Production Plan 1: LE starts with BT mode (not only CDC `ble start`), gamepad collection off the
+  Classic descriptor on the Mac, identity choice (Vizier vs Xbox Elite/Series PnP for Paddle 1-4
+  and rumble), mouse Appearance 0x03C2 kept for the 7.5 ms interval.
+- App loop speed (notes/30 "Next"; 48 MHz done and 6-slot poll tested without gain 2027-01-01):
+  (1) interrupt-driven I²C so the FIFO drain overlaps the rest of the pass; (2) profile the ~2.4 ms
+  of BT-stack CPU per Classic report; (3) the ~40 ms p99 report gaps. Blocking LE send
+  1.3-2.65 ms (LE build) still open.
+  Battery cost of 48 MHz + the 4 ms loop while connected: measure with `pwr hist`.
+- CDC `stick` (plain status) printed nothing 4 times in a row on 2027-01-01 (~100–190 s uptime,
+  right after a bench), then worked 6/6 after a 64 ms USB console jam at 211 s; `stick x`, `clk`,
+  `trig` answered meanwhile. Not reproduced since; watch for it.

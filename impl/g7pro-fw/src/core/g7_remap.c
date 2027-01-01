@@ -290,6 +290,10 @@ void g7_remap_init(g7_remap_t *r)
     }
     r->mac_level = 0;
     r->mac_prev = 0;
+    r->cur_now = 0;
+    r->cur_valid = 0;
+    r->cur_frac = 0;
+    r->cur_step = 0;
 }
 
 static const g7_rcell_t *cell_at(const g7_remap_t *r, unsigned layer, unsigned i)
@@ -403,13 +407,13 @@ static void apply(g7_remap_t *r, const g7_rbind_t *b, int rising, uint8_t *bind_
                 o->wheel = (int8_t)(o->wheel + (c == G7_MSE_WHEEL_UP ? 1 : -1));
             }
         } else if (c == G7_MSE_CUR_UP) {
-            o->mouse_dy = (int16_t)(o->mouse_dy - G7_REMAP_CURSOR);
+            o->mouse_dy = (int16_t)(o->mouse_dy - r->cur_step);
         } else if (c == G7_MSE_CUR_DOWN) {
-            o->mouse_dy = (int16_t)(o->mouse_dy + G7_REMAP_CURSOR);
+            o->mouse_dy = (int16_t)(o->mouse_dy + r->cur_step);
         } else if (c == G7_MSE_CUR_LEFT) {
-            o->mouse_dx = (int16_t)(o->mouse_dx - G7_REMAP_CURSOR);
+            o->mouse_dx = (int16_t)(o->mouse_dx - r->cur_step);
         } else if (c == G7_MSE_CUR_RIGHT) {
-            o->mouse_dx = (int16_t)(o->mouse_dx + G7_REMAP_CURSOR);
+            o->mouse_dx = (int16_t)(o->mouse_dx + r->cur_step);
         } else if (c == G7_MSE_SNIPER) {
             r->greq |= G7_GREQ_SNIPER;
         } else if (c == G7_MSE_GYRO_CLUTCH) {
@@ -552,6 +556,19 @@ void g7_remap_tick(g7_remap_t *r, uint32_t now, const g7_input_t *in, g7_output_
     r->events = 0;
     r->greq = 0;
     r->mac_level = 0;
+    /* Cursor keys move G7_REMAP_CURSOR counts per 10 ms of elapsed time, so
+     * their speed does not depend on the loop rate (notes/30). */
+    {
+        uint32_t dt = r->cur_valid ? now - r->cur_now : 10u;
+        if (dt > 50u) {
+            dt = 50u;
+        }
+        uint32_t acc = r->cur_frac + (uint32_t)G7_REMAP_CURSOR * dt;
+        r->cur_now = now;
+        r->cur_valid = 1u;
+        r->cur_step = (int16_t)(acc / 10u);
+        r->cur_frac = (uint8_t)(acc % 10u);
+    }
     o->gamepad_buttons = 0;
     o->kbd_modifiers = 0;
     o->kbd_key_count = 0;

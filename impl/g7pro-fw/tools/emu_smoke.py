@@ -8,7 +8,8 @@ words, parses the register summary and the requested memory dump, and checks:
   - RTOS tick counter advanced
   - key scan ran, raw scan words match the injected --key1/--key2
   - debounced logical key mask is populated
-  - PLED heartbeat matches the scan count formula (toggles every 100 scans)
+  - PLED heartbeat toggled and its state matches the toggle count (time-based
+    since 2027-01-01, every 1000 ms of jiffies; was every 100 scans)
   - crash-loop guard initialized (boot 1, run cleared after G7_STABLE_SCANS)
   - read-only EEPROM probe reports ABSENT with bounded I2C timeouts and no dump
   - USB CDC start is emulated as success without ever touching unmodeled MMIO
@@ -163,8 +164,9 @@ def main() -> int:
     # ~7.5M steps for 300 scans and the log task's stable line (2026-12-22:
     # more console/log-task work pushed it past 7.5M; 9M leaves margin;
     # 2026-12-25: power + rumble ticks landed exactly on 300 scans at 9M,
-    # so 10M).
-    ap.add_argument("--steps", type=int, default=10_000_000)
+    # so 10M; 2026-12-31: app-loop section timers (CDC `ble`) left 289 scans
+    # at 10M, so 11M).
+    ap.add_argument("--steps", type=int, default=11_000_000)
     # Home (bit18) + Options (bit20) clear: the early UBOOT combo check would
     # otherwise enter the bootloader before the scheduler starts.  Trigger-stop
     # switches (bits 29/30) clear too: with M (bit22) set they would fire the
@@ -199,6 +201,7 @@ def main() -> int:
         "g7_key1_logical",
         "g7_key_scan_count",
         "g7_pled_state",
+        "g7_pled_toggles",
         "g7_boot_run",
         "g7_boot_count",
         "g7_boot_rst_src",
@@ -361,7 +364,8 @@ def main() -> int:
               and v["g7_log_flush_calls"] > 0
               and all(line in ring_bytes for line in required_log_lines))
 
-    expected_pled = 1 if (scans // 100) % 2 == 0 else 0
+    pled_toggles = v["g7_pled_toggles"]
+    expected_pled = 1 if pled_toggles % 2 == 0 else 0   # starts on (1), first toggle at once
     board_pin_mask = (1 << 1) | (1 << 14)
     checks = list(elf_checks) + [
         ("PORTA board power/rail pins (PA1=0, PA14=1 outputs)",
@@ -374,7 +378,8 @@ def main() -> int:
         ("key2_raw matches --key2", key2_raw == args.key2, hex(key2_raw)),
         ("key scan ran", scans > 0, scans),
         ("debounced logical mask non-zero", key1_logical != 0, hex(key1_logical)),
-        ("PLED heartbeat", pled == expected_pled, f"{pled} (want {expected_pled})"),
+        ("PLED heartbeat", pled_toggles >= 1 and pled == expected_pled,
+         f"{pled} after {pled_toggles} toggles (want {expected_pled}, >= 1 toggle)"),
         ("guard boot count", boot_count == 1, boot_count),
         ("guard run cleared after stable scans", guard_cleared == 1 and boot_run == 0,
          f"cleared={guard_cleared} run={boot_run}"),

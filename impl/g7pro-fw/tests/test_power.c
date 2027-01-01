@@ -78,6 +78,8 @@ int main(void)
     in.connected = 1;
     in.keep_on = 1;                 /* works on 5 V too */
     t = 1000u;
+    in.home_only = in.home_down = in.activity = 0;
+    CHECK(run(&p, &t, 100u, &in, &at) == G7_PWR_OFF_NONE);       /* Home up since boot */
     in.home_only = in.home_down = in.activity = 1;
     CHECK(run(&p, &t, G7_PWR_HOME_OFF_MS - 10u, &in, &at) == G7_PWR_OFF_NONE);
     CHECK(!g7_power_armed(&p));
@@ -88,6 +90,23 @@ int main(void)
     uint32_t rel = t;
     CHECK(run(&p, &t, 1000u, &in, &at) == G7_PWR_OFF_HOME);
     CHECK(at - rel >= G7_PWR_RELEASE_MS && at - rel < G7_PWR_RELEASE_MS + 20u);
+
+    /* The press that woke the pad, held on (people hold Home to turn a pad
+     * on): not an off request, however long; the next hold after a release
+     * is. */
+    g7_power_init(&p);
+    in.connected = 1;
+    in.keep_on = 0;
+    t = 1000u;
+    in.home_only = in.home_down = in.activity = 1;
+    CHECK(run(&p, &t, 8000u, &in, &at) == G7_PWR_OFF_NONE && !g7_power_armed(&p));
+    in.home_only = in.home_down = in.activity = 0;
+    CHECK(run(&p, &t, 2000u, &in, &at) == G7_PWR_OFF_NONE && !g7_power_armed(&p));
+    in.home_only = in.home_down = in.activity = 1;
+    CHECK(run(&p, &t, G7_PWR_HOME_OFF_MS + 20u, &in, &at) == G7_PWR_OFF_NONE && g7_power_armed(&p));
+    in.home_only = in.home_down = in.activity = 0;
+    CHECK(run(&p, &t, 1000u, &in, &at) == G7_PWR_OFF_HOME);
+    in.keep_on = 1;
 
     /* Home in a combo (not alone) never arms; a short press never arms. */
     g7_power_init(&p);
@@ -199,6 +218,78 @@ int main(void)
         w.connected = 1;
         CHECK(run(&p, &t, 60000u, &w, &at) == G7_PWR_OFF_NONE);
         CHECK(g7_power_reason_name(G7_PWR_OFF_WIRED)[0] == 's');
+    }
+
+    /* Power-on by Home: hold G7_PWR_ON_HOLD_MS from boot, else back off. */
+    {
+        g7_power_t p;
+        uint32_t now;
+        int r = 0;
+        /* Not a Home wake: on at once. */
+        g7_power_init(&p);
+        CHECK(!g7_power_waking(&p));
+        CHECK(g7_power_wake_step(&p, 0u, 0) == G7_PWR_WAKE_ON);
+        /* Held through: HOLD until 2 s (debounce shows it at 40 ms), then ON. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 0);
+        CHECK(g7_power_waking(&p));
+        for (now = 180u; now < 220u; now += 10u) {
+            CHECK(g7_power_wake_step(&p, now, 0) == G7_PWR_WAKE_HOLD);
+        }
+        for (now = 220u; now < G7_PWR_ON_HOLD_MS; now += 10u) {
+            r = g7_power_wake_step(&p, now, 1);
+            if (r != G7_PWR_WAKE_HOLD) {
+                break;
+            }
+        }
+        CHECK(r == G7_PWR_WAKE_HOLD && now == G7_PWR_ON_HOLD_MS);
+        CHECK(g7_power_wake_step(&p, now, 1) == G7_PWR_WAKE_ON);
+        CHECK(!g7_power_waking(&p));
+        /* ON stays ON: letting go afterwards is not an off. */
+        CHECK(g7_power_wake_step(&p, now + 10u, 0) == G7_PWR_WAKE_ON);
+        /* Let go at 1.9 s: OFF. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 0);
+        CHECK(g7_power_wake_step(&p, 200u, 1) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, 1900u, 1) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, 1910u, 0) == G7_PWR_WAKE_OFF);
+        CHECK(g7_power_waking(&p));
+        /* A tap that ended during boot (never seen down): OFF at 500 ms. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 0);
+        CHECK(g7_power_wake_step(&p, 180u, 0) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, G7_PWR_ON_SEEN_MS - 10u, 0) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, G7_PWR_ON_SEEN_MS, 0) == G7_PWR_WAKE_OFF);
+        /* Wraparound-safe: t0 near the top of the counter. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0xFFFFFF00u, 0);
+        CHECK(g7_power_wake_step(&p, 0x00000100u, 1) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, 0xFFFFFF00u + G7_PWR_ON_HOLD_MS, 1) == G7_PWR_WAKE_ON);
+        CHECK(g7_power_reason_name(G7_PWR_OFF_TAP)[0] == 'H');
+        CHECK(g7_power_wake_by(&p) == G7_PWR_WAKE_BY_HOME);
+        /* 5 V bit too (0x06): never seen down = a plug-in, on at 500 ms. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 1);
+        CHECK(g7_power_wake_step(&p, 180u, 0) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, G7_PWR_ON_SEEN_MS, 0) == G7_PWR_WAKE_ON);
+        CHECK(g7_power_wake_by(&p) == G7_PWR_WAKE_BY_PLUG);
+        CHECK(!g7_power_waking(&p));
+        /* ... but a press seen down still has to be held. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 1);
+        CHECK(g7_power_wake_step(&p, 200u, 1) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, 1200u, 0) == G7_PWR_WAKE_OFF);
+        CHECK(g7_power_wake_by(&p) == G7_PWR_WAKE_BY_TAP);
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 1);
+        CHECK(g7_power_wake_step(&p, 200u, 1) == G7_PWR_WAKE_HOLD);
+        CHECK(g7_power_wake_step(&p, G7_PWR_ON_HOLD_MS, 1) == G7_PWR_WAKE_ON);
+        CHECK(g7_power_wake_by(&p) == G7_PWR_WAKE_BY_HOME);
+        /* Battery tap never seen: TAP. */
+        g7_power_init(&p);
+        g7_power_wake_begin(&p, 0u, 0);
+        CHECK(g7_power_wake_step(&p, G7_PWR_ON_SEEN_MS, 0) == G7_PWR_WAKE_OFF);
+        CHECK(g7_power_wake_by(&p) == G7_PWR_WAKE_BY_TAP);
     }
 
     printf("test_power: %d checks, %d failed\n", checks, failed);

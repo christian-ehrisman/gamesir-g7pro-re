@@ -229,7 +229,7 @@ static void g7_key_phase(u8 phase)
     default:
         break;
     }
-    delay(20);
+    delay(G7_DELAY_24M(20));
 }
 
 static void g7_board_pins_init(void)
@@ -289,7 +289,7 @@ void g7_board_key_scan(uint32_t *key1, uint32_t *key2)
 
     /* Stock prologue: PA13 output high; stick-disabled path delays 200. */
     pin_output_high(g7_porta, G7_BIT(13));
-    delay(200);
+    delay(G7_DELAY_24M(200));
 
     /* Pre-phase direct pin reads (PB1/PB2/PR0/PA15 high, PB11 low). */
     if (pin_level(g7_portb, G7_BIT(1)))

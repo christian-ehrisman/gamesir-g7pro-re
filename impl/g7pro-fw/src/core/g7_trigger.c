@@ -117,6 +117,14 @@ static void start_live(g7_trigger_t *t, uint16_t v)
 
 uint16_t g7_trigger_feed(g7_trigger_t *t, uint16_t v)
 {
+    return g7_trigger_feed_ms(t, v, t->last_valid ? t->last_ms + 10u : 0u);
+}
+
+uint16_t g7_trigger_feed_ms(g7_trigger_t *t, uint16_t v, uint32_t now_ms)
+{
+    uint32_t prev_ms = t->last_valid ? t->last_ms : now_ms - 10u;
+    t->last_ms = now_ms;
+    t->last_valid = 1u;
     if (!t->ready) {
         /* Stock warm-up b[T+43]: the first 8 samples report 0. */
         if (++t->warm >= 8u) {
@@ -138,12 +146,18 @@ uint16_t g7_trigger_feed(g7_trigger_t *t, uint16_t v)
      * follow after a short persistence (stock uncalibrated path rebases
      * after 51 samples; we do it for every calibration source). */
     if (v > t->rest) {
-        if (++t->up_ticks >= G7_TRIG_UP_TICKS) {
+        /* above rest for G7_TRIG_UP_MS, counted from the last sample that was
+         * not (at 10 ms samples: the 10th in a row, as before) */
+        if (!t->up_on) {
+            t->up_on = 1u;
+            t->up_t0 = prev_ms;
+        }
+        if (now_ms - t->up_t0 >= G7_TRIG_UP_MS) {
             t->rest = v;
-            t->up_ticks = 0;
+            t->up_on = 0u;
         }
     } else {
-        t->up_ticks = 0;
+        t->up_on = 0u;
     }
     /* Uncalibrated: extend the range to the deepest press seen (stock
      * 0x1e16b5c: h[T+6] = v while b[T+0] == 0). */

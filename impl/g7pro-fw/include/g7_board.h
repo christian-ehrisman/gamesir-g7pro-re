@@ -82,6 +82,21 @@
 #define G7_I2C_SCL_PIN        G7_PIN(G7_PORT_B, 4u)   /* PB4 */
 #define G7_I2C_SDA_PIN        G7_PIN(G7_PORT_B, 6u)   /* PB6 */
 #define G7_I2C_HZ             480000u
+/* IMU transfers only (the EEPROM keeps G7_I2C_HZ): nominal 1 MHz, the
+ * LSM6DSV16B maximum.  Measured 2027-01-01: a byte takes ~21 nominal clock
+ * periods + 6 us, so the real SCL is below nominal; 12-byte read 765 -> 420 us,
+ * 0 errors (notes/30, physical-compensation register). */
+#define G7_I2C_IMU_HZ         1000000u
+
+/* CPU (sys/hsb) clock, set once at boot by clk_early_init() and never changed
+ * at runtime (the FreeRTOS tick is programmed from it once).  48 MHz since
+ * 2027-01-01 (was 24): JieLi's BR23 keyboard board runs BT at 48 MHz
+ * (CONFIG_BT_NORMAL_HZ), the app loop was CPU bound (notes/30).  The lsb clock
+ * (I2C, SPI, ADC, MCPWM; SDK limit 32 MHz) stays 24 MHz: hsb/2.  g7_bt_start()
+ * checks sys against this value instead of the SDK demo board's BT_NORMAL_HZ. */
+#define G7_SYS_HZ             48000000u
+/* delay() is a CPU-cycle loop: count that takes as long as n did at 24 MHz. */
+#define G7_DELAY_24M(n)       ((n) * (G7_SYS_HZ / 24000000u))
 #define G7_EEPROM_ADDR_W      0xA0u                   /* 7-bit 0x50 */
 #define G7_EEPROM_ADDR_R      0xA1u
 #define G7_EEPROM_SENSOR_REC  0x1840u                 /* len 3 */

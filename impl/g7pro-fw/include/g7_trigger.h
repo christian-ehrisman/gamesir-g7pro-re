@@ -61,7 +61,7 @@
 
 /* Drift handling (ours, on top of stock). */
 #define G7_TRIG_LIVE_MARGIN   32u    /* deadband below the tracked rest */
-#define G7_TRIG_UP_TICKS      10u    /* released-further persistence */
+#define G7_TRIG_UP_MS         100u   /* released-further persistence (10 samples at 10 ms) */
 #define G7_TRIG_CM_BAND       200u   /* common-mode re-zero window (50 raw) */
 #define G7_TRIG_CM_MATCH      28u    /* |d1 - d2| for "same" drift (7 raw) */
 #define G7_TRIG_CM_STILL      8u     /* stationary band */
@@ -89,7 +89,9 @@ typedef struct {
     uint16_t value;
     /* live reference points actually used */
     uint16_t rest, full;
-    uint16_t up_ticks;
+    uint8_t  up_on;          /* above the tracked rest since up_t0 */
+    uint8_t  last_valid;
+    uint32_t up_t0, last_ms; /* last sample not above rest; previous sample */
     /* common-mode drift detector */
     uint16_t cm_ref;
     uint32_t cm_t0;
@@ -119,8 +121,10 @@ uint16_t g7_trigger_transform(uint16_t raw);
  * full + 144; each segment is 1/5 of 0..1023. v >= rest -> 0. */
 uint16_t g7_trigger_linearize(uint16_t rest, uint16_t full, uint16_t v);
 
-/* Feed one transformed sample (mean of a burst); returns the linearised
- * 0..1023 travel (0 during the 8-tick warm-up). */
+/* Feed one transformed sample (mean of a burst) taken at now_ms; returns the
+ * linearised 0..1023 travel (0 during the 8-sample warm-up). */
+uint16_t g7_trigger_feed_ms(g7_trigger_t *t, uint16_t v, uint32_t now_ms);
+/* Same, samples 10 ms apart (the original tick; host tests). */
 uint16_t g7_trigger_feed(g7_trigger_t *t, uint16_t v);
 
 /* Drift re-zero (call once per tick): both triggers sunk alike (common

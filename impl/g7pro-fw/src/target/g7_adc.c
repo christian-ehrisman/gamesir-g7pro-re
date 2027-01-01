@@ -40,9 +40,55 @@ int g7_adc_read(u32 ch)
     return g7_adc_read_dly(ch, g7_adc_delay);
 }
 
+/* Clock divider CON[2:0] on the 24 MHz ADC source: 6 = /96 (250 kHz, the SDK
+ * value, 74 us per conversion), 4 = /48, 3 = /24 (1 MHz, the SDK's unused
+ * get_adc_div() target, 26 us), 2 = /12.  Only the trigger scan uses
+ * g7_adc_trig_div (CDC `trig div`, `trig bench div`); PMU/VBAT reads keep the
+ * SDK divider.  Trigger default 3 since 2027-01-01: same readings as 6 at rest
+ * and at full press (notes/30, physical-compensation register), and the
+ * trigger scan drops from ~1.8 to ~0.9 ms per loop pass. */
+#define G7_ADC_DIV_SDK  6u
+#define G7_ADC_DIV_TRIG 3u
+#define G7_ADC_HZ_SDK   250000u     /* /96 at 24 MHz */
+#define G7_ADC_HZ_TRIG  1000000u    /* /24 at 24 MHz */
+u32 g7_adc_trig_div = G7_ADC_DIV_TRIG;
+static u32 g7_adc_div_sdk = G7_ADC_DIV_SDK;
+
+extern int clk_get(const char *name);
+
+/* Smallest CON[2:0] code whose ADC clock is <= max_hz (SDK get_adc_div table). */
+static u32 g7_adc_div_for(u32 src_hz, u32 max_hz)
+{
+    static const uint8_t div[8] = {1u, 6u, 12u, 24u, 48u, 72u, 96u, 128u};
+    for (u32 c = 1u; c < 8u; c++) {
+        if (src_hz / div[c] <= max_hz) {
+            return c;
+        }
+    }
+    return 7u;
+}
+
+/* The ADC runs from the lsb clock (clk_get("adc") == clk_get("lsb")); keep the
+ * conversion clock the same if the lsb clock ever changes.  Called once by
+ * app_core before the first trigger/PMU read; 24 MHz gives 6 and 3. */
+void g7_adc_clock_init(void)
+{
+    u32 hz = (u32)clk_get("adc");
+    if (hz == 0u || hz > 200000000u) {
+        return;             /* keep the 24 MHz defaults */
+    }
+    g7_adc_div_sdk = g7_adc_div_for(hz, G7_ADC_HZ_SDK);
+    g7_adc_trig_div = g7_adc_div_for(hz, G7_ADC_HZ_TRIG);
+}
+
 int g7_adc_read_dly(u32 ch, u32 delay)
 {
-    u32 con = 0x6u                 /* clock divider (SDK "div 96") */
+    return g7_adc_conv(ch, delay, g7_adc_div_sdk);
+}
+
+int g7_adc_conv(u32 ch, u32 delay, u32 div)
+{
+    u32 con = (div & 0x7u)         /* clock divider */
             | (1u << 3)
             | ((delay & 0xFu) << 12)
             | ((ch & 0xFu) << 8);
@@ -73,6 +119,21 @@ int g7_adc_read_dly(u32 ch, u32 delay)
         g7_adc_miss = 0;
     }
     return r;
+}
+
+int g7_adc_read_avg_trig(u32 ch, u32 n)
+{
+    u32 sum = 0, ok = 0;
+    u32 div = g7_adc_trig_div;
+    (void)g7_adc_conv(ch, g7_adc_delay, div);   /* discard: first sample after a mux switch */
+    for (u32 i = 0; i < n; i++) {
+        int v = g7_adc_conv(ch, g7_adc_delay, div);
+        if (v >= 0) {
+            sum += (u32)v;
+            ok++;
+        }
+    }
+    return ok ? (int)((sum + ok / 2u) / ok) : -1;
 }
 
 int g7_adc_read_avg(u32 ch, u32 n)

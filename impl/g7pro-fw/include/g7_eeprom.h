@@ -63,5 +63,6 @@ int g7_eeprom_dump_all(void);
 
 /* Re-run init + probe + sensor read and log live I2C diagnostics. */
 void g7_iic_diag(void);
+void g7_iic_baud_console(const char *args);   /* CDC `iic baud [n]` (IMU only) */
 
 #endif /* G7_EEPROM_H */

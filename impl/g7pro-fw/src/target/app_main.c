@@ -52,6 +52,7 @@ extern void tick_timer_init(void);
 extern void sys_timer_init(void);
 extern int __crc16_mutex_init(void);
 extern int clk_early_init(u8 sys_in, u32 input_freq, u32 out_freq);
+void g7_clk_log(void);
 extern void clk_init_osc_ldos(u8 ldos);
 extern void clk_init_osc_cap(u8 sel_l, u8 sel_r);
 extern void clk_voltage_init(u8 mode, u8 sys_dvdd, u8 pwr_mode, u8 vdc13);
@@ -205,6 +206,9 @@ struct g7_noinit {
     u32 sw_sim_raw;      /* ADC value fed instead of the switch */
     u32 sw_sim_real;     /* real position when it was set */
     u32 sw_sim_boots;    /* restarts left */
+    /* Bluetooth identity for the next BT start (appended; CDC `bt id`). */
+    u32 bt_id_magic;     /* == G7_BTID_MAGIC: bt_id is valid */
+    u32 bt_id;           /* index into g7_bt_idents (g7_bt.c), 0 = GameSir */
 };
 
 /* Snapshot of the previous boot's btmark state, taken in g7_guard_boot()
@@ -354,10 +358,10 @@ static void g7_mode_decide(void)
         g7_nv.sw_sim_magic = 0u;
         g7_log("mode: switch simulation expired");
     }
-    g7_mode = g7_mode_boot(g7_sw.pos, ext, g7_power_boot_wkup, from_switch);
+    g7_mode = g7_mode_boot(g7_sw.pos, ext, g7_power_wake_eff(), from_switch);
     g7_sw_acted = g7_sw.pos;
     g7_log("mode: %s (switch %s, 5 V %u, wake 0x%02x%s)", g7_mode_name(g7_mode),
-           g7_modesw_name(g7_sw.pos), (unsigned)ext, (unsigned)g7_power_boot_wkup,
+           g7_modesw_name(g7_sw.pos), (unsigned)ext, (unsigned)g7_power_wake_eff(),
            from_switch ? ", after a switch move" : "");
     if (g7_mode == G7_MODE_WIRED) {
         g7_wired_t0 = (u32)jiffies_msec();
@@ -418,6 +422,23 @@ void g7_bt_auto_set(int on)
 int g7_bt_auto_enabled(void)
 {
     return g7_nv.bt_auto_off != G7_BTAUTO_OFF_MAGIC;
+}
+
+/* CDC `bt id <tag>`: Bluetooth identity for the next BT start.  Survives
+ * soft/WDT resets (.g7_noinit); a power cycle fails the magic, so 0. */
+#define G7_BTID_MAGIC 0x67374944u /* "G7ID" */
+#define G7_BTID_MAX   16u
+
+void g7_bt_id_set(unsigned id)
+{
+    g7_nv.bt_id = id;
+    g7_nv.bt_id_magic = id ? G7_BTID_MAGIC : 0u;
+}
+
+unsigned g7_bt_id_get(void)
+{
+    return (g7_nv.bt_id_magic == G7_BTID_MAGIC && g7_nv.bt_id < G7_BTID_MAX)
+               ? (unsigned)g7_nv.bt_id : 0u;
 }
 
 /* Autostart policy: skip once when the previous boot had BT armed
@@ -573,6 +594,12 @@ static void g7_guard_boot(void)
     }
 }
 
+void g7_guard_clear_run(void)
+{
+    g7_nv.run = 0;
+    g7_boot_run = 0;
+}
+
 static void g7_guard_mark_stable(void)
 {
     g7_nv.run = 0;
@@ -618,11 +645,11 @@ static void __attribute__((noinline)) g7_setup_arch(void)
                      G7_PWR_LDO15, G7_VDC13_VOL_SEL_140V);
     /* FreeRTOS programs TTMR_PRD from clk_get("sys") once at scheduler start
      * and USB/BR23 BT share the 48 MHz PLL independent of the sys clock.
-     * Standard HID boards boot at 24 MHz and never switch sys clock once the
-     * tick timer and USB are live; do the same so BT runs at BT_NORMAL_HZ
-     * from power-up without a runtime PLL switch (which would also slow the
-     * 10 ms OS tick 4x and could kill the active USB CDC link). */
-    clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000u, 24000000u);
+     * Boot straight at G7_SYS_HZ (48 MHz) and never switch the sys clock once
+     * the tick timer and USB are live: a runtime PLL switch would re-scale
+     * the 10 ms OS tick and could kill the active USB CDC link.  Runs after
+     * g7_board_isp_combo() above, so the power-on UBOOT combo is unaffected. */
+    clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000u, G7_SYS_HZ);
     g7_crumb(2);
 
     /* Match stock setup_arch order: tick/sys timers (sys_timer_init sets up
@@ -747,10 +774,193 @@ static void g7_logical_to_input(uint32_t logical, g7_input_t *in)
     in->rt = g7_trig_hid(1);
 }
 
+extern int g7_bt_report_xb(void); /* `bt id vizier` toward a BT host (g7_bt.c) */
+/* LE test build (g7_bt.c, G7_BLE=1); stubs in the normal and emulator images. */
+extern int g7_ble_connected(void);
+extern int g7_ble_send_gamepad(const uint8_t *rpt, uint16_t len);
+volatile uint8_t g7_ble_bench;     /* CDC `ble bench 0|1` */
+volatile uint8_t g7_ble_cbench;    /* CDC `ble cbench 0|1` (Classic link timing) */
+volatile uint32_t g7_loop_hist[6];  /* app loop work ms <1 <2 <4 <8 <16 >=16 (CDC `ble`) */
+/* Summed ms per app loop section (CDC `ble`): keys, trig, stick, led, imu,
+ * engine, send, rest.  1 ms clock, so only the averages over many passes mean much. */
+volatile uint32_t g7_prof_ms[8];
+/* File statics + noinline: locals here pushed g7_app_core_task's frame past
+ * [sp+0x80], which pi32emu cannot execute (preflight emu-test). */
+static uint32_t g7_prof_t, g7_loop_t0;
+
+static void __attribute__((noinline)) g7_prof_mark(int i)
+{
+    uint32_t n = (uint32_t)jiffies_msec();
+    g7_prof_ms[i] += n - g7_prof_t;
+    g7_prof_t = n;
+}
+
+static void __attribute__((noinline)) g7_prof_loop_start(void)
+{
+    g7_loop_t0 = g7_prof_t = (uint32_t)jiffies_msec();
+}
+
+static void __attribute__((noinline)) g7_prof_loop_end(void)
+{
+    g7_prof_mark(7);
+    uint32_t w = g7_prof_t - g7_loop_t0;
+    g7_loop_hist[w < 1u ? 0 : w < 2u ? 1 : w < 4u ? 2 : w < 8u ? 3 : w < 16u ? 4 : 5]++;
+}
+
+/* ---- App loop period (CDC `loop`, notes/30) -----------------------------
+ * 2/4/6/8 ms (default 4 since 2027-01-01): the SDK usr_timer (timer1_isr,
+ * 2 ms base, ISR context) posts a semaphore every N ms; a pass that overruns
+ * starts the next one at once.  Only once the boot guard has cleared and a
+ * host is connected (BT link up, or the USB gamepad opened in wired mode):
+ * boot, pairing, charging and idle keep the 10 ms OS tick (os_time_dly(1)),
+ * so the guard's 300 scans stay ~3 s and no battery goes to a loop with
+ * nothing to send.  0 = always the OS tick.  The pend has a 2-tick (20 ms)
+ * fallback, so a dead timer can never stop this watchdog-feeding loop.
+ * Everything timed in the loop is in milliseconds, not passes (notes/30). */
+#define G7_LOOP_DEFAULT_MS 4u
+extern int os_sem_create(void *sem, int cnt);
+extern int os_sem_pend(void *sem, int timeout);
+extern int os_sem_post(void *sem);
+extern uint16_t usr_timer_add(void *priv, void (*func)(void *priv), uint32_t msec,
+                              uint8_t priority);
+static uint32_t g7_loop_sem[24];   /* OS_SEM = StaticSemaphore_t: 80 B, align 4 (measured) */
+static volatile uint8_t g7_loop_ms = G7_LOOP_DEFAULT_MS, g7_loop_div = G7_LOOP_DEFAULT_MS / 2u;
+static volatile uint8_t g7_loop_cnt, g7_loop_pending, g7_loop_fast;
+static uint8_t g7_loop_timer_on;
+static volatile uint32_t g7_loop_posts, g7_loop_timeouts;
+
+static void g7_loop_timer_cb(void *priv)
+{
+    (void)priv;
+    if (g7_loop_ms == 0u || ++g7_loop_cnt < g7_loop_div) {
+        return;
+    }
+    g7_loop_cnt = 0u;
+    if (!g7_loop_pending) {
+        g7_loop_pending = 1u;
+        g7_loop_posts++;
+        (void)os_sem_post(g7_loop_sem);
+    }
+}
+
+/* A host that takes reports is connected (see the comment above). */
+static int __attribute__((noinline)) g7_loop_host_up(void)
+{
+    if (!g7_guard_cleared) {
+        return 0;
+    }
+    if (g7_mode == G7_MODE_WIRED) {
+        return g7_usb_hid_ready();
+    }
+    return g7_bt_started && g7_bt_connected();
+}
+
+static void __attribute__((noinline)) g7_loop_wait(void)
+{
+    g7_loop_fast = (uint8_t)(g7_loop_ms != 0u && g7_loop_host_up());
+    if (g7_loop_fast) {
+        if (!g7_loop_timer_on) {        /* created here, by app_core only */
+            (void)os_sem_create(g7_loop_sem, 0);
+            (void)usr_timer_add(NULL, g7_loop_timer_cb, 2u, 1u);
+            g7_loop_timer_on = 1u;
+        }
+        if (os_sem_pend(g7_loop_sem, 2) != 0) {
+            g7_loop_timeouts++;
+        }
+        g7_loop_pending = 0u;   /* a post during the next pass = run again at once */
+    } else {
+        os_time_dly(1);
+    }
+}
+
+extern volatile uint8_t g7_ble_cbench;
+extern volatile uint32_t g7_key_scan_count;
+extern uint32_t g7_bt_send_ms, g7_bt_send_n;
+
+static int g7_loop_word(const char *a, const char *w)
+{
+    while (*w) {
+        if (*a++ != *w++) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Clock tree as the SDK reports it (boot log and CDC `clk`).  The ADC,
+ * MCPWM and SPI names return the lsb clock; "timer" is the usr_timer source. */
+extern int clk_get(const char *name);
+extern u32 clock_get_hsb_freq(void);
+void g7_clk_log(void)
+{
+    /* kHz keeps the line under G7_LOG_LINE. */
+    g7_log("clk kHz: sys=%u hsb=%u lsb=%u adc=%u uart=%u timer=%u want=%u",
+           (unsigned)clk_get("sys") / 1000u, (unsigned)clock_get_hsb_freq() / 1000u,
+           (unsigned)clk_get("lsb") / 1000u, (unsigned)clk_get("adc") / 1000u,
+           (unsigned)clk_get("uart") / 1000u, (unsigned)clk_get("timer") / 1000u,
+           (unsigned)(G7_SYS_HZ / 1000u));
+}
+
+void g7_loop_console(const char *a)
+{
+    while (*a == ' ' || *a == '\t') {
+        a++;
+    }
+    if (g7_loop_word(a, "reset")) {
+        for (int i = 0; i < 8; i++) {
+            g7_prof_ms[i] = 0u;
+        }
+        for (int i = 0; i < 6; i++) {
+            g7_loop_hist[i] = 0u;
+        }
+        g7_bt_send_ms = g7_bt_send_n = 0u;
+        g7_loop_posts = g7_loop_timeouts = 0u;
+    } else if (g7_loop_word(a, "bench")) {
+        g7_ble_cbench = (a[5] == ' ' && a[6] == '1') ? 1u : 0u;
+        g7_log("loop: Classic bench %s (zero-motion mouse report every pass, sequence in the pad byte)",
+               g7_ble_cbench ? "on" : "off");
+        return;
+    } else if (*a >= '0' && *a <= '9') {
+        unsigned ms = 0;
+        while (*a >= '0' && *a <= '9') {
+            ms = ms * 10u + (unsigned)(*a++ - '0');
+        }
+        if (ms != 0u && (ms < 2u || ms > 8u || (ms & 1u))) {
+            g7_log("loop: period must be 0 (OS tick) or 2, 4, 6, 8 ms");
+            return;
+        }
+        g7_loop_cnt = 0u;
+        g7_loop_div = (uint8_t)(ms / 2u);
+        g7_loop_ms = (uint8_t)ms;
+    }
+    g7_log("loop: period %u ms with a host, now %s (0 = always the 10 ms OS tick)",
+           (unsigned)g7_loop_ms, g7_loop_fast ? "on the timer" : "on the OS tick");
+    g7_log("loop: passes %lu at %lu ms, posts %lu, timeouts %lu",
+           (unsigned long)g7_key_scan_count, (unsigned long)jiffies_msec(),
+           (unsigned long)g7_loop_posts, (unsigned long)g7_loop_timeouts);
+    g7_log("loop: work ms <1:%lu <2:%lu <4:%lu <8:%lu <16:%lu >=16:%lu",
+           (unsigned long)g7_loop_hist[0], (unsigned long)g7_loop_hist[1],
+           (unsigned long)g7_loop_hist[2], (unsigned long)g7_loop_hist[3],
+           (unsigned long)g7_loop_hist[4], (unsigned long)g7_loop_hist[5]);
+    g7_log("loop: ms keys %lu trig %lu stick %lu led %lu imu %lu engine %lu send %lu rest %lu",
+           (unsigned long)g7_prof_ms[0], (unsigned long)g7_prof_ms[1],
+           (unsigned long)g7_prof_ms[2], (unsigned long)g7_prof_ms[3],
+           (unsigned long)g7_prof_ms[4], (unsigned long)g7_prof_ms[5],
+           (unsigned long)g7_prof_ms[6], (unsigned long)g7_prof_ms[7]);
+    g7_log("loop: Classic send ms/calls %lu/%lu, trig div %lu",
+           (unsigned long)g7_bt_send_ms, (unsigned long)g7_bt_send_n,
+           (unsigned long)g7_adc_trig_div);
+}
+static uint8_t g_rpt_xb;           /* set per send pass: BT, not the USB cable */
+
 static void g7_encode_report(uint32_t idx, const g7_output_t *out, uint8_t *buf)
 {
     if (idx == 0u) {
-        g7_hid_gamepad_report(out, buf);
+        if (g_rpt_xb) {
+            g7_hid_gamepad_report_xb(out, buf);
+        } else {
+            g7_hid_gamepad_report(out, buf);
+        }
     } else if (idx == 1u) {
         g7_hid_consumer_report(out, buf);
     } else if (idx == 2u) {
@@ -869,9 +1079,21 @@ static void g7_apply_test_override(uint32_t now_ms, int up)
 /* Key-scan state exported for emulator memory dumps / diagnostics. */
 volatile uint32_t g7_key1_raw;
 volatile uint32_t g7_key2_raw;
-/* Mode switch (PC4 ADC chA ladder, notes/21), sampled every 5th scan. */
+/* Mode switch (PC4 ADC chA ladder, notes/21), sampled every 50 ms. */
 g7_modesw_t g7_sw = {G7_SW_UNKNOWN, G7_SW_UNKNOWN, 0, -1};
-#define G7_SW_EVERY     5u   /* scans (10 ms) per switch sample */
+#define G7_SW_EVERY_MS  50u  /* was every 5th scan of the 10 ms tick (notes/30) */
+static uint32_t g7_sw_next;
+
+/* Time-based cadences, independent of the loop rate (notes/30).  File
+ * statics + noinline keep g7_app_core_task's frame small (pi32emu). */
+static int __attribute__((noinline)) g7_sw_due(uint32_t now)
+{
+    if ((int32_t)(now - g7_sw_next) < 0) {
+        return 0;
+    }
+    g7_sw_next = now + G7_SW_EVERY_MS;
+    return 1;
+}
 volatile uint32_t g7_key1_changed;
 volatile uint32_t g7_key1_logical;
 volatile uint32_t g7_key_scan_count;
@@ -896,6 +1118,7 @@ static void __attribute__((noinline)) g7_periph_tick(uint32_t k1)
 {
     uint32_t now = (uint32_t)jiffies_msec();
     g7_stick_tick(k1, now);
+    g7_prof_mark(2);
     /* Ring (user rule 2026-12-26): solid = connected, blink = not, fast
      * blink = waiting to be paired. In the middle the cable is the link:
      * solid once the host opened the wired gamepad, blink while waiting,
@@ -911,11 +1134,55 @@ static void __attribute__((noinline)) g7_periph_tick(uint32_t k1)
         bt = G7_LED_BT_IDLE;            /* charging only: dark until Home */
     }
     /* LEDs only after the guard-stable mark (~3 s), like BT autostart: early
-     * boot stays exactly as before. */
-    if (g7_guard_cleared) {
+     * boot stays exactly as before.  Except a wake by Home: the ring is amber
+     * from the first tick while Home is held to turn on (g7_power). */
+    if (g7_guard_cleared || g7_power_led_early()) {
         g7_led_tick(now, bt);
+    }
+    g7_prof_mark(3);
+    if (g7_guard_cleared) {
         g7_imu_tick(now);                /* IMU init + sample (notes/19) */
     }
+    g7_prof_mark(4);
+}
+
+/* ~0.5 Hz PLED heartbeat (1 s on, 1 s off).  Trigger calibration blinks
+ * fast: toggles every 100 ms waiting for rest, every 200 ms sweeping. */
+static uint32_t g7_pled_last;
+volatile uint32_t g7_pled_toggles;   /* emu_smoke checks the heartbeat with it */
+static void __attribute__((noinline)) g7_pled_tick(uint32_t now)
+{
+    int cal = g7_trig_calibrating();
+    uint32_t period = cal == 1 ? 100u : cal == 2 ? 200u : 1000u;
+    if (g7_pled_last != 0u && now - g7_pled_last < period) {
+        return;
+    }
+    g7_pled_last = now ? now : 1u;
+    uint32_t on = (g7_pled_state != 0u) ? 0u : 1u;
+    g7_pled_state = on;
+    g7_pled_toggles++;
+    g7_board_pled_set((int)on);
+}
+
+/* Runtime Home+Options: held for G7_COMBO_HOLD_MS, counted from the last scan
+ * without it (at the 10 ms tick: the 30th scan in a row, as before), so the
+ * hold does not shrink when the loop runs faster (notes/30). */
+#define G7_COMBO_HOLD_MS   300u
+#define G7_COMBO_MIN_SCANS 10u   /* a stalled pass cannot stand in for the hold */
+static uint32_t g7_combo_t0, g7_combo_prev, g7_combo_n;
+static int __attribute__((noinline)) g7_combo_held(int held, uint32_t now)
+{
+    uint32_t prev = g7_combo_prev;
+    g7_combo_prev = now;
+    if (!held) {
+        g7_combo_n = 0u;
+        return 0;
+    }
+    if (g7_combo_n++ == 0u) {
+        /* the hold began after the previous scan; credit at most one 10 ms tick */
+        g7_combo_t0 = (prev == 0u || now - prev > 10u) ? now - 10u : prev;
+    }
+    return g7_combo_n >= G7_COMBO_MIN_SCANS && now - g7_combo_t0 >= G7_COMBO_HOLD_MS;
 }
 
 static void g7_app_core_task(void *arg)
@@ -986,6 +1253,8 @@ static void g7_app_core_task(void *arg)
     } else {
         g7_log("bt: autostart after guard-stable (btauto 0 to disable)");
     }
+    g7_clk_log();
+    g7_adc_clock_init();    /* ADC dividers from clk_get("adc") (lsb) */
     /* Hall triggers: stock factory calibration + our 0x1F80 record. */
     g7_trig_init();
     g7_stick_init();
@@ -993,10 +1262,10 @@ static void g7_app_core_task(void *arg)
     g7_power_boot();    /* 5 V detect, wake source, battery (notes/22) */
     g7_rumble_boot();   /* MCPWM rumble motors, all off (notes/23) */
     static uint32_t prev_k1 = 0xFFFFFFFFu;
-    static uint32_t combo_scans;
     uint32_t prev_k2 = 0xFFFFFFFFu;
     uint32_t watch_div = 0u;
     for (;;) {
+        g7_prof_loop_start();           /* loop work time + sections (CDC `ble`) */
         g7_wdt_kick();
         if ((++watch_div & 15u) == 0u) {
             g7_log_watch();             /* console health, ~every 160 ms */
@@ -1049,7 +1318,9 @@ static void g7_app_core_task(void *arg)
         uint32_t k2 = 0u;
         uint32_t changed;
 
+        g7_prof_mark(7);                /* watch/bt start bookkeeping -> rest */
         g7_board_key_scan(&k1, &k2);
+        g7_prof_mark(0);
         g7_key1_raw = k1;
         g7_key2_raw = k2;
         /* Hall triggers: nonzero output sets virtual key1 bits 12/13 like
@@ -1058,28 +1329,26 @@ static void g7_app_core_task(void *arg)
         changed = g7_key_debounce_step(&key_db, k1 |
             g7_trig_tick(k1, g7_key1_logical, (uint32_t)jiffies_msec()));
         g7_key1_changed = changed;
+        g7_prof_mark(1);
         /* Same task as the trigger ADC sampling above: never concurrent. */
-        if (g7_key_scan_count % G7_SW_EVERY == 0u &&
+        if (g7_sw_due((uint32_t)jiffies_msec()) &&
             g7_modesw_step(&g7_sw, g7_sw_sample())) {
             g7_mode_switch(g7_sw.pos);
         }
         g7_mode_tick();
         g7_key1_logical = g7_keys_logical_mask(key_db.accepted);
         g7_key1_accepted = key_db.accepted;
-        g7_periph_tick(k1);
+        g7_prof_mark(7);                /* mode switch/tick -> rest */
+        g7_periph_tick(k1);             /* stick/led/imu timed inside */
         g7_key_scan_count++;
         /* Runtime UBOOT safety net: holding Home+Options (the stock update
          * combo) for ~300 ms enters the bootloader even if it was missed at
          * power-on.  Normal boot still passes the early g7_board_isp_combo(). */
-        if ((k1 & 0x140000u) == 0x140000u) {
-            if (++combo_scans >= 30u) {
-                g7_nv.run = 0;
-                g7_boot_run = 0;
-                g7_crumb(0xB0);
-                g7_request_isp(G7_ISP_REASON_COMBO);
-            }
-        } else {
-            combo_scans = 0u;
+        if (g7_combo_held((k1 & 0x140000u) == 0x140000u, (uint32_t)jiffies_msec())) {
+            g7_nv.run = 0;
+            g7_boot_run = 0;
+            g7_crumb(0xB0);
+            g7_request_isp(G7_ISP_REASON_COMBO);
         }
         if (changed != 0u || k1 != prev_k1 || k2 != prev_k2) {
             g7_log("keys: raw1=%08x raw2=%x changed=%08x",
@@ -1116,6 +1385,7 @@ static void g7_app_core_task(void *arg)
          * in WIRED mode (switch in the middle; the same report bytes). */
         uint32_t now_ms = (uint32_t)jiffies_msec();
         g7_engine_step(now_ms);
+        g7_prof_mark(5);
         int wired_pad = g7_mode == G7_MODE_WIRED;
         if (g7_bt_started || wired_pad) {
             int up;
@@ -1140,6 +1410,7 @@ static void g7_app_core_task(void *arg)
                 }
             } else if ((wired_pad || !g7_bt_busy()) && !g7_power_off_pending()) {
                 int lq_clean = 1;      /* free link, nothing differed, nothing refused */
+                g_rpt_xb = (uint8_t)(!wired_pad && g7_bt_report_xb());
                 for (unsigned i = 0; i < G7_RPT_COUNT; i++) {
                     if (!wired_pad && g7_bt_busy()) {
                         break;
@@ -1167,6 +1438,41 @@ static void g7_app_core_task(void *arg)
             }
         }
 
+        g7_prof_mark(6);
+        /* LE test build (G7_BLE=1, notes/29): the gamepad also goes out as a
+         * BLE HID gamepad when a host has connected and encrypted.  `ble bench
+         * 1` sends every tick with a sequence number in the pad byte so the
+         * host side can measure arrival gaps and losses. */
+        if (g7_ble_connected() && g7_mode != G7_MODE_WIRED) {
+            static uint8_t ble_last[G7_HID_GAMEPAD_RPT_LEN];
+            static uint8_t ble_once, ble_seq;
+            uint8_t r[G7_HID_GAMEPAD_RPT_LEN];
+            g7_hid_gamepad_report_xb(&g_engine_out, r);
+            if (g7_ble_bench) {
+                r[G7_HID_GAMEPAD_RPT_LEN - 1u] = ble_seq;
+            }
+            if (g7_ble_bench || !ble_once || !g7_buf_equal(r, ble_last, sizeof(r))) {
+                if (g7_ble_send_gamepad(r, (uint16_t)sizeof(r)) == 0) {
+                    g7_buf_copy(ble_last, r, sizeof(r));
+                    ble_once = 1u;
+                    ble_seq++;
+                }
+            }
+        }
+
+        /* LE test build: `ble cbench 1` sends a zero-motion Classic mouse report
+         * every tick with a sequence in the pad byte (hosts ignore it) to time
+         * the Classic link next to LE traffic.  Test only: it also reports mouse
+         * buttons up. */
+        if (g7_ble_cbench && g7_mode != G7_MODE_WIRED) {
+            static uint8_t cb_seq;
+            uint8_t m[G7_HID_MOUSE_RPT_LEN] = {G7_HID_RID_MOUSE};
+            m[G7_HID_MOUSE_RPT_LEN - 1u] = cb_seq;
+            if (g7_bt_send(G7_HID_RID_MOUSE, &m[1], (uint16_t)(G7_HID_MOUSE_RPT_LEN - 1u)) == 0) {
+                cb_seq++;
+            }
+        }
+
         /* Host rumble (BT output report 3) and CDC motor tests. */
         g7_rumble_tick(now_ms);
 
@@ -1175,20 +1481,9 @@ static void g7_app_core_task(void *arg)
                       g_engine_out.mouse_dx != 0 || g_engine_out.mouse_dy != 0 ||
                       g_engine_out.wheel != 0);
 
-        /* ~1 Hz PLED heartbeat: scan runs once per 10 ms OS tick.  Trigger
-         * calibration blinks fast: 5 Hz waiting for rest, 2.5 Hz sweeping. */
-        uint32_t pled_div = 100u;
-        if (g7_trig_calibrating() == 1) {
-            pled_div = 10u;
-        } else if (g7_trig_calibrating() == 2) {
-            pled_div = 20u;
-        }
-        if ((g7_key_scan_count % pled_div) == 0u) {
-            uint32_t on = (g7_pled_state != 0u) ? 0u : 1u;
-            g7_pled_state = on;
-            g7_board_pled_set((int)on);
-        }
-        os_time_dly(1);
+        g7_pled_tick(now_ms);
+        g7_prof_loop_end();
+        g7_loop_wait();
     }
 }
 

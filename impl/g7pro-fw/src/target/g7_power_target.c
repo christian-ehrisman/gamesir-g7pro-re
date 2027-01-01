@@ -71,6 +71,7 @@ volatile u32 g7_bat_delay = 0xFu;   /* ADC start delay for the PMU mux (SDK valu
 volatile u32 g7_power_boot_wkup;    /* P3_WKUP_PND at boot */
 volatile u32 g7_power_off_req;      /* CDC `pwr off` */
 volatile u32 g7_power_idle_min = G7_PWR_IDLE_OFF_MIN_DEFAULT;
+static u8 g_wake_home;              /* this boot: woken by Home alone */
 static u8 g_stage;                  /* 0 on, 1 disconnecting, 2 settling */
 static u8 g_reason;
 static u32 g_t0, g_down_t0, g_resend_t;
@@ -85,6 +86,16 @@ int g7_power_off_pending(void)
     return g_stage != 0u;
 }
 
+int g7_power_led_early(void)
+{
+    return g_wake_home;
+}
+
+uint32_t g7_power_wake_eff(void)
+{
+    return g7_power_wake_by(&g_pw) == G7_PWR_WAKE_BY_HOME ? G7_WK_HOME : g7_power_boot_wkup;
+}
+
 void g7_power_boot(void)
 {
     /* PC03 as stock app_core 0x1e48bee: input, no pulls, digital. */
@@ -97,6 +108,19 @@ void g7_power_boot(void)
     g_ready = 1;
     g7_log("power: boot wkup_pnd=0x%02x ext5v=%u (wake: Home, 5 V; `pwr` for status)",
            (unsigned)g7_power_boot_wkup, (unsigned)g7_ext_power());
+    g7_log("power: wkup regs src|sub|en|edge=%08x", (unsigned)g7_wkup_regs());
+    /* A Home bit (0xff = not a wake): on only after the power-on hold,
+     * counted from boot.  With the 5 V bit as well it may be a plug-in
+     * (both read 0x06, HYPOTHESES #40): g7_power_wake_step decides. */
+    u32 wk = g7_power_boot_wkup;
+    if (wk != G7_WK_INVALID && (wk & G7_WK_HOME)) {
+        g_wake_home = 1u;
+        g7_power_wake_begin(&g_pw, 0u, (wk & G7_WK_5V) != 0u);
+        g7_led_power(G7_LED_PWR_WAKE);
+        g7_log("power: Home wake: on after %u ms held (ring amber)%s",
+               (unsigned)G7_PWR_ON_HOLD_MS,
+               (wk & G7_WK_5V) ? "; Home not down = a plug-in, on" : "");
+    }
 }
 
 static void bat_tick(u32 now)
@@ -160,6 +184,7 @@ static void __attribute__((noinline)) power_off_final(void)
     g7_log("power: off now (%s); wake with Home or by plugging in 5 V",
            g7_power_reason_name(g_reason));
     os_time_dly(5);                     /* let the log task send the line */
+    g7_guard_clear_run();               /* deliberate: not an unstable boot */
     g7_led_off_now();
     g7_rumble_power_off();
     (void)g7_imu_sleep();
@@ -175,6 +200,27 @@ __attribute__((noinline)) void g7_power_tick(u32 now, u32 logical, int moved)
     }
     bat_tick(now);
 
+    if (g_stage == 0u && g7_power_waking(&g_pw)) {
+        /* Woken by Home: amber until held G7_PWR_ON_HOLD_MS; let go earlier
+         * and it goes back off (BT has not started: nothing to disconnect). */
+        int w = g7_power_wake_step(&g_pw, now, (logical & G7_ID_BIT(G7_ID_HOME)) != 0u);
+        if (w == G7_PWR_WAKE_HOLD) {
+            g7_led_power(G7_LED_PWR_WAKE);
+            return;
+        }
+        if (w == G7_PWR_WAKE_OFF) {
+            g_reason = G7_PWR_OFF_TAP;
+            g_stage = 2u;
+            g7_led_power(G7_LED_PWR_DARK);
+            power_off_final();
+        }
+        if (g7_power_wake_by(&g_pw) == G7_PWR_WAKE_BY_HOME) {
+            g7_log("power: on (Home held %u ms)", (unsigned)now);
+        } else {
+            g7_log("power: on (plug-in: Home not down by %u ms)", (unsigned)now);
+        }
+        g7_led_power(G7_LED_PWR_NORMAL);
+    }
     if (g_stage == 0u) {
         g7_power_in_t in;
         const u32 home = G7_ID_BIT(G7_ID_HOME);

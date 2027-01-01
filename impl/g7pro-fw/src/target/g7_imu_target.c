@@ -7,6 +7,8 @@
 #include "g7_log.h"
 #include "g7_gyro.h"
 
+extern unsigned long jiffies_msec(void);
+
 static const char *skip(const char *s)
 {
     while (*s == ' ' || *s == '\t') {
@@ -57,8 +59,10 @@ static void imu_who(void)
 
 /* Stock init for sensor id 2 (WHO_AM_I 0x71, LSM6DSV16B-class), copied from
  * v2.55 0x1e0a394..0x1e0a53c: CTRL3 BOOT; CTRL3 |= SW_RESET; CTRL3 |= BDU;
- * CTRL4 = 0x02; CTRL2 = 0x08 (gyro 960 Hz HP); CTRL6 = 0x04 (+-2000 dps);
- * CTRL1 = 0x08 (accel 960 Hz HP); CTRL8 = 0x01 (+-4 g). */
+ * CTRL4 = 0x02; CTRL2 = 0x08 (gyro 480 Hz HP); CTRL6 = 0x04 (+-2000 dps);
+ * CTRL1 = 0x08 (accel 480 Hz HP); CTRL8 = 0x01 (+-4 g).  ODR code 8 is 480 Hz
+ * (ST lsm6dsv16b_reg.h; 9 = 960): measured 476 FIFO samples/s = 480 Hz x
+ * FREQ_FINE -4 (2027-01-01, notes/30). */
 #define IMU_DEV 0xD6u
 extern void os_time_dly(int ticks);
 volatile uint8_t g7_imu_ready;
@@ -121,6 +125,174 @@ int g7_imu_sample(int16_t out[6])
     return 0;
 }
 
+/* ---- Gyro FIFO (notes/30) -------------------------------------------------
+ * The gyro runs at 480 Hz inside the chip; one instantaneous sample per loop
+ * pass, multiplied by the pass time, aliases and loses rotation whenever a
+ * pass runs late.  With the FIFO on, the gyro is batched in the chip and each
+ * pass drains every sample since the last one; their mean rate over their
+ * exact span (count x sample period) goes to the gyro engine, so the integral
+ * is exact however the passes jitter.  Accel is read as before from 0x28
+ * (Z, Y, X order on this chip; the engine's axis signs were fitted to it).
+ * Registers per ST lsm6dsv16b_reg.h (WHO_AM_I 0x71). */
+#define IMU_FIFO_CTRL3    0x09u   /* BDR_GY [7:4], BDR_XL [3:0] (0 = not batched) */
+#define IMU_FIFO_CTRL4    0x0Au   /* FIFO_MODE [2:0]: 0 bypass (empties), 6 continuous */
+#define IMU_FIFO_STATUS1  0x1Bu   /* DIFF_FIFO [7:0]; STATUS2 bit0 DIFF_FIFO[8], bit6 OVR */
+#define IMU_FIFO_TAG      0x78u   /* words of 7 B: tag (sensor [7:3]), x, y, z */
+#define IMU_INTERNAL_FREQ 0x4Fu   /* FREQ_FINE: ODR = nominal x (1 + 0.0013 x FREQ_FINE) */
+#define IMU_OUT_A         0x28u
+#define IMU_TAG_GY        0x01u
+#define IMU_FIFO_STALL_MS 50u     /* more than this in the FIFO = a stall: flush */
+
+static uint16_t g_fifo_hz = 480u; /* 0 off, 240/480 = gyro ODR (CDC `imu fifo`) */
+static volatile uint16_t g_fifo_req;
+static volatile uint8_t g_fifo_apply;
+static uint8_t g_fifo_chunk = 9u; /* words per I2C read: 9 x 7 = 63 B; 1 = no rollover */
+static uint32_t g_fifo_sample_ns = 2083333u;   /* 1 / 480 Hz, trimmed by FREQ_FINE */
+static uint32_t g_fifo_t0;        /* jiffies at (re)start, for the measured rate */
+static int8_t g_freq_fine;
+static uint32_t g_dt_us;
+volatile uint32_t g7_imu_fifo_words, g7_imu_fifo_passes, g7_imu_fifo_empty,
+    g7_imu_fifo_flush, g7_imu_fifo_max, g7_imu_fifo_other, g7_imu_fifo_ovr;
+
+/* Batch rate codes (BDR_GY: 7 = 240 Hz, 8 = 480 Hz).  Never above the gyro
+ * ODR (480 Hz): the FIFO would then still only get 480 samples/s while the
+ * span math assumed more (mouse at half speed). */
+static uint8_t imu_bdr_code(unsigned hz)
+{
+    return hz >= 480u ? 8u : hz >= 240u ? 7u : 0u;
+}
+
+/* Bypass empties the FIFO; then gyro batching at g_fifo_hz in continuous
+ * mode (or everything off). */
+static int imu_fifo_config(void)
+{
+    int rc = wr(IMU_FIFO_CTRL4, 0x00u);
+    if (rc) {
+        return rc;
+    }
+    uint8_t code = imu_bdr_code(g_fifo_hz);
+    if ((rc = wr(IMU_FIFO_CTRL3, (uint8_t)(code << 4))) != 0) {
+        return rc;
+    }
+    return code ? wr(IMU_FIFO_CTRL4, 0x06u) : 0;
+}
+
+/* Sample period of the batched gyro from FREQ_FINE (per-chip trim). */
+static void imu_fifo_period(void)
+{
+    uint8_t f = 0;
+    if (g7_imu_read(IMU_DEV, IMU_INTERNAL_FREQ, &f, 1u) == 0) {
+        g_freq_fine = (int8_t)f;
+    }
+    int32_t ff = g_freq_fine;
+    if (ff < -60 || ff > 60) {
+        ff = 0;                           /* implausible: use nominal */
+    }
+    uint32_t hz = g_fifo_hz >= 480u ? 480u : 240u;
+    /* 10 ns units keep the product in 32 bits */
+    uint32_t p10 = (100000000u / hz) * 10000u / (uint32_t)(10000 + 13 * ff);
+    g_fifo_sample_ns = p10 * 10u;
+}
+
+/* Burst rollover check: read two FIFO words in one transfer; the second tag
+ * is a gyro tag only if the chip rolled back from 0x7E to 0x78. */
+static void imu_fifo_probe(void)
+{
+    uint8_t st[2], b[14];
+    g_fifo_chunk = 1u;
+    os_time_dly(1);                       /* >= 4 samples queued at 480 Hz */
+    if (g7_imu_read(IMU_DEV, IMU_FIFO_STATUS1, st, 2u) != 0 ||
+        (st[0] | ((st[1] & 1u) << 8)) < 2u ||
+        g7_imu_read(IMU_DEV, IMU_FIFO_TAG, b, 14u) != 0) {
+        g7_log("imu: fifo rollover probe failed, 1 word per read");
+        return;
+    }
+    if ((b[0] >> 3) == IMU_TAG_GY && (b[7] >> 3) == IMU_TAG_GY) {
+        g_fifo_chunk = 9u;
+    }
+    g7_log("imu: fifo tags %02x %02x -> %u words per read", (unsigned)b[0],
+           (unsigned)b[7], (unsigned)g_fifo_chunk);
+}
+
+static int imu_fifo_setup(void)
+{
+    int rc = imu_fifo_config();
+    if (rc == 0 && g_fifo_hz) {
+        imu_fifo_period();
+        imu_fifo_probe();
+    }
+    g7_imu_fifo_words = g7_imu_fifo_passes = g7_imu_fifo_empty = 0u;
+    g7_imu_fifo_flush = g7_imu_fifo_max = g7_imu_fifo_other = g7_imu_fifo_ovr = 0u;
+    g_fifo_t0 = (uint32_t)jiffies_msec();
+    g7_log("imu: fifo %u Hz rc=%d freq_fine=%d sample %u ns", (unsigned)g_fifo_hz, rc,
+           (int)g_freq_fine, (unsigned)g_fifo_sample_ns);
+    return rc;
+}
+
+/* Drain: mean gyro rate of all queued samples into raw[0..2], accel into
+ * raw[3..5], their span into *dt_us.  0 = new data, 1 = nothing new, <0 bus
+ * error. */
+static int imu_fifo_drain(int16_t raw[6], uint32_t *dt_us)
+{
+    uint8_t st[2];
+    if (g7_imu_read(IMU_DEV, IMU_FIFO_STATUS1, st, 2u) != 0) {
+        return -1;
+    }
+    uint32_t n = st[0] | ((uint32_t)(st[1] & 1u) << 8);
+    if (st[1] & 0x40u) {
+        g7_imu_fifo_ovr++;
+    }
+    if (n == 0u) {
+        g7_imu_fifo_empty++;
+        return 1;
+    }
+    if ((uint64_t)n * g_fifo_sample_ns > (uint64_t)IMU_FIFO_STALL_MS * 1000000u) {
+        g7_imu_fifo_flush++;              /* stalled pass: drop, like the old 50 ms clamp */
+        (void)imu_fifo_config();
+        return 1;
+    }
+    if (n > g7_imu_fifo_max) {
+        g7_imu_fifo_max = n;
+    }
+    int32_t sum[3] = { 0, 0, 0 };
+    uint32_t m = 0;
+    uint8_t b[9u * 7u];
+    while (n) {
+        uint32_t k = n < g_fifo_chunk ? n : g_fifo_chunk;
+        if (g7_imu_read(IMU_DEV, IMU_FIFO_TAG, b, (uint16_t)(k * 7u)) != 0) {
+            return -1;
+        }
+        for (uint32_t i = 0; i < k; i++) {
+            const uint8_t *w = &b[i * 7u];
+            if ((w[0] >> 3) != IMU_TAG_GY) {
+                g7_imu_fifo_other++;
+                continue;
+            }
+            for (int j = 0; j < 3; j++) {
+                sum[j] += (int16_t)((uint16_t)w[1 + 2 * j] | ((uint16_t)w[2 + 2 * j] << 8));
+            }
+            m++;
+        }
+        n -= k;
+    }
+    if (m == 0u) {
+        return 1;
+    }
+    uint8_t a[6];
+    if (g7_imu_read(IMU_DEV, IMU_OUT_A, a, 6u) != 0) {
+        return -1;
+    }
+    for (int j = 0; j < 3; j++) {
+        int32_t v = sum[j];
+        raw[j] = (int16_t)((v >= 0 ? v + (int32_t)m / 2 : v - (int32_t)m / 2) / (int32_t)m);
+        raw[3 + j] = (int16_t)((uint16_t)a[2 * j] | ((uint16_t)a[2 * j + 1] << 8));
+    }
+    g7_imu_fifo_words += m;
+    g7_imu_fifo_passes++;
+    *dt_us = (uint32_t)(((uint64_t)m * g_fifo_sample_ns + 500u) / 1000u);
+    return 0;
+}
+
 static volatile unsigned g_stream, g_mon, g_rec;
 static uint32_t g_rec_seq;
 
@@ -162,6 +334,30 @@ void g7_imu_tick(uint32_t now)
                    (int)g_gyro.acc_off[2]);
         }
         g_last_ms = now;
+        if (g_fifo_hz) {
+            (void)imu_fifo_setup();
+        }
+    }
+    if (g_fifo_apply) {
+        g_fifo_apply = 0u;
+        g_fifo_hz = g_fifo_req;
+        (void)imu_fifo_setup();
+        g_last_ms = now;
+        return;
+    }
+    if (g_fifo_hz) {
+        int rc = imu_fifo_drain(g_raw, &g_dt_us);
+        if (rc < 0) {
+            g7_imu_errs++;
+        }
+        if (rc != 0) {
+            return;
+        }
+        g7_imu_samples++;
+        g_dt = (g_dt_us + 500u) / 1000u;
+        g_last_ms = now;
+        g_new = 1;
+        return;
     }
     if (g7_imu_sample(g_raw) != 0) {
         g7_imu_errs++;
@@ -169,6 +365,7 @@ void g7_imu_tick(uint32_t now)
     }
     g7_imu_samples++;
     g_dt = now - g_last_ms;
+    g_dt_us = g_dt * 1000u;
     g_last_ms = now;
     g_new = 1;
 }
@@ -190,7 +387,8 @@ void g7_imu_apply(const g7_gyro_cfg_t *cfg, const g7_input_t *in, uint8_t layer,
     }
     g7_output_t dummy;
     int16_t bx = out->mouse_dx, by = out->mouse_dy;
-    g7_gyro_tick(&g_gyro, cfg ? cfg : &off, g_raw, g_dt, in, layer, req, cfg ? out : &dummy);
+    g7_gyro_tick_us(&g_gyro, cfg ? cfg : &off, g_raw, g_dt_us, in, layer, req,
+                    cfg ? out : &dummy);
     if (g_gyro.active) {
         g7_gyro_ticks_on++;
         int32_t d = (int32_t)out->mouse_dx - bx, e = (int32_t)out->mouse_dy - by;
@@ -243,6 +441,50 @@ void g7_imu_console(const char *a)
     a = skip(a);
     if (a[0] == 'i' && a[1] == 'n' && a[2] == 'i' && a[3] == 't') {
         g7_log("imu: init rc=%d", g7_imu_init());
+        return;
+    }
+    if (a[0] == 'f' && a[1] == 'i' && a[2] == 'f' && a[3] == 'o') {
+        /* `imu fifo [0|240|480]`: gyro FIFO drain (0 = one sample per pass) */
+        const char *q = skip(a + 4);
+        if (*q >= '0' && *q <= '9') {
+            unsigned hz = 0;
+            for (; *q >= '0' && *q <= '9'; q++) {
+                hz = hz * 10u + (unsigned)(*q - '0');
+            }
+            /* applied by app_core (g7_imu_tick), the bus user of the FIFO */
+            g_fifo_req = (uint16_t)(imu_bdr_code(hz) == 8u ? 480u
+                                    : imu_bdr_code(hz) == 7u ? 240u : 0u);
+            g_fifo_apply = 1u;
+            g7_log("imu: fifo %u Hz requested", (unsigned)g_fifo_req);
+            return;
+        }
+        uint32_t el = (uint32_t)jiffies_msec() - g_fifo_t0;
+        g7_log("imu: fifo %u Hz chunk %u sample %u ns freq_fine %d", (unsigned)g_fifo_hz,
+               (unsigned)g_fifo_chunk, (unsigned)g_fifo_sample_ns, (int)g_freq_fine);
+        g7_log("imu: fifo passes %u words %u (%u.%u/s) max %u", (unsigned)g7_imu_fifo_passes,
+               (unsigned)g7_imu_fifo_words,
+               (unsigned)(el ? (uint64_t)g7_imu_fifo_words * 1000u / el : 0u),
+               (unsigned)(el ? ((uint64_t)g7_imu_fifo_words * 10000u / el) % 10u : 0u),
+               (unsigned)g7_imu_fifo_max);
+        g7_log("imu: fifo empty %u flush %u other %u ovr %u", (unsigned)g7_imu_fifo_empty,
+               (unsigned)g7_imu_fifo_flush, (unsigned)g7_imu_fifo_other,
+               (unsigned)g7_imu_fifo_ovr);
+        return;
+    }
+    if (a[0] == 'b' && a[1] == 'e' && a[2] == 'n') {
+        /* `imu bench`: I2C cost, 200 transfers each of 1, 12 and 63 bytes */
+        static const uint8_t lens[3] = { 1u, 12u, 63u };
+        uint8_t b[63];
+        for (int k = 0; k < 3; k++) {
+            unsigned errs = 0;
+            uint32_t t0 = (uint32_t)jiffies_msec();
+            for (int i = 0; i < 200; i++) {
+                errs += g7_imu_read(IMU_DEV, lens[k] == 63u ? 0x00u : 0x22u, b, lens[k]) != 0;
+            }
+            uint32_t ms = (uint32_t)jiffies_msec() - t0;
+            g7_log("imu: bench %u B: %u us per read (200 in %u ms) errs %u", (unsigned)lens[k],
+                   (unsigned)(ms * 5u), (unsigned)ms, errs);
+        }
         return;
     }
     if (a[0] == 'z' && a[1] == 'e') {
@@ -313,7 +555,7 @@ void g7_imu_console(const char *a)
             }
         }
         if (!p || dev > 0xFFu || reg > 0xFFu) {
-            g7_log("imu: usage: imu who|init|rd [n]|rec [ticks]|r dev reg [n]|w dev reg val");
+            g7_log("imu: usage: imu who|init|rd [n]|rec [ticks]|fifo [0|240|480]|bench|r dev reg [n]|w dev reg val");
             return;
         }
         if (a[0] == 'w') {
@@ -342,5 +584,5 @@ void g7_imu_console(const char *a)
         g7_log("imu: r %02x %02x: %s", dev, reg, line);
         return;
     }
-    g7_log("imu: usage: imu who | r <dev> <reg> [n] | w <dev> <reg> <val>");
+    g7_log("imu: usage: imu who | fifo [0|240|480] | bench | r <dev> <reg> [n] | w <dev> <reg> <val>");
 }

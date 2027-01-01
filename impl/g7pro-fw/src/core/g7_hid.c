@@ -107,6 +107,31 @@ const uint8_t g7_hid_desc_bt[G7_HID_DESC_BT_LEN] = {
     0xC0,
 };
 
+/* `bt id vizier` (include/g7_hid.h, notes/29).  macOS's Vizier personality
+ * finds its elements by usage (Button n, Simulation 0xC4/0xC5, Consumer
+ * 0xB2) and the sticks as the first four axes in element order, so X Y Z Rz
+ * come before the triggers. */
+const uint8_t g7_hid_desc_bt_xb[] = {
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, 0x85, 0x01,       /* GamePad, RID 1 */
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00,       /* buttons 1..16 */
+    0x25, 0x01, 0x75, 0x01, 0x95, 0x10, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x39, 0x15, 0x00, 0x25, 0x07,       /* hat, null = 8 */
+    0x35, 0x00, 0x46, 0x3B, 0x01, 0x65, 0x14, 0x75,
+    0x04, 0x95, 0x01, 0x81, 0x42,
+    0x65, 0x00, 0x45, 0x00,                               /* unit, phys off */
+    0x05, 0x0C, 0x0A, 0xB2, 0x00, 0x15, 0x00, 0x25,       /* Share: Record */
+    0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+    0x75, 0x03, 0x95, 0x01, 0x81, 0x03,                   /* pad */
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32,       /* X Y Z Rz */
+    0x09, 0x35, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75,
+    0x08, 0x95, 0x04, 0x81, 0x02,
+    0x05, 0x02, 0x09, 0xC5, 0x09, 0xC4, 0x75, 0x08,       /* Brake=LT, Accel=RT */
+    0x95, 0x02, 0x81, 0x02,
+    0x75, 0x08, 0x95, 0x01, 0x81, 0x03,                   /* pad byte */
+    0xC0,
+};
+_Static_assert(sizeof(g7_hid_desc_bt_xb) == G7_HID_DESC_BT_XB_LEN, "bt_xb length");
+
 const uint8_t g7_hid_class_desc_gamepad[G7_HID_CLASS_DESC_LEN] = {
     0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x4E, 0x00,
 };
@@ -222,6 +247,38 @@ void g7_hid_gamepad_report(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RP
     buf[8] = out->rt;
     buf[9] = axis_u8(out->rx);
     buf[10] = axis_u8_inverted(out->ry);
+}
+
+/* Button usage 1..16 -> G7_BTN_* for g7_hid_desc_bt_xb (Vizier order:
+ * p1 = Back Right 0, p2 = Back Right 1, p3 = Back Left 0, p4 = Back Left 1). */
+static const uint8_t hid_xb_button_source[16] = {
+    G7_BTN_A, G7_BTN_B, G7_BTN_R4, G7_BTN_X, G7_BTN_Y, G7_BTN_R5,
+    G7_BTN_LB, G7_BTN_RB, G7_BTN_L4, G7_BTN_L5, G7_BTN_VIEW, G7_BTN_MENU,
+    G7_BTN_HOME, G7_BTN_LS, G7_BTN_RS, G7_BTN_M,
+};
+
+void g7_hid_gamepad_report_xb(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RPT_LEN])
+{
+    uint32_t buttons = out->gamepad_buttons;
+    for (unsigned i = 0; i < G7_HID_GAMEPAD_RPT_LEN; i++) {
+        buf[i] = 0;
+    }
+    buf[0] = G7_HID_RID_GAMEPAD;
+    for (unsigned i = 0; i < 16u; i++) {
+        if ((buttons & G7_BIT(hid_xb_button_source[i])) != 0) {
+            buf[1 + (i >> 3)] |= (uint8_t)(1u << (i & 7u));
+        }
+    }
+    buf[3] = (uint8_t)(dpad_hat(buttons) & 0x0Fu);
+    if ((buttons & G7_BIT(G7_BTN_SHARE)) != 0) {
+        buf[3] |= 0x10u;
+    }
+    buf[4] = axis_u8(out->lx);
+    buf[5] = axis_u8_inverted(out->ly);
+    buf[6] = axis_u8(out->rx);
+    buf[7] = axis_u8_inverted(out->ry);
+    buf[8] = out->lt;
+    buf[9] = out->rt;
 }
 
 void g7_hid_keyboard_report(const g7_output_t *out, uint8_t buf[G7_HID_KEYBOARD_RPT_LEN])

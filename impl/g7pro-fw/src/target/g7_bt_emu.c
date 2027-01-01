@@ -20,6 +20,11 @@ volatile uint32_t g7_bt_retry;
 volatile uint32_t g7_bt_drop;
 volatile uint32_t g7_bt_unstick;
 volatile uint32_t g7_bt_test_req;
+int g7_bt_report_xb(void) { return 0; }
+uint32_t g7_bt_send_ms, g7_bt_send_n;   /* `loop` console; real ones in g7_bt.c */
+int g7_ble_connected(void) { return 0; }
+int g7_ble_send_gamepad(const uint8_t *rpt, uint16_t len) { (void)rpt; (void)len; return -1; }
+int g7_ble_console_cmd(const char *cmd) { (void)cmd; return 1; }
 volatile uint32_t g7_bt_step;
 
 uint8_t g7_bt_mac[6] = {0x02, 'G', '7', 'P', 'R', 'O'};
@@ -84,6 +89,11 @@ void g7_softoff_now(void)
 }
 
 uint32_t g7_wkup_pending(void)
+{
+    return 0;
+}
+
+uint32_t g7_wkup_regs(void)
 {
     return 0;
 }

@@ -21,6 +21,8 @@ Prior art: SDK `cpu/br23/led_spi.c`, GameSir C2 open firmware `ws2812_spi.c` (Ap
 ## Firmware behaviour
 
 - Starts only after the guard-stable mark (~3 s), like BT autostart; early boot unchanged.
+  Exception: a wake by Home alone starts it at the first loop tick (~0.2 s) for the amber
+  power-on hold (notes/22).
 - Frames are sent from the app_core loop when they change, plus a 1 s refresh (~0.3 ms each).
 - SPI waits are bounded (20000 polls). After 2 timeouts the output latches off and logs
   `led: SPI1 not completing`; any `led` command re-arms it. pi32emu does not model the SPI
@@ -29,6 +31,7 @@ Prior art: SDK `cpu/br23/led_spi.c`, GameSir C2 open firmware `ws2812_spi.c` (Ap
 
 | state | ring |
 |---|---|
+| woken by Home, held for power-on (first 2 s) | solid amber, all four, full level |
 | event: saved (calibration, both triggers) | 3 white blinks (150 ms) |
 | event: aborted / a trigger kept its old cal | 3 amber blinks |
 | event: hair trigger ON / OFF (M + LT/RT 2 s) | that side's half (TL+BL or TR+BR) solid white / amber for 600 ms |
@@ -41,7 +44,7 @@ Prior art: SDK `cpu/br23/led_spi.c`, GameSir C2 open firmware `ws2812_spi.c` (Ap
 | off / Home held for off / restarting into the middle | dark |
 
 User rule 2026-12-26: solid = connected, blink = not connected, off = off, amber = something
-wrong (low battery, calibration). Kept: fast blink for pairing, amber when low, the short
+wrong (low battery, calibration). User rule 2026-12-29: amber while Home is held to turn on. Kept: fast blink for pairing, amber when low, the short
 confirmations above. The old 1/8 steady "BT off" state is gone (it read as "nothing changed" in
 the middle-switch test). The ring latches its last frame through a reset, so the restart into the
 middle blanks it first (`g7_led_off_now`). Middle "connected" is only "on the cable" until the

@@ -49,15 +49,24 @@ SDK_CONFIG_OBJS  := $(patsubst %,$(BUILD_DIR)/sdkcfg/%.o,$(SDK_CONFIG_NAMES))
 
 # Stage-2 local Classic-BT adaptations (Apache-2.0 SDK sources adapted for
 # the G7 Pro: HID user transport, EDR app glue, SDP/pool config, g7_bt.c).
-SDK_BT_NAMES     := g7_edr_hid_user g7_comm_edr g7_profile_config g7_bt g7_softoff g7_motor
+SDK_BT_NAMES     := g7_edr_hid_user g7_comm_edr g7_profile_config g7_bt g7_softoff g7_motor \
+                    g7_ble_hogp
 SDK_BT_OBJS      := $(patsubst %,$(BUILD_DIR)/sdk_bt/%.o,$(SDK_BT_NAMES)) \
                     $(BUILD_DIR)/sdkcfg/mcpwm.o
+# LE GATT glue for the HOGP peripheral; empty objects when G7_BLE=0.
+# g7_ble_hogp.c includes the SDK's GATT table ble_hogp_profile.h as is.
+$(BUILD_DIR)/sdk_bt/g7_ble_hogp.o: SDK_BT_INCLUDES += -I$(SDK_DIR)/apps/hid/modules/bt
+SDK_GATT_DIR     := $(SDK_DIR)/apps/common/third_party_profile/jieli/gatt_common
+ifeq ($(G7_BLE),1)
+SDK_BT_OBJS      += $(BUILD_DIR)/sdkgatt/le_gatt_common.o $(BUILD_DIR)/sdkgatt/le_gatt_server.o \
+                    $(BUILD_DIR)/sdkgatt/le_gatt_client.o
+endif
 
 # Stage-2 Bluetooth Classic configuration preinclude (BLE off, EDR HID/PNP on).
 # Applied to every SDK config unit and local sdk_bt unit; shared with the USB
 # preinclude so USB and BT units see identical board settings.
 SDK_BT_PREINCLUDE  := include/sdk_bt/g7_sdk_bt_preinclude.h
-SDK_BT_INCLUDES    := -Iinclude -include $(SDK_BT_PREINCLUDE)
+SDK_BT_INCLUDES    := -Iinclude -Ibuild -include $(SDK_BT_PREINCLUDE)
 
 # Non-config SDK source units from apps/hid/board/br23/Makefile that the
 # prebuilt btctrler/btstack archives expect the application to compile, plus
@@ -79,6 +88,11 @@ SDK_USB_PREINCLUDE := include/sdk_usb/g7_sdk_usb_preinclude.h
 # has been flashed once with Pico `info` confirmed first and verified live
 # (AGENTS.md recovery-path rule); then make it 1.
 G7_WIRED_HID ?= 0
+# Bluetooth LE test build (notes/29, 2026-12-31): 1 = LE controller + host,
+# HOGP peripheral and its GATT glue compiled in, started only by CDC `ble`.
+# 0 = Classic-only image as before.
+G7_BLE ?= 0
+G7_LIB_HID_CB_OFF := $(if $(filter 1,$(G7_BLE)),0x74,0x60)
 G7_BUILD_CFG := build/g7_build_cfg.h
 SDK_USB_CFLAGS := -Iinclude -Ibuild -include $(SDK_USB_PREINCLUDE)
 SDK_USB_OBJS       := $(BUILD_DIR)/sdk_usb/usb_config.o \
@@ -208,26 +222,30 @@ $(BUILD_DIR):
 .PHONY: FORCE
 FORCE:
 $(G7_BUILD_CFG): FORCE | $(BUILD_DIR)
-	@printf '#define G7_WIRED_HID %s\n' '$(G7_WIRED_HID)' > $@.tmp; \
-	 if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; echo "build config: G7_WIRED_HID=$(G7_WIRED_HID)"; fi
+	@printf '#define G7_WIRED_HID %s\n#define G7_BLE %s\n' '$(G7_WIRED_HID)' '$(G7_BLE)' > $@.tmp; \
+	 if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; echo "build config: G7_WIRED_HID=$(G7_WIRED_HID) G7_BLE=$(G7_BLE)"; fi
 
-$(BUILD_DIR)/sdkcfg/%.o: $(SDK_CONFIG_DIR)/%.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkcfg/%.o: $(SDK_CONFIG_DIR)/%.c $(SDK_BT_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkcfg/adc_api.o: $(SDK_DIR)/cpu/br23/adc_api.c $(SDK_BT_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdk_bt/%.o: src/sdk_bt/%.c $(SDK_BT_PREINCLUDE) $(CORE_HEADERS) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdk_bt/%.o: src/sdk_bt/%.c $(SDK_BT_PREINCLUDE) $(G7_BUILD_CFG) $(CORE_HEADERS) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdkcfg/mcpwm.o: $(SDK_DIR)/cpu/br23/mcpwm.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkgatt/%.o: $(SDK_GATT_DIR)/%.c $(SDK_BT_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
-$(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(SDK_BT_PREINCLUDE) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+$(BUILD_DIR)/sdkcfg/mcpwm.o: $(SDK_DIR)/cpu/br23/mcpwm.c $(SDK_BT_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
+	@mkdir -p $(dir $@)
+	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
+
+$(BUILD_DIR)/sdkcfg/iic_hw.o: $(SDK_DIR)/cpu/br23/iic_hw.c $(SDK_BT_PREINCLUDE) $(G7_BUILD_CFG) $(JL_LINUX_INC)/string.h | $(BUILD_DIR)
 	@mkdir -p $(dir $@)
 	$(CC_PI32) $(CFLAGS_SDK_CONFIG) $(SDK_BT_INCLUDES) -c $< -o $@
 
@@ -271,8 +289,9 @@ $(TARGET).elf: $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS)
 	$(LD_PI32) $(LDFLAGS_PI32) $(CROSS_OBJS) $(SDK_CONFIG_OBJS) $(SDK_UNIT_OBJS) $(SDK_USB_OBJS) $(SDK_BT_OBJS) \
 		--start-group $(SDK_LIBS) --end-group -o $@
 	$(SIZE) $@
-	@# g7_bt.c finds the lib static `hid` via hid_interrupt_callback = hid + 0x60.
-	@$(TOOLCHAIN_BIN)/pi32v2-nm $@ | python3 -c 'import sys; m={l.split()[2]:int(l.split()[0],16) for l in sys.stdin if len(l.split())==3}; ok=m.get("hid_interrupt_callback",0)-m.get("hid",0)==0x60 and m["btstack_data_start"]<=m["hid"]<m["btstack_data_end"]; sys.exit(0 if ok else 1)' || \
+	@# g7_bt.c finds the lib static `hid` via hid_interrupt_callback = hid + G7_LIB_HID_CB_OFF
+	@# (0x60; 0x74 with the LE host stack, G7_BLE=1).
+	@$(TOOLCHAIN_BIN)/pi32v2-nm $@ | python3 -c 'import sys; m={l.split()[2]:int(l.split()[0],16) for l in sys.stdin if len(l.split())==3}; ok=m.get("hid_interrupt_callback",0)-m.get("hid",0)==$(G7_LIB_HID_CB_OFF) and m["btstack_data_start"]<=m["hid"]<m["btstack_data_end"]; sys.exit(0 if ok else 1)' || \
 		{ echo "ERROR: lib hid/hid_interrupt_callback layout changed; fix G7_LIB_HID_CB_OFF in src/sdk_bt/g7_bt.c"; rm -f $@; exit 1; }
 
 $(TARGET).bin: $(TARGET).elf

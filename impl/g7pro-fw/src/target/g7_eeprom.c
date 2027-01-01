@@ -19,6 +19,7 @@
  * high drive on, input filter off, pull-up off, master role.
  */
 #include <stdint.h>
+#include "g7_log.h"
 #include "g7_eeprom.h"
 #include "g7_eemap.h"
 #include "g7_board.h"
@@ -67,6 +68,13 @@ typedef struct {
 } g7_iic_regs_t;
 
 static g7_iic_regs_t *const g7_iic = (g7_iic_regs_t *)0x001E2400u;
+
+/* I2C clock per device (notes/30): f = lsb / (2 (BAUD + 1)).  The SDK set
+ * BAUD for G7_I2C_HZ at init; the register reads back 0, so keep shadows.
+ * Only the IMU's may change (CDC `iic baud`); the EEPROM always keeps the
+ * stock clock so no faster clock can ever reach a 24C64 write. */
+extern int clk_get(const char *name);
+static u32 g7_iic_baud_ee, g7_iic_baud_imu;
 
 #define G7_IIC_CON0_ENABLE     (1u << 0)
 #define G7_IIC_CON0_CFG_DONE   (1u << 2)
@@ -285,6 +293,39 @@ int g7_eeprom_write_page(u16 addr, const u8 *buf, u16 len)
 /* ---- IMU register access on the same bus (notes/19) ----------------------
  * 8-bit register address.  Refuses the EEPROM address so this path can never
  * write the 24C64; only the IMU candidates of stock table 0x1e0a06e. */
+/* Bus locked, idle: IMU clock on (1) or back to the EEPROM/stock clock (0). */
+static void g7_iic_imu_clock(int imu)
+{
+    if (g7_iic_baud_imu != g7_iic_baud_ee && g7_iic_baud_ee != 0u) {
+        g7_iic->baud = imu ? g7_iic_baud_imu : g7_iic_baud_ee;
+    }
+}
+
+/* CDC `iic baud [n]`: IMU I2C BAUD (f = lsb / (2 (n + 1)); 11 = 1 MHz, the
+ * LSM6DSV16B maximum, is the fastest accepted). */
+void g7_iic_baud_console(const char *a)
+{
+    while (*a == ' ') {
+        a++;
+    }
+    if (*a >= '0' && *a <= '9') {
+        u32 n = 0;
+        for (; *a >= '0' && *a <= '9'; a++) {
+            n = n * 10u + (u32)(*a - '0');
+        }
+        u32 lsb = (u32)clk_get("lsb");
+        u32 min = lsb / (2u * 1000000u) - 1u;
+        if (n < min) {
+            n = min;
+        }
+        g7_iic_baud_imu = n;
+    }
+    u32 lsb = (u32)clk_get("lsb");
+    g7_log("iic: baud imu %u (%u Hz) eeprom %u (%u Hz), lsb %u", (unsigned)g7_iic_baud_imu,
+           (unsigned)(lsb / (2u * (g7_iic_baud_imu + 1u))), (unsigned)g7_iic_baud_ee,
+           (unsigned)(lsb / (2u * (g7_iic_baud_ee + 1u))), (unsigned)lsb);
+}
+
 static int g7_imu_addr_ok(u8 dev)
 {
     dev &= 0xFEu;
@@ -299,6 +340,7 @@ int g7_imu_read(u8 dev, u8 reg, u8 *buf, u16 len)
     if (!g7_iic_lock()) {
         return -4;
     }
+    g7_iic_imu_clock(1);
     hw_iic_start(0);
     int ok = g7_iic_tx((u8)(dev & 0xFEu)) && g7_iic_tx(reg);
     if (ok) {
@@ -309,6 +351,7 @@ int g7_imu_read(u8 dev, u8 reg, u8 *buf, u16 len)
         }
     }
     hw_iic_stop(0);
+    g7_iic_imu_clock(0);
     g7_iic_unlock();
     return ok ? 0 : -3;
 }
@@ -321,9 +364,11 @@ int g7_imu_write(u8 dev, u8 reg, u8 val)
     if (!g7_iic_lock()) {
         return -4;
     }
+    g7_iic_imu_clock(1);
     hw_iic_start(0);
     int ok = g7_iic_tx((u8)(dev & 0xFEu)) && g7_iic_tx(reg) && g7_iic_tx(val);
     hw_iic_stop(0);
+    g7_iic_imu_clock(0);
     g7_iic_unlock();
     return ok ? 0 : -3;
 }
@@ -344,7 +389,6 @@ int g7_eeprom_dump_all(void)
  * with an explicit iteration count, both with IE=0 and IE=1. */
 extern int clk_get(const char *name);
 extern void delay(unsigned int count);
-#include "g7_log.h"
 
 void g7_iic_diag(void)
 {
@@ -425,6 +469,10 @@ void g7_eeprom_boot_read(void)
     if (g7_eeprom_init_rc != 0u) {
         g7_eeprom_status = G7_EEPROM_STATUS_INIT_ERR;
         return;
+    }
+    g7_iic_baud_ee = (u32)clk_get("lsb") / (2u * G7_I2C_HZ) - 1u;   /* = hw_iic_set_baud */
+    if (g7_iic_baud_imu == 0u) {
+        g7_iic_baud_imu = (u32)clk_get("lsb") / (2u * G7_I2C_IMU_HZ) - 1u;
     }
 
     if (!g7_iic_probe(G7_EEPROM_ADDR)) {

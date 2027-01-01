@@ -37,8 +37,18 @@ sources, PMU ADC). Values: notes/16 "Power and battery".
   and scans off, re-sent every 200 ms up to 1.5 s) → 1 s settle → LEDs off, motors off, IMU sleep,
   sticks unpowered (UT2 off, PA6 low), PLED off → soft-off.
 - **Policy** (g7_power.c): idle off while connected (10 min), no host 5 min, Home held alone 5 s
-  then released, critical battery 30 s. Kept on while 5 V, the CDC port is open, or trigger
+  then released (only once Home was up since boot: holding Home to turn the pad on used to
+  switch it straight off again, 2026-12-29), critical battery 30 s. Kept on while 5 V, the CDC port is open, or trigger
   calibration runs. LED ring: dark when the Home off is armed, amber BT pattern when low.
+- **Power-on by Home** (user rule 2026-12-29, HYPOTHESES #40): a wake by Home alone (`wk@boot`
+  has 0x02, not 0x04, not 0xff) turns the pad on only once Home has been held 2 s, counted from
+  boot (the loop runs ~0.2 s after the press). The ring is solid amber from the first loop tick
+  while it waits (the LED ring starts early only on this path), then shows the normal pattern.
+  Let go earlier, or a tap that ended before the scan saw it (500 ms), and it goes straight back
+  to soft-off (`power: off now (Home let go before 2 s)`): BT has not started, so there is no
+  disconnect step. A 5 V wake, a cold/pinhole boot and every reset turn on at once. Every
+  deliberate off (this one included) clears the crash-loop guard's run counter, so quick
+  wake-and-off cycles never count as unstable boots.
 - **CDC:** `pwr` (3 lines), `pwr hist` (32 samples, one per 10 s), `pwr off`, `pwr idle <min>`,
   `pwr dly <0-15>`.
 

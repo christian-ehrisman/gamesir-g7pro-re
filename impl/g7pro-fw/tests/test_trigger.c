@@ -102,7 +102,9 @@ static void test_pipeline(void)
     CHECK(g7_trigger_feed(&lt, (uint16_t)(v700 + 3)) == mid);
     CHECK(g7_trigger_feed(&lt, (uint16_t)(v700 + 4)) < mid);
     /* Released further (stopper removed / drift up) -> rest follows. */
-    feed_n(&lt, xf(500), G7_TRIG_UP_TICKS);
+    feed_n(&lt, xf(500), G7_TRIG_UP_MS / 10u - 1u);   /* 10 ms samples: 90 ms, not yet */
+    CHECK(lt.rest != xf(500));
+    feed_n(&lt, xf(500), 1);
     CHECK(lt.rest == xf(500));
 
     /* Pressed while booting with a factory cal -> stored rest is used. */
@@ -111,8 +113,18 @@ static void test_pipeline(void)
     (void)g7_trigger_set_cal(&pb, 1984, 388, G7_TRIG_CAL_STOCK);
     feed_n(&pb, xf(900), 8);
     CHECK(pb.rest == 1984);
-    feed_n(&pb, xf(507), G7_TRIG_UP_TICKS);
+    feed_n(&pb, xf(507), G7_TRIG_UP_MS / 10u);
     CHECK(pb.rest == xf(507));
+    /* at 4 ms samples the rest still needs 100 ms above it (25 samples) */
+    g7_trigger_t fq;
+    g7_trigger_init(&fq);
+    (void)g7_trigger_set_cal(&fq, 1984, 388, G7_TRIG_CAL_STOCK);
+    uint32_t tq = 1000u;
+    for (int i = 0; i < 8; i++, tq += 4u) (void)g7_trigger_feed_ms(&fq, xf(900), tq);
+    for (int i = 0; i < 24; i++, tq += 4u) (void)g7_trigger_feed_ms(&fq, xf(507), tq);
+    CHECK(fq.rest == 1984);
+    (void)g7_trigger_feed_ms(&fq, xf(507), tq);
+    CHECK(fq.rest == xf(507));
 
     /* Uncalibrated: stock default span 512, extended by the deepest press. */
     g7_trigger_t au;

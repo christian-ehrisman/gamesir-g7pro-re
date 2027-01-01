@@ -34,7 +34,9 @@ enum { G7_GSPACE_WORLD = 0,  /* default, "yaw+roll": horizontal = |yaw,roll| sig
        G7_GSPACE_COUNT };
 #define G7_GYRO_INV_X 0x01u
 #define G7_GYRO_INV_Y 0x02u
-#define G7_GYRO_SMOOTH_N 4        /* 40 ms window at 100 Hz */
+#define G7_GYRO_SMOOTH_N 4        /* window in 10 ms units: 40 ms (time-based since
+                                     2027-01-01, same at 10 ms ticks; notes/30) */
+#define G7_GYRO_SMOOTH_SLOTS 20u  /* ring entries: 40 ms at 2 ms ticks */
 
 /* Per-profile settings; p1..p6 are the workbench slider values verbatim
  * (p5, p6 live in the blob's former reserved bytes 9, 10; 0 = default):
@@ -66,11 +68,12 @@ typedef struct {
     uint8_t bias_src;            /* G7_BIAS_* */
     int16_t acc_off[3];          /* factory accel offsets, raw axes (AX holds mean-8192) */
     uint16_t still_n;
+    uint32_t still_us;           /* time in the current still window */
     int32_t still_sum[3];
     int16_t still_min[3], still_max[3];
     int16_t still_amin[3], still_amax[3];
     /* explicit zeroing (imu zero) */
-    uint16_t zero_left;
+    uint32_t zero_left_us;
     uint16_t zero_n;
     int32_t zero_sum[3];
     int8_t zero_result;          /* 1 ok, -1 moved, 0 none */
@@ -82,7 +85,8 @@ typedef struct {
     /* mouse sub-count remainders (counts Q16) */
     int32_t rem_x, rem_y;
     /* mouse soft smoothing ring (user-frame rates, LSB) */
-    int32_t sm_x[G7_GYRO_SMOOTH_N], sm_y[G7_GYRO_SMOOTH_N];
+    int32_t sm_x[G7_GYRO_SMOOTH_SLOTS], sm_y[G7_GYRO_SMOOTH_SLOTS];
+    uint16_t sm_dt[G7_GYRO_SMOOTH_SLOTS];   /* us each entry covers */
     uint8_t sm_i;
     /* dpad */
     int32_t ref[3];              /* reference up vector, Q12 unit */
@@ -104,7 +108,8 @@ typedef struct {
 int g7_gyro_seed_factory(g7_gyro_t *g, const uint8_t rec[G7_IMU_FACTORY_LEN]);
 
 void g7_gyro_init(g7_gyro_t *g);
-/* Start a 3 s still-bias capture (n ticks); result in g->zero_result. */
+/* Start a still-bias capture of n x 10 ms (300 = 3 s, whatever the tick
+ * rate); result in g->zero_result. */
 void g7_gyro_zero(g7_gyro_t *g, uint16_t ticks);
 /* One tick.  raw = gyro xyz, accel xyz (NULL = no new sample); dt_ms 1..50.
  * Applies the configured output onto out (mouse deltas added, stick
@@ -112,6 +117,10 @@ void g7_gyro_zero(g7_gyro_t *g, uint16_t ticks);
  * G7_GREQ_* bits. */
 void g7_gyro_tick(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint32_t dt_ms,
                   const g7_input_t *in, uint8_t layer, uint8_t req, g7_output_t *out);
+/* Same with dt in microseconds (100..50000): raw gyro is then the mean rate
+ * over dt, e.g. the IMU FIFO samples drained since the last tick (notes/30). */
+void g7_gyro_tick_us(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint32_t dt_us,
+                     const g7_input_t *in, uint8_t layer, uint8_t req, g7_output_t *out);
 
 /* Helpers exposed for tests. */
 uint32_t g7_gyro_isqrt(uint32_t v);

@@ -31,6 +31,8 @@
 #include "g7_hostsel.h"
 #include "g7_lkrec.h"
 #include "g7_lq.h"
+#include "g7_ble.h"
+#include "g7_board.h"
 
 /* Link quality (CDC `lq`, notes/28); the scan side runs in app_main. */
 extern g7_lq_t g7_lq;
@@ -40,7 +42,43 @@ extern s8 bredr_get_rssi_for_address(u8 *address);
 extern void log_early_init(int buf_size);
 extern void os_time_dly(int ticks);
 extern void bt_pll_para(u32 osc, u32 sys, u8 low_power, u8 xosc);
-extern void g7_sdp_set_identity(u16 vid, u16 pid, u16 version, const char *name);
+extern void g7_sdp_set_identity(u16 vid_source, u16 vid, u16 pid, u16 version,
+                                const char *name);
+
+/* Bluetooth identity (Device ID record) for the next BT start.  CDC
+ * `bt id <tag>`, kept in .g7_noinit (app_main.c): survives soft/WDT resets,
+ * power-off returns to 0 = GameSir.  Test of macOS GameController profiles
+ * (notes/29): macOS matches its controller database on VID/PID (+ version
+ * for some entries) and maps buttons by HID usage, read from
+ * GameControllers-Custom.bundle on the Mac.  The device name stays ours. */
+struct g7_bt_ident {
+    const char *tag;
+    u16 src, vid, pid, ver;
+    u8 xb;  /* 1: g7_hid_desc_bt_xb + g7_hid_gamepad_report_xb toward BT hosts */
+};
+static const struct g7_bt_ident g7_bt_idents[] = {
+    {"gamesir", 2u, 0x3537u, 0x1022u, 0x0255u, 0u},  /* stock G7 Pro (USB-IF VID) */
+    {"vizier",  1u, 0x0111u, 0x1444u, 0x0100u, 1u},  /* com.SteelSeries.Vizier.White.Bluetooth (BT SIG VID) */
+    {"3e",      2u, 0x2DC8u, 0x202Fu, 0x0100u, 0u},  /* com.8BitDo.Ultimate3E.Bluetooth, needs version 256 */
+};
+/* Layout the SDP record advertised at this BT start (a later `bt id` only
+ * takes effect at the next start).  The receiver dongle parses the G7
+ * layout whatever the SDP says, so the Vizier layout goes to hosts only. */
+static u8 g7_bt_xb_started;
+extern uint8_t g7_lk_get_role(void);
+int g7_bt_report_xb(void)
+{
+    return g7_bt_xb_started && g7_lk_get_role() == G7_LKREC_ROLE_HOST;
+}
+#define G7_BT_IDENT_N (sizeof(g7_bt_idents) / sizeof(g7_bt_idents[0]))
+extern unsigned g7_bt_id_get(void);
+extern void g7_bt_id_set(unsigned id);
+
+static const struct g7_bt_ident *g7_bt_ident(void)
+{
+    unsigned id = g7_bt_id_get();
+    return &g7_bt_idents[id < G7_BT_IDENT_N ? id : 0u];
+}
 extern void user_hid_regiser_wakeup_send(void *cbk);
 extern int hid_diy_set_sendbuf_size(u16 size);
 extern int edr_hid_data_send(u8 report_id, u8 *data, u16 len);
@@ -319,7 +357,11 @@ static void g7_mirror_hid_errs(void)
  * block (fixed in the shipped lib; checked post-link in the Makefile) and
  * holds our g7_bt_hid_output after user_hid_init().  Find it by scanning
  * btstack .data once. */
+#if G7_BLE
+#define G7_LIB_HID_CB_OFF 0x74u   /* LE host stack linked: LTO merges btstack .data differently */
+#else
 #define G7_LIB_HID_CB_OFF 0x60u
+#endif
 extern u8 btstack_data_start[], btstack_data_end[];
 static void g7_bt_hid_output(u8 *packet, u16 size, u16 channel);
 static u8 *const *g7_lib_hid_pp;
@@ -443,17 +485,29 @@ int g7_bt_start(void)
     g7_bt_name[nlen] = 0;
 
     g7_bt_trace(4, "clk_get sys");
-    /* Boot clock is already BT_NORMAL_HZ (24 MHz) before tick_timer_init();
+    /* Boot clock is already G7_SYS_HZ (48 MHz) before tick_timer_init();
      * only switch if it differs, since a runtime clk_set would re-clock the
-     * already-programmed FreeRTOS tick timer and USB PLL domain. */
-    if ((u32)clk_get("sys") != (u32)BT_NORMAL_HZ) {
-        (void)clk_set("sys", BT_NORMAL_HZ);
+     * already-programmed FreeRTOS tick timer and USB PLL domain.  (The SDK
+     * demo board's BT_NORMAL_HZ is 24 MHz; the keyboard board's is 48.) */
+    if ((u32)clk_get("sys") != (u32)G7_SYS_HZ) {
+        (void)clk_set("sys", G7_SYS_HZ);
     }
     u32 sys_clk = (u32)clk_get("sys");
     g7_bt_trace(5, "bt_pll_para");
     bt_pll_para(TCFG_CLOCK_OSC_HZ, sys_clk, 0, 0);
     g7_bt_trace(6, "sdp_identity");
-    g7_sdp_set_identity(0x3537, 0x1022, 0x0255, name);
+    {
+        const struct g7_bt_ident *id = g7_bt_ident();
+        g7_sdp_set_identity(id->src, id->vid, id->pid, id->ver, name);
+        g7_bt_xb_started = id->xb;
+#ifndef G7_BT_DESC_STOCK_GAMEPAD
+        g7_edr_config.report_map = id->xb ? g7_hid_desc_bt_xb : g7_hid_desc_bt;
+        g7_edr_config.report_map_size = id->xb ? G7_HID_DESC_BT_XB_LEN : G7_HID_DESC_BT_LEN;
+#endif
+        g7_log("btstart: id %s %04x:%04x v%04x src %u desc %u B", id->tag, (unsigned)id->vid,
+               (unsigned)id->pid, (unsigned)id->ver, (unsigned)id->src,
+               (unsigned)g7_edr_config.report_map_size);
+    }
     g7_bt_trace(7, "btstack_edr_start_before_init");
     btstack_edr_start_before_init(&g7_edr_config, 0);
     lmp_vendor_qos_interval_config(g7_qos_slots);   /* ask the Mac for a 5 ms poll */
@@ -465,6 +519,10 @@ int g7_bt_start(void)
         extern int g7_lk_load(void);
         g7_log("btstart: pairings loaded from EEPROM: %d", g7_lk_load());
     }
+#if G7_BLE
+    g7_bt_trace(0x12, "ble_before_btstack_init");
+    g7_ble_before_btstack_init();
+#endif
     g7_bt_trace(10, "btstack_init");
     btstack_init();
     g7_bt_trace(11, "user_hid_regiser_wakeup_send");
@@ -481,6 +539,8 @@ int g7_bt_start(void)
 }
 
 /* ---- Sending ------------------------------------------------------------- */
+u32 g7_bt_send_ms, g7_bt_send_n;   /* time inside edr_hid_data_send (CDC `ble`) */
+
 int g7_bt_send(uint8_t rid, const uint8_t *payload, uint16_t len)
 {
     if (!edr_hid_is_connected()) {
@@ -509,7 +569,10 @@ int g7_bt_send(uint8_t rid, const uint8_t *payload, uint16_t len)
     g7_tx_prev_send = g7_tx.t_send;
     u32 errs_before = g7_hid_send_errs;
     vTaskSuspendAll();
+    u32 send_t0 = (u32)jiffies_msec();
     int r = edr_hid_data_send(rid, (u8 *)payload, len);
+    g7_bt_send_ms += (u32)jiffies_msec() - send_t0;
+    g7_bt_send_n++;
     if (r == 0 && g7_hid_send_errs == errs_before) {
         g7_lq_sent(&g7_lq, g7_tx.t_send);   /* before the stack can report it done */
     }
@@ -1427,6 +1490,31 @@ void g7_bt_console_cmd(const char *cmd)
         g7_log("bt: test rid=%u", rid);
         return;
     }
+    if (strncmp(cmd, "bt id", 5) == 0 && (cmd[5] == 0 || cmd[5] == ' ')) {
+        const char *p = cmd + 5;
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p) {
+            unsigned i;
+            for (i = 0; i < G7_BT_IDENT_N; i++) {
+                if (strcmp(p, g7_bt_idents[i].tag) == 0) {
+                    break;
+                }
+            }
+            if (i == G7_BT_IDENT_N) {
+                g7_log("bt id: unknown \"%s\" (gamesir | vizier | 3e)", p);
+                return;
+            }
+            g7_bt_id_set(i);
+        }
+        const struct g7_bt_ident *id = g7_bt_ident();
+        g7_log("bt id: %s %04x:%04x v%04x src %u (next BT start: `reset`, then remove "
+               "and pair again on the host; power-off returns to gamesir)",
+               id->tag, (unsigned)id->vid, (unsigned)id->pid, (unsigned)id->ver,
+               (unsigned)id->src);
+        return;
+    }
     if (strncmp(cmd, "bt", 2) == 0 && (cmd[2] == 0 || cmd[2] == ' ')) {
         g7_bt_conn = edr_hid_is_connected() ? 1u : 0u;
         g7_bt_tx_busy = edr_hid_is_busy() ? 1u : 0u;
@@ -1596,3 +1684,210 @@ void g7_bt_console_cmd(const char *cmd)
     }
     g7_log("bt: cmds: bt | btconn | hidtest <rid> | lq [reset|mon <s>]");
 }
+
+#if G7_BLE
+/* ---- Bluetooth LE test build (G7_BLE=1, notes/29) -------------------------
+ * The HOGP peripheral (g7_ble_hogp.c) is set up before btstack_init with
+ * its own address (derived from the Classic one, so the Mac lists it as a
+ * second device) and advertises only after CDC `ble start`. */
+extern void le_hogp_set_icon(u16 class_type);
+extern void le_hogp_set_ReportMap(u8 *map, u16 size);
+extern void le_hogp_set_PNP_info(const u8 *info);
+extern void bt_ble_before_start_init(void);
+extern void bt_ble_init(void);
+extern void ble_module_enable(u8 en);
+extern int ble_hid_is_connected(void);
+extern int ble_hid_data_send(u8 report_id, u8 *data, u16 len);
+extern void le_hogp_disconnect(void);
+
+const char *g7_ble_name = "G7 Pro LE";
+extern volatile uint8_t g7_ble_bench;   /* app_main.c, CDC `ble bench 0|1` */
+extern volatile uint8_t g7_ble_cbench;  /* app_main.c, CDC `ble cbench 0|1` */
+extern volatile uint32_t g7_key_scan_count;   /* app_main.c loop counter */
+static u8 g7_ble_inited, g7_ble_on;
+/* Same ID as `bt id vizier`: macOS's Vizier personality reads the
+ * g7_hid_desc_bt_xb layout (HYPOTHESES #45). PnP ID: source, VID, PID,
+ * version, little endian. */
+static const u8 g7_ble_pnp[7] = {0x01, 0x11, 0x01, 0x44, 0x14, 0x00, 0x01};
+
+void g7_ble_before_btstack_init(void)
+{
+    u8 addr[6];
+    lib_make_ble_address(addr, (u8 *)bt_get_mac_addr());
+    le_controller_set_mac(addr);
+    /* Appearance 0x03C2 = mouse (0x03C4 gamepad): HYPOTHESES #46 tests whether
+     * macOS grants 11.25 ms only to mice; CDC `ble appear <hex>` changes it. */
+    le_hogp_set_icon(0x03C2u);
+    le_hogp_set_ReportMap((u8 *)g7_hid_desc_bt_xb, G7_HID_DESC_BT_XB_LEN);
+    le_hogp_set_PNP_info(g7_ble_pnp);
+    bt_ble_before_start_init();
+    g7_log("ble: set up (%s), not advertising; CDC `ble start`", g7_ble_name);
+}
+
+int g7_ble_connected(void)
+{
+    return g7_ble_on && ble_hid_is_connected() && g7_ble_stat.encrypted;
+}
+
+static u32 g7_ble_send_ms, g7_ble_send_n;
+
+int g7_ble_send_gamepad(const uint8_t *rpt, uint16_t len)
+{
+    u32 t0 = (u32)jiffies_msec();
+    int rc = ble_hid_data_send(rpt[0], (u8 *)rpt + 1, (u16)(len - 1u));
+    g7_ble_send_ms += (u32)jiffies_msec() - t0;
+    g7_ble_send_n++;
+    if (rc == 0) {
+        g7_ble_stat.sent++;
+    } else {
+        g7_ble_stat.refused++;
+    }
+    return rc;
+}
+
+/* Parse up to n numbers (base 10 or 16) separated by spaces; returns the count. */
+static int g7_ble_nums(const char *q, u32 *v, int n, u32 base)
+{
+    int k = 0;
+    while (k < n) {
+        while (*q == ' ') {
+            q++;
+        }
+        u32 x = 0;
+        int digits = 0;
+        for (;; q++) {
+            u32 d;
+            if (*q >= '0' && *q <= '9') {
+                d = (u32)(*q - '0');
+            } else if (base == 16u && *q >= 'a' && *q <= 'f') {
+                d = (u32)(*q - 'a' + 10);
+            } else if (base == 16u && *q >= 'A' && *q <= 'F') {
+                d = (u32)(*q - 'A' + 10);
+            } else {
+                break;
+            }
+            x = x * base + d;
+            digits++;
+        }
+        if (!digits) {
+            break;
+        }
+        v[k++] = x;
+    }
+    return k;
+}
+
+int g7_ble_console_cmd(const char *cmd)
+{
+    const char *a = cmd + 3;
+    while (*a == ' ') {
+        a++;
+    }
+    if (strcmp(a, "start") == 0) {
+        if (!g7_bt_ready) {
+            g7_log("ble: Bluetooth not started yet");
+        } else if (!g7_ble_inited) {
+            g7_ble_inited = 1;
+            g7_ble_on = 1;
+            bt_ble_init();          /* GATT profile, advertising on */
+            g7_log("ble: advertising as \"%s\"", g7_ble_name);
+        } else {
+            g7_ble_on = 1;
+            ble_module_enable(1);
+            g7_log("ble: advertising again");
+        }
+    } else if (strncmp(a, "bench", 5) == 0) {
+        g7_ble_bench = (a[5] == ' ' && a[6] == '1') ? 1u : 0u;
+        g7_log("ble: bench %s (a gamepad report every tick, sequence in the last byte)",
+               g7_ble_bench ? "on" : "off");
+    } else if (strncmp(a, "cbench", 6) == 0) {
+        g7_ble_cbench = (a[6] == ' ' && a[7] == '1') ? 1u : 0u;
+        g7_log("ble: Classic bench %s (zero-motion mouse report every tick, sequence in the pad byte)",
+               g7_ble_cbench ? "on" : "off");
+    } else if (strncmp(a, "conn", 4) == 0 || strncmp(a, "table", 5) == 0) {
+        /* ble conn|table <min> <max> <latency> <timeout>: decimal, 1.25 ms / events / 10 ms.
+         * conn = request on the live link; table = first connect-time request. */
+        int table = (a[0] == 't');
+        u32 v[4] = {0, 0, 0, 0};
+        int n = g7_ble_nums(a + (table ? 5 : 4), v, 4, 10u);
+        if (n != 4) {
+            g7_log("ble: usage ble conn|table <min> <max> <latency> <timeout>");
+        } else if (table) {
+            g7_ble_table_set((u16)v[0], (u16)v[1], (u16)v[2], (u16)v[3]);
+            g7_ble_info_log();
+        } else if (!ble_hid_is_connected()) {
+            g7_log("ble: not connected");
+        } else {
+            int rc = g7_ble_conn_request((u16)v[0], (u16)v[1], (u16)v[2], (u16)v[3]);
+            g7_log("ble: requesting interval %lu..%lu x 1.25 ms, latency %lu, timeout %lu x 10 ms: rc %d",
+                   (unsigned long)v[0], (unsigned long)v[1], (unsigned long)v[2],
+                   (unsigned long)v[3], rc);
+        }
+    } else if (strncmp(a, "appear", 6) == 0) {
+        /* ble appear <hex>: GAP Appearance for the GATT read and the next advertising */
+        u32 v = 0;
+        if (g7_ble_nums(a + 6, &v, 1, 16u) == 1) {
+            le_hogp_set_icon((u16)v);
+        }
+        g7_ble_info_log();
+    } else if (strcmp(a, "stop") == 0) {
+        g7_ble_on = 0;
+        if (ble_hid_is_connected()) {
+            le_hogp_disconnect();
+        }
+        ble_module_enable(0);
+        g7_log("ble: off");
+    } else {
+        g7_log("ble: %s, %s, interval %u x 1.25 ms, latency %u, timeout %u x 10 ms",
+               g7_ble_on ? "on" : "off",
+               ble_hid_is_connected() ? (g7_ble_stat.encrypted ? "connected+encrypted" : "connected")
+                                      : "not connected",
+               (unsigned)g7_ble_stat.interval, (unsigned)g7_ble_stat.latency,
+               (unsigned)g7_ble_stat.timeout);
+        g7_log("ble: connects %u, drops %u, updates %u, sent %u, refused %u, bench %u/%u",
+               (unsigned)g7_ble_stat.connects, (unsigned)g7_ble_stat.disconnects,
+               (unsigned)g7_ble_stat.updates, (unsigned)g7_ble_stat.sent,
+               (unsigned)g7_ble_stat.refused, (unsigned)g7_ble_bench, (unsigned)g7_ble_cbench);
+        g7_log("ble: app loops %lu at %lu ms", (unsigned long)g7_key_scan_count,
+               (unsigned long)jiffies_msec());
+        {
+            extern volatile uint32_t g7_loop_hist[6];
+            extern u32 g7_bt_send_ms, g7_bt_send_n;
+            g7_log("ble: loop work ms <1:%lu <2:%lu <4:%lu <8:%lu <16:%lu >=16:%lu",
+                   (unsigned long)g7_loop_hist[0], (unsigned long)g7_loop_hist[1],
+                   (unsigned long)g7_loop_hist[2], (unsigned long)g7_loop_hist[3],
+                   (unsigned long)g7_loop_hist[4], (unsigned long)g7_loop_hist[5]);
+            extern volatile uint32_t g7_prof_ms[8];
+            g7_log("ble: ms keys %lu trig %lu stick %lu led %lu imu %lu engine %lu send %lu rest %lu",
+                   (unsigned long)g7_prof_ms[0], (unsigned long)g7_prof_ms[1],
+                   (unsigned long)g7_prof_ms[2], (unsigned long)g7_prof_ms[3],
+                   (unsigned long)g7_prof_ms[4], (unsigned long)g7_prof_ms[5],
+                   (unsigned long)g7_prof_ms[6], (unsigned long)g7_prof_ms[7]);
+            g7_log("ble: send ms/calls Classic %lu/%lu LE %lu/%lu",
+                   (unsigned long)g7_bt_send_ms, (unsigned long)g7_bt_send_n,
+                   (unsigned long)g7_ble_send_ms, (unsigned long)g7_ble_send_n);
+        }
+        g7_ble_info_log();
+    }
+    return 1;
+}
+#else /* !G7_BLE: stubs for app_main.c / g7_log.c */
+int g7_ble_connected(void)
+{
+    return 0;
+}
+
+int g7_ble_send_gamepad(const uint8_t *rpt, uint16_t len)
+{
+    (void)rpt;
+    (void)len;
+    return -1;
+}
+
+int g7_ble_console_cmd(const char *cmd)
+{
+    (void)cmd;
+    g7_log("ble: not in this build (make G7_BLE=1)");
+    return 1;
+}
+#endif /* G7_BLE */

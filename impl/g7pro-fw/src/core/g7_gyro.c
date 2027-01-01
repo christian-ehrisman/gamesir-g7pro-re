@@ -3,7 +3,7 @@
 #include "g7_gyro.h"
 
 #define MDPS_PER_LSB      70       /* +-2000 dps range */
-#define STILL_TICKS       100u     /* 1 s window at 100 Hz */
+#define STILL_US          1000000u /* 1 s still window (was 100 ticks of 10 ms) */
 #define STILL_GYRO_SPREAD 28       /* LSB, ~2 deg/s peak-to-peak */
 #define STILL_ACC_SPREAD  200      /* LSB, ~0.025 g */
 #define STILL_MAX_OFF     10       /* LSB, 0.7 deg/s: a slow steady turn is not bias */
@@ -101,7 +101,7 @@ int g7_gyro_seed_factory(g7_gyro_t *g, const uint8_t rec[G7_IMU_FACTORY_LEN])
 
 void g7_gyro_zero(g7_gyro_t *g, uint16_t ticks)
 {
-    g->zero_left = ticks ? ticks : 300u;
+    g->zero_left_us = (uint32_t)(ticks ? ticks : 300u) * 10000u;
     g->zero_n = 0;
     g->zero_sum[0] = g->zero_sum[1] = g->zero_sum[2] = 0;
     g->zero_result = 0;
@@ -111,11 +111,14 @@ void g7_gyro_zero(g7_gyro_t *g, uint16_t ticks)
 static void still_reset(g7_gyro_t *g)
 {
     g->still_n = 0;
+    g->still_us = 0;
 }
 
-static void bias_feed(g7_gyro_t *g, const int16_t *raw)
+/* Windows are in time (dt_us per call), so the bias learner and `imu zero`
+ * behave the same at any loop rate; at 10 ms ticks exactly as before. */
+static void bias_feed(g7_gyro_t *g, const int16_t *raw, uint32_t dt_us)
 {
-    if (g->zero_left) {
+    if (g->zero_left_us) {
         if (g->zero_n == 0) {
             for (int i = 0; i < 3; i++) g->still_min[i] = g->still_max[i] = raw[i];
         }
@@ -125,7 +128,10 @@ static void bias_feed(g7_gyro_t *g, const int16_t *raw)
             if (raw[i] > g->still_max[i]) g->still_max[i] = raw[i];
         }
         g->zero_n++;
-        if (--g->zero_left == 0) {
+        if (g->zero_left_us > dt_us) {
+            g->zero_left_us -= dt_us;
+        } else {
+            g->zero_left_us = 0;
             int ok = 1;
             for (int i = 0; i < 3; i++) {
                 if (g->still_max[i] - g->still_min[i] > ZERO_SPREAD) ok = 0;
@@ -161,19 +167,21 @@ static void bias_feed(g7_gyro_t *g, const int16_t *raw)
             return;
         }
     }
-    if (++g->still_n < STILL_TICKS) return;
+    g->still_n++;
+    g->still_us += dt_us;
+    if (g->still_us < STILL_US) return;
     /* a factory seed may be stale (temperature, age): the first still
      * window replaces it in full; after that only small drift is learned */
     int learned = g->bias_valid && g->bias_src == G7_BIAS_LEARNED;
     for (int i = 0; i < 3; i++) {
-        int32_t mean16 = (g->still_sum[i] * 16) / (int32_t)STILL_TICKS;
+        int32_t mean16 = (g->still_sum[i] * 16) / (int32_t)g->still_n;
         if (learned && iabs(mean16 - g->bias[i]) > STILL_MAX_OFF * 16) {
             still_reset(g);
             return;
         }
     }
     for (int i = 0; i < 3; i++) {
-        int32_t mean16 = (g->still_sum[i] * 16) / (int32_t)STILL_TICKS;
+        int32_t mean16 = (g->still_sum[i] * 16) / (int32_t)g->still_n;
         g->bias[i] = learned ? g->bias[i] + (mean16 - g->bias[i]) / 4 : mean16;
     }
     g->bias_valid = 1;
@@ -218,11 +226,19 @@ static void add_stick(int16_t *sx, int16_t *sy, int32_t x, int32_t y)
 void g7_gyro_tick(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint32_t dt_ms,
                   const g7_input_t *in, uint8_t layer, uint8_t req, g7_output_t *out)
 {
-    if (!raw) return;
     if (dt_ms < 1u) dt_ms = 1u;
     if (dt_ms > 50u) dt_ms = 50u;
+    g7_gyro_tick_us(g, c, raw, dt_ms * 1000u, in, layer, req, out);
+}
 
-    bias_feed(g, raw);
+void g7_gyro_tick_us(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint32_t dt_us,
+                     const g7_input_t *in, uint8_t layer, uint8_t req, g7_output_t *out)
+{
+    if (!raw) return;
+    if (dt_us < 100u) dt_us = 100u;
+    if (dt_us > 50000u) dt_us = 50000u;
+
+    bias_feed(g, raw, dt_us);
 
     /* bias-corrected raw gyro (gyro frame = user frame) */
     int32_t w[3];
@@ -252,9 +268,15 @@ void g7_gyro_tick(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint
         else if (wmag < GRAV_STILL_LSB && dev < GRAV_DEV_STILL) div = 8;
         else if (wmag < GRAV_FREEZE_LSB) div = 64;
         else div = 0;                   /* fast motion: accel least trustworthy */
+        /* div is in 10 ms ticks (time constant div x 10 ms): scaled by dt so the
+         * filter has the same time constant at any loop rate; identical at 10 ms */
         for (int i = 0; i < 3; i++) {
             if (!g->grav_valid) g->grav[i] = acc[i] * 16;
-            else if (div) g->grav[i] += (acc[i] * 16 - g->grav[i]) / div;
+            else if (div) {
+                /* dt_us <= 50 ms < div x 10 ms (div >= 8): the step stays below 1 */
+                int64_t d = (int64_t)(acc[i] * 16 - g->grav[i]) * (int64_t)dt_us;
+                g->grav[i] += (int32_t)(d / ((int64_t)div * 10000));
+            }
         }
         g->grav_valid = 1;
     }
@@ -304,10 +326,13 @@ void g7_gyro_tick(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint
     }
     if (req & G7_GREQ_ENABLE) on = 1;
     if (req & G7_GREQ_CLUTCH) on = 0;
-    if (c->mode == G7_GYRO_OFF || c->mode >= G7_GYRO_MODES || g->zero_left) on = 0;
+    if (c->mode == G7_GYRO_OFF || c->mode >= G7_GYRO_MODES || g->zero_left_us) on = 0;
     if (on && !g->active) {
         g->rem_x = g->rem_y = 0;
-        for (int i = 0; i < G7_GYRO_SMOOTH_N; i++) g->sm_x[i] = g->sm_y[i] = 0;
+        for (unsigned i = 0; i < G7_GYRO_SMOOTH_SLOTS; i++) {
+            g->sm_x[i] = g->sm_y[i] = 0;
+            g->sm_dt[i] = 10000u;
+        }
         g->ref_valid = 0;
         g->dpad_bits = 0;
     }
@@ -331,14 +356,26 @@ void g7_gyro_tick(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint
          * aiming speed without adding lag to flicks. */
         g->sm_x[g->sm_i] = xr;
         g->sm_y[g->sm_i] = yr;
-        g->sm_i = (uint8_t)((g->sm_i + 1u) % G7_GYRO_SMOOTH_N);
+        g->sm_dt[g->sm_i] = (uint16_t)dt_us;
+        g->sm_i = (uint8_t)((g->sm_i + 1u) % G7_GYRO_SMOOTH_SLOTS);
         if (c->p6) {
             int32_t hi = c->p6, lo = c->p6 / 2;
             int32_t wd = speed >= hi ? 4096 : speed <= lo ? 0 : ((speed - lo) * 4096) / (hi - lo);
-            int32_t ax = 0, ay = 0;
-            for (int i = 0; i < G7_GYRO_SMOOTH_N; i++) { ax += g->sm_x[i]; ay += g->sm_y[i]; }
-            ax /= G7_GYRO_SMOOTH_N;
-            ay /= G7_GYRO_SMOOTH_N;
+            /* time-weighted mean of the newest 40 ms (at 10 ms ticks: the
+             * plain mean of the last 4, as before) */
+            int64_t sx = 0, sy = 0;
+            uint32_t left = (uint32_t)G7_GYRO_SMOOTH_N * 10000u, used = 0;
+            unsigned idx = g->sm_i;
+            for (unsigned k = 0; k < G7_GYRO_SMOOTH_SLOTS && left; k++) {
+                idx = (idx + G7_GYRO_SMOOTH_SLOTS - 1u) % G7_GYRO_SMOOTH_SLOTS;
+                uint32_t w = g->sm_dt[idx] < left ? g->sm_dt[idx] : left;
+                sx += (int64_t)g->sm_x[idx] * w;
+                sy += (int64_t)g->sm_y[idx] * w;
+                used += w;
+                left -= w;
+            }
+            int32_t ax = used ? (int32_t)(sx / (int64_t)used) : 0;
+            int32_t ay = used ? (int32_t)(sy / (int64_t)used) : 0;
             xr = (xr * wd + ax * (4096 - wd)) / 4096;
             yr = (yr * wd + ay * (4096 - wd)) / 4096;
         }
@@ -352,8 +389,8 @@ void g7_gyro_tick(g7_gyro_t *g, const g7_gyro_cfg_t *c, const int16_t *raw, uint
         gq = (gq * (4096 + ((int32_t)c->p2 * t) / 100)) >> 12;     /* <= 4096 * 8540 */
         int32_t ratio = c->p4;                      /* percent */
         /* counts = deg * p1/10 * 4; deg*1e6 = mdps * ms */
-        int64_t ux = (int64_t)xr * MDPS_PER_LSB * (int64_t)dt_ms;
-        int64_t uy = (int64_t)yr * MDPS_PER_LSB * (int64_t)dt_ms;
+        int64_t ux = (int64_t)xr * MDPS_PER_LSB * (int64_t)dt_us / 1000;
+        int64_t uy = (int64_t)yr * MDPS_PER_LSB * (int64_t)dt_us / 1000;
         int64_t k = (int64_t)c->p1 * 27487;         /* * 0.4/1e6 * 65536 = >> 20 */
         int64_t cx = ((ux * k) >> 20) * gq >> 12;
         int64_t cy = (((((uy * k) >> 20) * gq >> 12) * ratio) * 655) >> 16;

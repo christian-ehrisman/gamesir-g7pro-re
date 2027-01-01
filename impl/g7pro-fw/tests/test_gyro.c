@@ -492,6 +492,122 @@ static void test_dpad(void)
     dpad_at(&h, &c, 48, 0, 40, &o);  CHECK(o.gamepad_buttons == DU);
 }
 
+/* FIFO-fed ticks (notes/30): the mean rate over dt_us must integrate like the
+ * ms ticks - the same rotation split into odd sub-ms windows gives the same
+ * total mouse motion, and g7_gyro_tick(dt_ms) == g7_gyro_tick_us(dt_ms*1000). */
+static void test_tick_us(void)
+{
+    g7_gyro_cfg_t c = mouse_cfg();
+    g7_input_t in; memset(&in, 0, sizeof in);
+    int16_t raw[6];
+    mk(raw, 90, -40, 0, 1, 0, 0);
+    g7_gyro_t a, b; fresh(&a); fresh(&b);
+    long ax = 0, ay = 0, bx = 0, by = 0;
+    for (int i = 0; i < 100; i++) {          /* 1 s of 10 ms ticks */
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick(&a, &c, raw, 10, &in, 0, 0, &o);
+        ax += o.mouse_dx; ay += o.mouse_dy;
+        memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&b, &c, raw, 10000u, &in, 0, 0, &o);
+        bx += o.mouse_dx; by += o.mouse_dy;
+    }
+    CHECK(ax == bx && ay == by);
+    CHECK(ax > 0 && ay != 0);
+    /* same 1 s as 96 ticks of 10 FIFO samples at 960 Hz (10417 us) */
+    g7_gyro_t f; fresh(&f);
+    long fx = 0, fy = 0;
+    for (int i = 0; i < 96; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&f, &c, raw, 10417u, &in, 0, 0, &o);
+        fx += o.mouse_dx; fy += o.mouse_dy;
+    }
+    CHECK(NEAR(fx, ax, 2) && NEAR(fy, ay, 2));
+    /* and as uneven windows (3..17 samples) summing to 1 s */
+    g7_gyro_t u; fresh(&u);
+    long ux2 = 0, uy2 = 0;
+    unsigned left = 960u, k = 0;
+    while (left) {
+        unsigned m = 3u + (k++ * 7u) % 15u;
+        if (m > left) m = left;
+        left -= m;
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&u, &c, raw, (uint32_t)(m * 1000000u / 960u), &in, 0, 0, &o);
+        ux2 += o.mouse_dx; uy2 += o.mouse_dy;
+    }
+    CHECK(NEAR(ux2, ax, 3) && NEAR(uy2, ay, 3));
+}
+
+/* Loop-rate independence (notes/30): the still-bias window, `imu zero`, the
+ * gravity filter and the smoothing window are in time, so 4 ms ticks behave
+ * like 10 ms ticks. */
+static void test_rate_independent(void)
+{
+    g7_gyro_cfg_t off = { G7_GYRO_OFF, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0 };
+    g7_input_t in; memset(&in, 0, sizeof in);
+    int16_t raw[6];
+    mk(raw, 0, 0, 0, 1, 0, 0);
+    raw[0] = 20; raw[1] = -12; raw[2] = 7;        /* a still bias */
+    /* bias learned after 1 s of stillness, not after 100 ticks */
+    g7_gyro_t g; g7_gyro_init(&g);
+    int t_learn = -1;
+    for (int i = 0; i < 400 && t_learn < 0; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&g, &off, raw, 4000u, &in, 0, 0, &o);
+        if (g.bias_valid) t_learn = (i + 1) * 4;
+    }
+    CHECK(t_learn >= 1000 && t_learn <= 1004);
+    CHECK(g.bias[0] == 20 * 16 && g.bias[1] == -12 * 16 && g.bias[2] == 7 * 16);
+    /* `imu zero` (300 x 10 ms) takes 3 s at 4 ms ticks */
+    g7_gyro_zero(&g, 300);
+    int t_zero = -1;
+    for (int i = 0; i < 1000 && t_zero < 0; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&g, &off, raw, 4000u, &in, 0, 0, &o);
+        if (g.zero_result != 0) t_zero = (i + 1) * 4;
+    }
+    CHECK(t_zero == 3000 && g.zero_result == 1);
+    /* gravity: tilt 90 deg while still; after 200 ms both tick rates have
+     * moved the estimate the same way (time constant 80 ms) */
+    g7_gyro_t a, b; fresh(&a); fresh(&b);
+    int16_t up[6], side[6];
+    mk(up, 0, 0, 0, 1, 0, 0);
+    mk(side, 0, 0, 0, 0, 0, 1);
+    for (int i = 0; i < 10; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick(&a, &off, up, 10, &in, 0, 0, &o);
+        g7_gyro_tick(&b, &off, up, 10, &in, 0, 0, &o);
+    }
+    for (int i = 0; i < 20; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick(&a, &off, side, 10, &in, 0, 0, &o);
+    }
+    for (int i = 0; i < 50; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&b, &off, side, 4000u, &in, 0, 0, &o);
+    }
+    int32_t fa = a.grav[2] / 16, fb = b.grav[2] / 16;   /* user-frame z: toward +8192 */
+    CHECK(fa > 6000 && fb > 6000 && fa < 8192);
+    CHECK(NEAR(fa, fb, 400));
+    /* smoothing: a steady slow turn gives the same motion per second */
+    g7_gyro_cfg_t c = mouse_cfg();
+    c.p6 = 200;                                  /* 20 deg/s: slow turns smoothed */
+    int16_t turn[6];
+    mk(turn, 8, 0, 0, 1, 0, 0);
+    g7_gyro_t m10, m4; fresh(&m10); fresh(&m4);
+    long x10 = 0, x4 = 0;
+    for (int i = 0; i < 100; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick(&m10, &c, turn, 10, &in, 0, 0, &o);
+        x10 += o.mouse_dx;
+    }
+    for (int i = 0; i < 250; i++) {
+        g7_output_t o; memset(&o, 0, sizeof o);
+        g7_gyro_tick_us(&m4, &c, turn, 4000u, &in, 0, 0, &o);
+        x4 += o.mouse_dx;
+    }
+    CHECK(x10 > 0 && NEAR(x4, x10, 2));
+}
+
 int main(void)
 {
     test_math();
@@ -502,6 +618,8 @@ int main(void)
     test_activation();
     test_stick();
     test_dpad();
+    test_tick_us();
+    test_rate_independent();
     printf("test_gyro: %d checks, %d failed\n", checks, fails);
     return fails ? 1 : 0;
 }

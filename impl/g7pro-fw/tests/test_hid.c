@@ -42,11 +42,12 @@ int main(void)
     /* Every descriptor must close all its collections (macOS refuses to
      * create the HID device otherwise; bisect #14). */
     {
-        const uint8_t *ds[4] = {g7_hid_desc_gamepad, g7_hid_desc_composite, g7_hid_desc_unified,
-                                g7_hid_desc_bt};
-        const unsigned ls[4] = {sizeof(g7_hid_desc_gamepad), sizeof(g7_hid_desc_composite),
-                                sizeof(g7_hid_desc_unified), sizeof(g7_hid_desc_bt)};
-        for (int k = 0; k < 4; k++) {
+        const uint8_t *ds[5] = {g7_hid_desc_gamepad, g7_hid_desc_composite, g7_hid_desc_unified,
+                                g7_hid_desc_bt, g7_hid_desc_bt_xb};
+        const unsigned ls[5] = {sizeof(g7_hid_desc_gamepad), sizeof(g7_hid_desc_composite),
+                                sizeof(g7_hid_desc_unified), sizeof(g7_hid_desc_bt),
+                                sizeof(g7_hid_desc_bt_xb)};
+        for (int k = 0; k < 5; k++) {
             int depth = 0, neg = 0;
             unsigned i = 0;
             while (i < ls[k]) {
@@ -132,6 +133,53 @@ int main(void)
     CHECK((gp[1] & 0x40) != 0);      /* View=7 -> bit6 */
     CHECK((gp[3] & 0x01) != 0);      /* M=17 -> payload byte2 bit0 */
     CHECK(gp[4] == 8);
+
+    /* Vizier layout (bt id vizier): the descriptor's RID 1 inputs add up to
+     * the 10-byte payload, sticks are the first four GD axes, and the
+     * encoder puts each button at its Vizier usage. */
+    {
+        const uint8_t *d = g7_hid_desc_bt_xb;
+        uint32_t size = 0, count = 0, bits = 0, page = 0, axes[8];
+        unsigned nax = 0, nus = 0; uint32_t us[8];
+        for (unsigned i = 0; i < sizeof(g7_hid_desc_bt_xb);) {
+            uint8_t p = d[i]; unsigned sz = p & 3u; if (sz == 3u) sz = 4u;
+            uint8_t tag = p & 0xFCu; uint32_t v = 0;
+            for (unsigned k = 0; k < sz; k++) v |= (uint32_t)d[i + 1 + k] << (8 * k);
+            if (tag == 0x74) size = v; else if (tag == 0x94) count = v;
+            else if (tag == 0x04) page = v;
+            else if (tag == 0x08 && nus < 8u) us[nus++] = v;
+            else if (tag == 0x80) {
+                bits += size * count;
+                for (unsigned k = 0; k < nus && page == 1u; k++)
+                    if (us[k] >= 0x30u && us[k] <= 0x35u && nax < 8u) axes[nax++] = us[k];
+                nus = 0;
+            } else if (tag == 0xA0) nus = 0;
+            i += 1u + sz;
+        }
+        CHECK(bits == 8u * G7_HID_GAMEPAD_PAYLOAD_LEN);
+        CHECK(nax == 4 && axes[0] == 0x30 && axes[1] == 0x31 && axes[2] == 0x32 && axes[3] == 0x35);
+    }
+    memset(&out, 0, sizeof(out));
+    g7_hid_gamepad_report_xb(&out, gp);
+    CHECK(gp[0] == G7_HID_RID_GAMEPAD && gp[1] == 0 && gp[2] == 0 && gp[3] == 8);
+    CHECK(gp[4] == 128 && gp[5] == 128 && gp[6] == 128 && gp[7] == 128);
+    CHECK(gp[8] == 0 && gp[9] == 0 && gp[10] == 0);
+    out.gamepad_buttons = G7_BIT(G7_BTN_R4) | G7_BIT(G7_BTN_R5) | G7_BIT(G7_BTN_L4) |
+                          G7_BIT(G7_BTN_L5) | G7_BIT(G7_BTN_SHARE) | G7_BIT(G7_BTN_M) |
+                          G7_BIT(G7_BTN_DPAD_UP);
+    out.lx = 2047; out.ly = 2047; out.rx = -2048; out.lt = 10; out.rt = 200;
+    g7_hid_gamepad_report_xb(&out, gp);
+    CHECK(gp[1] == ((1u << 2) | (1u << 5)));             /* R4 = 3, R5 = 6 */
+    CHECK(gp[2] == ((1u << 0) | (1u << 1) | (1u << 7))); /* L4 = 9, L5 = 10, M = 16 */
+    CHECK(gp[3] == (0x10u | 0u));                         /* Share bit 4, hat up = 0 */
+    CHECK(gp[4] == 255 && gp[5] == 1 && gp[6] == 1 && gp[7] == 128);
+    CHECK(gp[8] == 10 && gp[9] == 200);
+    out.gamepad_buttons = G7_BIT(G7_BTN_A) | G7_BIT(G7_BTN_X) | G7_BIT(G7_BTN_HOME) |
+                          G7_BIT(G7_BTN_RS);
+    g7_hid_gamepad_report_xb(&out, gp);
+    CHECK(gp[1] == ((1u << 0) | (1u << 3)));             /* A = 1, X = 4 */
+    CHECK(gp[2] == ((1u << 4) | (1u << 6)));             /* Home = 13, RS = 15 */
+    memset(&out, 0, sizeof(out));
 
     /* D-pad hat: up=0, up-right=1, right=2, down=4, left=6, up-left=7. */
     out.gamepad_buttons = G7_BIT(G7_BTN_DPAD_UP);

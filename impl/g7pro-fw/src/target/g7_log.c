@@ -421,6 +421,52 @@ static void g7_log_trig(const char *args)
         p++;
     }
     g7_adc_revive();
+    if (g7_strncmp(p, "bench", 5) == 0 && p[5] == ' ' && p[6] == 'd') {
+        /* `trig bench div`: 1000 conversions per trigger channel per clock
+         * divider (start delay 0): time per conversion, mean, min..max.  Keep
+         * both triggers released: the spread is the noise. */
+        static const u8 dv[4] = {6u, 4u, 3u, 2u};
+        static const u8 tch[2] = {0x6u, 0x9u};   /* PB3 = LT, PB10 = RT */
+        for (int k = 0; k < 4; k++) {
+            int mean[2], lo[2], hi[2];
+            u32 us = 0;
+            for (int c = 0; c < 2; c++) {
+                u32 sum = 0, n = 0;
+                lo[c] = 1023;
+                hi[c] = 0;
+                (void)g7_adc_conv(tch[c], 0u, dv[k]);
+                u32 t0 = (u32)jiffies_msec();
+                for (int i = 0; i < 1000; i++) {
+                    int v = g7_adc_conv(tch[c], 0u, dv[k]);
+                    if (v < 0) {
+                        continue;
+                    }
+                    sum += (u32)v;
+                    n++;
+                    lo[c] = v < lo[c] ? v : lo[c];
+                    hi[c] = v > hi[c] ? v : hi[c];
+                }
+                us += (u32)jiffies_msec() - t0;   /* 1000 conv: ms total = us each */
+                mean[c] = n ? (int)(sum / n) : -1;
+            }
+            g7_log("trig bench div=%u: %u us/conv LT %d [%d..%d] RT %d [%d..%d]",
+                   (unsigned)dv[k], (unsigned)(us / 2u), mean[0], lo[0], hi[0],
+                   mean[1], lo[1], hi[1]);
+        }
+        return;
+    }
+    if (g7_strncmp(p, "div", 3) == 0) {
+        /* `trig div [0-7]`: trigger-scan ADC clock divider (6 = SDK /96). */
+        const char *q = p + 3;
+        while (*q == ' ') {
+            q++;
+        }
+        if (*q >= '0' && *q <= '7') {
+            g7_adc_trig_div = (u32)(*q - '0');
+        }
+        g7_log("trig div %u", (unsigned)g7_adc_trig_div);
+        return;
+    }
     if (g7_strncmp(p, "bench", 5) == 0) {
         /* Conversion-time bench: 1000 conversions on PB3 per start delay. */
         static const u8 dl[3] = {0xFu, 0x4u, 0x0u};
@@ -470,13 +516,15 @@ static void g7_log_command(char *cmd)
     }
     if (g7_strcmp(c, "help") == 0) {
         g7_log("cmds: help boot reset pins keys eeprom eedump dump");
-        g7_log("cmds: reprobe iicdiag pa1 <0|1> pa13 <0|1>");
-        g7_log("cmds: btstart [skipmask] | btauto [0|1] | btqos [slots] | bt | btconn | bthost [auto|host|dongle] | btevlog [0|1] | btrs [0|1|lib] | hidtest <rid> | lq [reset|mon <s>]");
+        g7_log("cmds: reprobe iicdiag | iic baud [n] (IMU I2C clock) | pa1 <0|1> pa13 <0|1>");
+        g7_log("cmds: btstart [skipmask] | btauto [0|1] | btqos [slots] | bt | bt id [gamesir|vizier|3e] | btconn | bthost [auto|host|dongle] | btevlog [0|1] | btrs [0|1|lib] | hidtest <rid> | lq [reset|mon <s>] | ble [start|stop|bench|cbench 0|1|conn|table a b c d|appear hex] (G7_BLE)");
         g7_log("cmds: wdtest irq|block (watchdog self-test) | tstack <task> | eewguard | usbdiag | usbhid");
         g7_log("cmds: pwr [off|idle <min>|dly <0-15>] (battery, power-off)");
         g7_log("cmds: ota [status|begin <total> <crc32>|w <off> <len> <crc32>, d <base64>...|end|commit|abort|rd <addr> <len>] (two-slot update)");
         g7_log("cmds: rumble [off|id|<slot> <pct> [ms]|host L R LT RT|map L R LT RT]");
-        g7_log("cmds: trig | trig hair <l|r> [0|1] | trig cal [next|abort|clear] | trig probe [pa6 <0|1>] | trig bench");
+        g7_log("cmds: trig | trig hair <l|r> [0|1] | trig cal [next|abort|clear] | trig probe [pa6 <0|1>] | trig bench [div] | trig div [0-7]");
+        g7_log("cmds: loop [0|2|4|6|8|reset|bench 0|1] (app loop period ms + profile)");
+        g7_log("cmds: clk (sys/hsb/lsb/adc/uart/timer clocks, kHz)");
         g7_log("cmds: stick [reset|relearn|diag|trace|dump <ax> [from]|baud <div>|reopen|snap [ms]] led [off|all rrggbb|set|only <i> rrggbb|groups|n <k>|stock]");
     } else if (g7_strcmp(c, "boot") == 0) {
         g7_log("cmd: entering UBOOT");
@@ -516,6 +564,8 @@ static void g7_log_command(char *cmd)
                (unsigned)g7_eeprom_sensor_sentinel);
     } else if (g7_strcmp(c, "iicdiag") == 0) {
         g7_iic_diag();
+    } else if (g7_strncmp(c, "iic baud", 8) == 0) {
+        g7_iic_baud_console(c + 8);
     } else if (g7_strncmp(c, "pa1", 3) == 0 &&
                (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
         g7_log_pa1(c + 3);
@@ -596,7 +646,7 @@ static void g7_log_command(char *cmd)
         }
         if (g7_strncmp(a, "probe", 5) == 0) {
             g7_log_trig(a + 5);
-        } else if (g7_strncmp(a, "bench", 5) == 0) {
+        } else if (g7_strncmp(a, "bench", 5) == 0 || g7_strncmp(a, "div", 3) == 0) {
             g7_log_trig(a);
         } else {
             g7_trig_console(a);
@@ -614,6 +664,13 @@ static void g7_log_command(char *cmd)
     } else if (g7_strncmp(c, "imu", 3) == 0 &&
                (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
         g7_imu_console(c + 3);
+    } else if (g7_strncmp(c, "loop", 4) == 0 &&
+               (c[4] == ' ' || c[4] == '\t' || c[4] == '\0')) {
+        extern void g7_loop_console(const char *args);
+        g7_loop_console(c + 4);
+    } else if (g7_strcmp(c, "clk") == 0) {
+        extern void g7_clk_log(void);
+        g7_clk_log();
     } else if (g7_strncmp(c, "led", 3) == 0 &&
                (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
         g7_led_console(c + 3);
@@ -626,6 +683,10 @@ static void g7_log_command(char *cmd)
     } else if (g7_strncmp(c, "ota", 3) == 0 &&
                (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) {
         g7_ota_console(c + 3);
+    } else if (g7_strncmp(c, "ble", 3) == 0 && (c[3] == ' ' || c[3] == '\0')) {
+        /* LE test build (G7_BLE=1, g7_bt.c); a stub says so otherwise */
+        extern int g7_ble_console_cmd(const char *cmd);
+        g7_ble_console_cmd(c);
     } else if ((g7_strncmp(c, "bt", 2) == 0 &&
                 (c[2] == ' ' || c[2] == '\t' || c[2] == '\0')) ||
                g7_strncmp(c, "btconn", 6) == 0 ||

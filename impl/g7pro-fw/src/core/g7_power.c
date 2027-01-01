@@ -15,6 +15,56 @@ int g7_power_armed(const g7_power_t *p)
     return p->armed;
 }
 
+void g7_power_wake_begin(g7_power_t *p, uint32_t t0, int plug)
+{
+    p->waking = 1;
+    p->wake_seen = 0;
+    p->wake_plug = plug ? 1u : 0u;
+    p->wake_by = G7_PWR_WAKE_BY_NONE;
+    p->wake_t0 = t0;
+}
+
+int g7_power_wake_by(const g7_power_t *p)
+{
+    return p->wake_by;
+}
+
+int g7_power_waking(const g7_power_t *p)
+{
+    return p->waking;
+}
+
+int g7_power_wake_step(g7_power_t *p, uint32_t now, int home_down)
+{
+    if (!p->waking) {
+        return G7_PWR_WAKE_ON;
+    }
+    uint32_t held = now - p->wake_t0;
+    if (home_down) {
+        p->wake_seen = 1;
+        if (held >= G7_PWR_ON_HOLD_MS) {
+            p->waking = 0;
+            p->wake_by = G7_PWR_WAKE_BY_HOME;
+            return G7_PWR_WAKE_ON;
+        }
+        return G7_PWR_WAKE_HOLD;
+    }
+    if (p->wake_seen) {                 /* let go early */
+        p->wake_by = G7_PWR_WAKE_BY_TAP;
+        return G7_PWR_WAKE_OFF;
+    }
+    if (held >= G7_PWR_ON_SEEN_MS) {    /* never seen down */
+        if (p->wake_plug) {
+            p->waking = 0;
+            p->wake_by = G7_PWR_WAKE_BY_PLUG;
+            return G7_PWR_WAKE_ON;
+        }
+        p->wake_by = G7_PWR_WAKE_BY_TAP;
+        return G7_PWR_WAKE_OFF;
+    }
+    return G7_PWR_WAKE_HOLD;
+}
+
 int g7_power_step(g7_power_t *p, uint32_t now, const g7_power_in_t *in)
 {
     /* Each link state starts its own count. */
@@ -29,8 +79,12 @@ int g7_power_step(g7_power_t *p, uint32_t now, const g7_power_in_t *in)
         p->idle_t0 = now;
     }
 
-    /* Home held alone: dark at G7_PWR_HOME_OFF_MS, off once let go. */
-    if (in->home_only) {
+    /* Home held alone: dark at G7_PWR_HOME_OFF_MS, off once let go.  Not
+     * the hold that woke the pad: that one ends before any off is armed. */
+    if (!in->home_down) {
+        p->home_seen_up = 1;
+    }
+    if (in->home_only && p->home_seen_up) {
         if (!p->home_timing) {
             p->home_timing = 1;
             p->home_t0 = now;
@@ -165,6 +219,7 @@ const char *g7_power_reason_name(int reason)
     case G7_PWR_OFF_LOWBAT: return "battery low";
     case G7_PWR_OFF_WIRED:  return "switch in the middle, unplugged";
     case G7_PWR_OFF_CMD:    return "command";
+    case G7_PWR_OFF_TAP:    return "Home let go before 2 s";
     default:                return "none";
     }
 }

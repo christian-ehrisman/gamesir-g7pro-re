@@ -36,8 +36,8 @@ items 1–6 automatically:
 1. **Split User Boot Stack vs. Supervisor IRQ Stack (`ld/br23-g7pro.ld`, `startup.S`):**
    - UBOOT enters `_start` (`0x01E000C0`) in **user mode**. Hardware IRQ entry switches to `ssp` (`_cpu0_sstack_end`).
    - `_start` MUST set `ssp = _cpu0_sstack_end` and `sp = _cpu0_boot_stack_end` (`_cpu0_sstack_end - 0x400`). Sharing `sp == ssp` lets the first tick IRQ clobber active boot stack frames before `pvPortSwitch` assigns task `usp`.
-2. **Boot Directly at 24 MHz (`PLL_BT_OSC`) — Never Switch `sys` Clock After Tick/USB Init:**
-   - Call `clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000, 24000000)` in `g7_setup_arch()`.
+2. **Boot Directly at the Final Clock (`PLL_BT_OSC`, 48 MHz since 2027-01-01) — Never Switch `sys` Clock After Tick/USB Init:**
+   - Call `clk_early_init(G7_SYS_CLOCK_INPUT_PLL_BT_OSC, 24000000, G7_SYS_HZ)` in `g7_setup_arch()` (24 MHz until 2027-01-01; lsb stays 24 MHz at 48, see notes/30 for the SDK clock tree).
    - FreeRTOS programs `TTMR_PRD` once at scheduler start, and SDK `clk_set("sys", ...)` has an unseeded cache that triggers `hw_clock_switching` even at equal Hz. Guard any `clk_set("sys", hz)` with `if (clk_get("sys") != hz)`.
 3. **Initialize SDK Log Mutex Early (`log_early_init(1024)` right after `memory_init()`):**
    - `sdfile_init()` / `syscfg_tools_init()` call `log_print()`, which blocks forever in `os_mutex_pend(&log_mutex, 0)` if `log_early_init()` was skipped.

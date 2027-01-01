@@ -1,0 +1,29 @@
+=== home hold 3 s
+    0.103 g7pro Stage-1 bring-up
+    0.103 boot: rst_src=0x40 boots=1 run=1
+    0.103 guard: magic=0x67375001 cleared=0
+    0.103 eeprom: status=1 init_rc=0 present=1 timeouts=0
+    0.104 eeprom: sensor=02 6a a6 sentinel=1
+    0.104 usb: started=1 rc=0 open=0
+    0.105 crash: none
+    0.105 btmark: none
+    0.105 bt: autostart after guard-stable (btauto 0 to disable)
+    0.108 trig: cal LT src=2 2000/96 RT src=2 2012/32 stock=11 rec=1 hair=0x0
+    0.110 stick: cal rec LX 15923 -8583/+10475 LY 16758 -9868/+10116
+    0.111 stick: cal rec RX 16858 -10682/+11889 RY 15910 -13208/+11441
+    0.182 cfg: boot: eeprom len=898 crc=444f prof=1/4
+    0.182 power: boot wkup_pnd=0x06 ext5v=1 (wake: Home, 5 V; `pwr` for status)
+    0.183 power: wkup regs src|sub|en|edge=02060002
+    0.183 power: Home wake: on after 2000 ms held (ring amber); Home not down = a plug-in, on
+    0.184 rumble: motors ready clk=24000000 pr=59999/1332/42856/1332
+    0.187 stick: uart2 open PA3 baud=500000 clk=48000000
+    0.187 led: SPI1 up (PC5), lsb=24000000 Hz
+    0.188 keys: raw1=00040000 raw2=0 changed=00000000
+    0.188 keys: accepted=00040000 logical=00001000
+    0.293 keys: raw1=00040000 raw2=0 changed=00040000
+    0.293 keys: accepted=00040000 logical=00001000
+    0.343 mode: switch middle (raw 508)
+    1.492 keys: raw1=00000000 raw2=0 changed=00000000
+    1.492 keys: accepted=00000000 logical=00000000
+    1.493 power: off now (Home let go before 2 s); wake with Home or by plugging in 5 V
+=== plug-in

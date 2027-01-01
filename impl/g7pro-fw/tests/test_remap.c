@@ -211,6 +211,16 @@ static void test_retarget(void)
     CHECK(OUT.wheel == 1 && OUT.ly == 2047 && OUT.mouse_dx == G7_REMAP_CURSOR);
     step(BTN(DPAD_UP), 10);
     CHECK(OUT.wheel == 0);                            /* one notch per press */
+    /* cursor speed is per time: 4 ms ticks move 8 counts per 10 ms on average */
+    long sum = 0;
+    IN.buttons = BTN(DPAD_RIGHT);
+    g7_remap_tick(&R, T, &IN, &OUT);            /* step() ticked every 10 ms up to T - 10 */
+    for (int i = 0; i < 25; i++) {              /* then 100 ms of 4 ms ticks */
+        T += 4;
+        g7_remap_tick(&R, T, &IN, &OUT);
+        sum += OUT.mouse_dx;
+    }
+    CHECK(sum == 80);
 }
 
 /* KBD code high byte = HID modifier mask held with the key (workbench

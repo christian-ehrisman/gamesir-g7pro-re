@@ -52,7 +52,7 @@ if [ "$flash" = 1 ]; then
         port=$(cdc_port)
         if [ -z "$port" ]; then
             say "controller is neither in firmware (no /dev/cu.usbmodemG7PRO*) nor in UBOOT."
-            say "ASK USER: rear pinhole ~1-2 s, then short-press Home/Logo (on the Mac)."
+            say "ASK USER: rear pinhole ~1-2 s, then hold Home/Logo ~2 s until the amber ring turns white (on the Mac)."
             exit 5
         fi
         say "CDC boot via $port"

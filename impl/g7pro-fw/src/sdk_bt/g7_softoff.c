@@ -93,6 +93,13 @@ u32 g7_wkup_pending(void)
     return p33_rx_1byte(P3_WKUP_PND);
 }
 
+/* Diagnostics: P3_WKUP_SRC | P3_WKUP_SUB << 8 | P3_WKUP_EN << 16 | P3_WKUP_EDGE << 24. */
+u32 g7_wkup_regs(void)
+{
+    return (u32)p33_rx_1byte(P3_WKUP_SRC) | (u32)p33_rx_1byte(P3_WKUP_SUB) << 8 |
+           (u32)p33_rx_1byte(P3_WKUP_EN) << 16 | (u32)p33_rx_1byte(P3_WKUP_EDGE) << 24;
+}
+
 #define G7_VBG_CENTER_MV  1168u     /* adc_api.c CENTER */
 
 /* app_core only (the ADC is shared with the trigger scan in that task). */

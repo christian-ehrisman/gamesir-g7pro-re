@@ -37,6 +37,15 @@ extern const uint8_t g7_hid_desc_composite[G7_HID_DESC_COMPOSITE_LEN];
 extern const uint8_t g7_hid_desc_unified[G7_HID_DESC_UNIFIED_LEN];
 extern const uint8_t g7_hid_desc_bt[G7_HID_DESC_BT_LEN];
 
+/* Bluetooth descriptor for the `bt id vizier` identity (notes/29): one
+ * GamePad collection, RID 1, laid out for macOS's SteelSeries Vizier
+ * personality (buttons 1..16 in Vizier order, hat, Share as Consumer 0xB2,
+ * X Y Z Rz sticks, Simulation Brake/Accelerator triggers).  Gamepad only:
+ * with a known game-controller ID macOS binds AppleGCHIDUserEventDriver,
+ * which drops keyboard and pointer reports anyway (2026-12-31). */
+#define G7_HID_DESC_BT_XB_LEN      110u
+extern const uint8_t g7_hid_desc_bt_xb[G7_HID_DESC_BT_XB_LEN];
+
 /* HID class descriptors (bDescriptorType 0x21), report lengths patched. */
 #define G7_HID_CLASS_DESC_LEN      9u
 extern const uint8_t g7_hid_class_desc_gamepad[G7_HID_CLASS_DESC_LEN];
@@ -84,6 +93,12 @@ extern const uint8_t g7_hid_class_desc_unified[G7_HID_CLASS_DESC_LEN];
  * are inverted to HID direction. Byte order: X=lx, Y=ly, Z=lt, Rz=rt,
  * Rx=rx, Ry=ry. */
 void g7_hid_gamepad_report(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RPT_LEN]);
+
+/* Same 11 bytes for g7_hid_desc_bt_xb: buttons (A B R4 X Y R5 LB RB L4 L5
+ * View Menu Home LS RS M = usages 1..16), hat in the low nibble of buf[3]
+ * with Share at bit 4, then X=lx Y=ly Z=rx Rz=ry, Brake=lt, Accelerator=rt,
+ * one zero pad byte. */
+void g7_hid_gamepad_report_xb(const g7_output_t *out, uint8_t buf[G7_HID_GAMEPAD_RPT_LEN]);
 
 /* Composite reports (each includes its report ID in buf[0]). */
 void g7_hid_keyboard_report(const g7_output_t *out, uint8_t buf[G7_HID_KEYBOARD_RPT_LEN]);

@@ -65,6 +65,12 @@ int main(void)
     st.pwr = G7_LED_PWR_LOW;                         /* low battery: same, amber */
     g7_led_render(&st, 100, px);
     CHECK(px[0][G7_LED_A] == G7_LED_BRIGHT / 2 && px[0][G7_LED_W] == 0);
+    st.pwr = G7_LED_PWR_WAKE;                        /* holding Home to turn on */
+    for (uint32_t t = 0; t < 2000; t += 125) {       /* solid amber, any BT state */
+        g7_led_render(&st, t, px);
+        for (int i = 0; i < G7_LED_RING; i++)
+            CHECK(px[i][G7_LED_A] == G7_LED_BRIGHT && px[i][G7_LED_W] == 0 && px[i][2] == 0);
+    }
     st.pwr = G7_LED_PWR_NORMAL;
     st.bt = G7_LED_BT_IDLE;                          /* charging only: dark */
     g7_led_render(&st, 100, px);

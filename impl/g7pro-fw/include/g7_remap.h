@@ -125,7 +125,7 @@ typedef struct {
 #define G7_REMAP_DBL_MS     140u
 #define G7_REMAP_PULSE_MS   40u    /* a resolved tap is sent for this long */
 #define G7_REMAP_TURBO_MS   50u    /* 20 Hz: on 25 ms, off 25 ms */
-#define G7_REMAP_CURSOR     8      /* mouse counts per tick for cursor keys */
+#define G7_REMAP_CURSOR     8      /* cursor-key mouse counts per 10 ms (800/s at any tick rate) */
 
 typedef struct {
     uint8_t kind;
@@ -176,6 +176,10 @@ typedef struct {
     g7_mplay_t play[G7_MACROS];
     uint8_t mac_level;       /* macros whose binding is active this tick */
     uint8_t mac_prev;        /* ... and last tick */
+    uint32_t cur_now;        /* cursor keys: time of the last tick, */
+    uint8_t cur_valid;       /* ... set after the first tick, */
+    uint8_t cur_frac;        /* ... sub-count carry (tenths) and */
+    int16_t cur_step;        /* ... counts this tick (G7_REMAP_CURSOR per 10 ms) */
 } g7_remap_t;
 
 /* Blob checks: returns profile count (>=1) if valid, negative on error:

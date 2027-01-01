@@ -53,8 +53,10 @@ enum { G7_LED_BT_OFF = 0, G7_LED_BT_SEARCH, G7_LED_BT_CONNECTED, G7_LED_BT_PAIR,
 #define G7_LED_SEARCH_MS 1000u      /* blink period: 0.5 s on / 0.5 s off */
 #define G7_LED_PAIR_MS   250u       /* fast blink: 4 per second */
 /* Power overlay (g7_power): low battery shows the BT pattern in amber
- * instead of white; dark = Home held for off / powering off. */
-enum { G7_LED_PWR_NORMAL = 0, G7_LED_PWR_LOW, G7_LED_PWR_DARK };
+ * instead of white; dark = Home held for off / powering off; WAKE = woken by
+ * Home, all four solid amber until the power-on hold is done (user rule
+ * 2026-12-29). */
+enum { G7_LED_PWR_NORMAL = 0, G7_LED_PWR_LOW, G7_LED_PWR_DARK, G7_LED_PWR_WAKE };
 
 typedef struct {
     uint8_t cal;                    /* 0 idle, 1 wait rest, 2 sweep */
